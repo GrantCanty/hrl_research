@@ -148,16 +148,22 @@ def main():
 
         # Action
         action = active_option.policy(grid_state)
+        action_names = {0: "turn_left", 1: "turn_right", 2: "move_forward", 3: "pickup", 4: "drop"}
+        action_name = action_names.get(action, f"action_{action}")
+
         obs, reward, terminated, truncated, info = env.step(action)
         option_step_count += 1
         done = terminated or truncated
 
-        # Print step info
+        # Print step info with human-readable direction & action
+        dir_names = {0: "right", 1: "down", 2: "left", 3: "up"}
+        dir_str = dir_names.get(info.get("agent_dir", 0), str(info.get("agent_dir")))
         goal_marker = " ← GOAL CHANGED!" if info.get("goal_changed") else ""
+
         print(
-            f"  Step {step:3d} | pos={info.get('agent_pos')} | "
-            f"option={active_option.name} | goal={current_goal} | "
-            f"M={mismatch:.2f} | reward={reward:.1f}{goal_marker}"
+            f"  Step {step:3d} | pos={info.get('agent_pos')} dir={dir_str:<5s} | "
+            f"action={action_name:<12s} | option={active_option.name} | "
+            f"goal={current_goal} | M={mismatch:.2f} | reward={reward:.1f}{goal_marker}"
         )
 
         step += 1
