@@ -1,0 +1,123 @@
+"""
+Strategy 6: Deliberation-Cost Termination.
+
+Extends Strategy 4 with an adaptive deliberation cost ζ_adaptive that
+accounts for:
+- Complexity of replanning (BFS cost)
+- Number of option switches already made this episode
+- Distance already traveled under current option (momentum)
+
+Reference: hrl_report.tex Section 9.2 — Strategy 6.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from hrl_termination.options.base_option import Option
+from hrl_termination.options.navigate_to import NavigateToOption
+from hrl_termination.termination.base_termination import TerminationStrategy
+
+
+class DeliberationCostTermination(TerminationStrategy):
+    """
+    Adaptive deliberation-cost termination.
+
+    Terminates when: Q_g(s, o_new) - ζ_adaptive > Q_g(s, o)
+
+    Where ζ_adaptive = ζ_base + α * steps_executed + β_coef * num_switches
+
+    Parameters
+    ----------
+    base_cost : float
+        Base deliberation cost ζ_base.
+    step_penalty : float
+        Coefficient α for the step-based penalty (momentum).
+        Higher values make the agent more reluctant to switch after
+        investing many steps in the current option.
+    switch_penalty : float
+        Coefficient β for the switch-count penalty.
+        Higher values discourage frequent switching within an episode.
+    """
+
+    def __init__(
+        self,
+        base_cost: float = 2.0,
+        step_penalty: float = 0.1,
+        switch_penalty: float = 1.0,
+    ):
+        self.base_cost = base_cost
+        self.step_penalty = step_penalty
+        self.switch_penalty = switch_penalty
+        self._num_switches: int = 0
+
+    @property
+    def name(self) -> str:
+        return (
+            f"deliberation_cost(ζ={self.base_cost},"
+            f"α={self.step_penalty},β={self.switch_penalty})"
+        )
+
+    def reset(self) -> None:
+        """Reset the switch counter at episode start."""
+        self._num_switches = 0
+
+    def should_terminate(
+        self,
+        state: dict,
+        active_option: Option,
+        current_goal: str,
+        mismatch_signal: float,
+        step_count: int,
+        goal_changed: bool = False,
+        **kwargs: Any,
+    ) -> bool:
+        """
+        Terminate when switching value exceeds continuing value + ζ_adaptive.
+        """
+        # Check natural termination
+        if active_option.termination(state) >= 1.0:
+            self._num_switches += 1
+            return True
+
+        # If option already targets the right goal, no need to switch
+        if active_option.target_goal == current_goal:
+            return False
+
+        agent_pos = state["agent_pos"]
+        key_positions = state["key_positions"]
+        walkable = state["walkable"]
+
+        goal_pos = key_positions.get(current_goal)
+        option_target_pos = key_positions.get(active_option.target_goal)
+
+        if goal_pos is None:
+            return False
+
+        # Compute adaptive deliberation cost
+        zeta_adaptive = (
+            self.base_cost
+            + self.step_penalty * step_count
+            + self.switch_penalty * self._num_switches
+        )
+
+        # Q_g(s, o_new): value of switching
+        q_switch = -NavigateToOption.bfs_distance(agent_pos, goal_pos, walkable)
+
+        # Q_g(s, o): value of continuing
+        if option_target_pos is not None:
+            dist_continue = (
+                NavigateToOption.bfs_distance(agent_pos, option_target_pos, walkable)
+                + NavigateToOption.bfs_distance(option_target_pos, goal_pos, walkable)
+            )
+        else:
+            dist_continue = NavigateToOption.bfs_distance(
+                agent_pos, goal_pos, walkable
+            )
+        q_continue = -dist_continue
+
+        # Terminate if: Q_switch - ζ_adaptive > Q_continue
+        should_switch = (q_switch - zeta_adaptive) > q_continue
+        if should_switch:
+            self._num_switches += 1
+        return should_switch

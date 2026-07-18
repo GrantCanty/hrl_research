@@ -1,0 +1,19 @@
+"""Termination strategies β(s, o, g) — Student 2's core."""
+
+from hrl_termination.termination.base_termination import TerminationStrategy
+from hrl_termination.termination.fixed_duration import FixedDurationTermination
+from hrl_termination.termination.goal_reached import GoalReachedTermination
+from hrl_termination.termination.immediate import ImmediateTermination
+from hrl_termination.termination.value_based import ValueBasedTermination
+from hrl_termination.termination.learned import LearnedTermination
+from hrl_termination.termination.deliberation_cost import DeliberationCostTermination
+
+__all__ = [
+    "TerminationStrategy",
+    "FixedDurationTermination",
+    "GoalReachedTermination",
+    "ImmediateTermination",
+    "ValueBasedTermination",
+    "LearnedTermination",
+    "DeliberationCostTermination",
+]

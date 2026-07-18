@@ -1,0 +1,154 @@
+"""
+Experiment configuration dataclasses.
+
+Defines ExperimentConfig (single-run) and SweepConfig (parameter sweep).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
+
+
+@dataclass
+class ExperimentConfig:
+    """Configuration for a single experiment run."""
+
+    # Environment
+    grid_size: int = 8
+    num_keys: int = 4
+    key_positions: str = "random"       # or list of (x,y) tuples
+    max_steps: int = 100
+
+    # Goal change
+    goal_change_mode: str = "fixed_step"  # "uniform_random" | "progress_conditioned"
+    goal_change_step: int = 25
+    goal_change_window: Tuple[int, int] = (10, 50)
+    change_severity: str = "conflicting"  # "compatible" | "decoy"
+    num_switches: int = 1
+    decoy_duration: int = 5
+
+    # Mismatch
+    mismatch_type: str = "goal_identity"  # "geometric" | "value_based" | "predictive"
+    mismatch_threshold: float = 0.5
+
+    # Termination
+    termination_strategy: str = "fixed_duration"
+    fixed_duration_steps: int = 50
+    deliberation_cost: float = 2.0
+    deliberation_step_penalty: float = 0.1
+    deliberation_switch_penalty: float = 1.0
+
+    # Experiment
+    num_episodes: int = 500
+    seed: int = 42
+    output_dir: str = "results/"
+
+    # Logging
+    log_steps: bool = False     # Log per-step data (can be large)
+    verbose: bool = False
+
+    def to_dict(self) -> dict:
+        """Convert to dictionary."""
+        return {
+            "grid_size": self.grid_size,
+            "num_keys": self.num_keys,
+            "key_positions": self.key_positions,
+            "max_steps": self.max_steps,
+            "goal_change_mode": self.goal_change_mode,
+            "goal_change_step": self.goal_change_step,
+            "goal_change_window": self.goal_change_window,
+            "change_severity": self.change_severity,
+            "num_switches": self.num_switches,
+            "decoy_duration": self.decoy_duration,
+            "mismatch_type": self.mismatch_type,
+            "mismatch_threshold": self.mismatch_threshold,
+            "termination_strategy": self.termination_strategy,
+            "fixed_duration_steps": self.fixed_duration_steps,
+            "deliberation_cost": self.deliberation_cost,
+            "deliberation_step_penalty": self.deliberation_step_penalty,
+            "deliberation_switch_penalty": self.deliberation_switch_penalty,
+            "num_episodes": self.num_episodes,
+            "seed": self.seed,
+            "output_dir": self.output_dir,
+        }
+
+
+@dataclass
+class SweepConfig:
+    """
+    Configuration for a parameter sweep.
+
+    Each field is a list of values to sweep over. The sweep runner
+    generates the Cartesian product of all parameter lists.
+    Single-element lists fix that parameter.
+    """
+
+    termination_strategies: List[str] = field(default_factory=lambda: [
+        "fixed_duration", "goal_reached", "immediate",
+        "value_based", "learned", "deliberation_cost",
+    ])
+    deliberation_costs: List[float] = field(default_factory=lambda: [0, 1, 2, 3, 5, 10])
+    mismatch_types: List[str] = field(default_factory=lambda: [
+        "goal_identity", "geometric", "value_based", "predictive",
+    ])
+    mismatch_thresholds: List[float] = field(default_factory=lambda: [0.3, 0.5, 0.7])
+    change_severities: List[str] = field(default_factory=lambda: [
+        "conflicting", "compatible", "decoy",
+    ])
+
+    # Fixed parameters (not swept)
+    grid_size: int = 8
+    num_keys: int = 4
+    max_steps: int = 100
+    goal_change_mode: str = "fixed_step"
+    goal_change_step: int = 25
+    num_episodes: int = 500
+    base_seed: int = 42
+    output_dir: str = "results/sweep"
+
+    # Parallelism
+    max_parallel_configs: int = 8
+    parallel_episodes_per_config: int = 4
+
+    def generate_configs(self) -> List[ExperimentConfig]:
+        """
+        Generate all ExperimentConfig instances from the sweep grid.
+
+        Returns a list of configs, one per combination.
+        Strategies that don't use certain parameters skip irrelevant
+        combinations (e.g., fixed_duration doesn't sweep deliberation_cost).
+        """
+        configs = []
+        config_index = 0
+
+        for severity in self.change_severities:
+            for mismatch_type in self.mismatch_types:
+                for threshold in self.mismatch_thresholds:
+                    for strategy in self.termination_strategies:
+                        # Determine which deliberation costs to sweep
+                        if strategy in ("value_based", "deliberation_cost"):
+                            costs = self.deliberation_costs
+                        else:
+                            costs = [0.0]  # Irrelevant for this strategy
+
+                        for cost in costs:
+                            config = ExperimentConfig(
+                                grid_size=self.grid_size,
+                                num_keys=self.num_keys,
+                                max_steps=self.max_steps,
+                                goal_change_mode=self.goal_change_mode,
+                                goal_change_step=self.goal_change_step,
+                                change_severity=severity,
+                                mismatch_type=mismatch_type,
+                                mismatch_threshold=threshold,
+                                termination_strategy=strategy,
+                                deliberation_cost=cost,
+                                num_episodes=self.num_episodes,
+                                seed=self.base_seed + config_index,
+                                output_dir=f"{self.output_dir}/config_{config_index:04d}",
+                            )
+                            configs.append(config)
+                            config_index += 1
+
+        return configs

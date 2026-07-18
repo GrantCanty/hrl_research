@@ -1,0 +1,360 @@
+"""
+Experiment runner: main episode loop.
+
+Implements the episode structure from the proposal (Section 8.3):
+1. Reset environment → initial goal g_1
+2. Meta-policy selects o_1 = NavigateTo(g_1)
+3. For each step:
+   a. Goal-change generator: check if g changes
+   b. Compute M(s, o, g)
+   c. Evaluate β(s, o, g) → should_terminate?
+   d. If terminate: meta-policy reselects
+   e. Execute primitive action from active option's π_o
+   f. Log step data
+4. Compute episode metrics
+5. Log episode summary
+
+Reference: hrl_report.tex Section 8.3 — Episode Structure.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Dict, List, Optional, Type
+
+import numpy as np
+from tqdm import tqdm
+
+from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv, GOAL_COLORS
+from hrl_termination.envs.goal_change_generator import (
+    ChangeFrequency,
+    ChangeSeverity,
+    TriggerMode,
+)
+from hrl_termination.experiments.configs import ExperimentConfig
+from hrl_termination.logging.episode_logger import (
+    EpisodeLogger,
+    EpisodeRecord,
+    GoalChangeRecord,
+    OptionSwitchRecord,
+    StepRecord,
+)
+from hrl_termination.logging.metrics import AggregateMetrics, MetricsComputer
+from hrl_termination.mismatch.base_mismatch import MismatchDetector
+from hrl_termination.mismatch.geometric import GeometricMismatch
+from hrl_termination.mismatch.goal_identity import GoalIdentityMismatch
+from hrl_termination.mismatch.predictive import PredictiveMismatch
+from hrl_termination.mismatch.value_based import ValueBasedMismatch
+from hrl_termination.options.meta_policy import GreedyMetaPolicy
+from hrl_termination.options.navigate_to import NavigateToOption
+from hrl_termination.oracle.bfs_oracle import BFSOracle
+from hrl_termination.termination.base_termination import TerminationStrategy
+from hrl_termination.termination.deliberation_cost import DeliberationCostTermination
+from hrl_termination.termination.fixed_duration import FixedDurationTermination
+from hrl_termination.termination.goal_reached import GoalReachedTermination
+from hrl_termination.termination.immediate import ImmediateTermination
+from hrl_termination.termination.learned import LearnedTermination
+from hrl_termination.termination.value_based import ValueBasedTermination
+
+
+# ---------------------------------------------------------------------------
+# Factory functions
+# ---------------------------------------------------------------------------
+
+def create_mismatch_detector(name: str) -> MismatchDetector:
+    """Create a mismatch detector by name."""
+    detectors = {
+        "goal_identity": GoalIdentityMismatch,
+        "geometric": GeometricMismatch,
+        "value_based": ValueBasedMismatch,
+        "predictive": PredictiveMismatch,
+    }
+    if name not in detectors:
+        raise ValueError(
+            f"Unknown mismatch type: {name}. "
+            f"Available: {list(detectors.keys())}"
+        )
+    return detectors[name]()
+
+
+def create_termination_strategy(
+    name: str, config: ExperimentConfig
+) -> TerminationStrategy:
+    """Create a termination strategy by name."""
+    if name == "fixed_duration":
+        return FixedDurationTermination(fixed_steps=config.fixed_duration_steps)
+    elif name == "goal_reached":
+        return GoalReachedTermination()
+    elif name == "immediate":
+        return ImmediateTermination()
+    elif name == "value_based":
+        return ValueBasedTermination(deliberation_cost=config.deliberation_cost)
+    elif name == "learned":
+        return LearnedTermination(
+            num_options=config.num_keys,
+            num_goals=config.num_keys,
+            goal_names=GOAL_COLORS[:config.num_keys],
+            threshold=config.mismatch_threshold,
+        )
+    elif name == "deliberation_cost":
+        return DeliberationCostTermination(
+            base_cost=config.deliberation_cost,
+            step_penalty=config.deliberation_step_penalty,
+            switch_penalty=config.deliberation_switch_penalty,
+        )
+    else:
+        raise ValueError(
+            f"Unknown termination strategy: {name}. "
+            f"Available: fixed_duration, goal_reached, immediate, "
+            f"value_based, learned, deliberation_cost"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Experiment runner
+# ---------------------------------------------------------------------------
+
+class ExperimentRunner:
+    """
+    Main experiment loop.
+
+    Runs episodes with a configured environment, mismatch detector,
+    termination strategy, and meta-policy. Logs results and computes
+    aggregate metrics.
+
+    Parameters
+    ----------
+    config : ExperimentConfig
+        Full experiment configuration.
+    """
+
+    def __init__(self, config: ExperimentConfig):
+        self.config = config
+        self.logger = EpisodeLogger(output_dir=config.output_dir)
+
+        # Build goal-change config dict
+        self._goal_change_config = {
+            "mode": TriggerMode(config.goal_change_mode),
+            "severity": ChangeSeverity(config.change_severity),
+            "frequency": ChangeFrequency.SINGLE if config.num_switches == 1
+            else ChangeFrequency.MULTI,
+            "fixed_change_step": config.goal_change_step,
+            "random_window": config.goal_change_window,
+            "max_switches": config.num_switches,
+            "decoy_duration": config.decoy_duration,
+        }
+
+        # Create components
+        self.mismatch_detector = create_mismatch_detector(config.mismatch_type)
+        self.termination_strategy = create_termination_strategy(
+            config.termination_strategy, config
+        )
+        self.meta_policy = GreedyMetaPolicy()
+
+    def run(self) -> AggregateMetrics:
+        """
+        Run all episodes and return aggregate metrics.
+
+        Returns
+        -------
+        AggregateMetrics
+            Aggregated results across all episodes.
+        """
+        # Save config
+        output_dir = Path(self.config.output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with open(output_dir / "config.json", "w") as f:
+            json.dump(self.config.to_dict(), f, indent=2, default=str)
+
+        # Run episodes
+        episodes: List[EpisodeRecord] = []
+        iterator = range(self.config.num_episodes)
+        if self.config.verbose:
+            iterator = tqdm(iterator, desc=self.termination_strategy.name)
+
+        for ep_idx in iterator:
+            record = self._run_episode(ep_idx)
+            episodes.append(record)
+
+        # Compute aggregate metrics
+        metrics = MetricsComputer.compute(
+            episodes,
+            termination_strategy=self.termination_strategy.name,
+            mismatch_type=self.mismatch_detector.name,
+        )
+
+        # Save metrics
+        with open(output_dir / "metrics.json", "w") as f:
+            json.dump(metrics.to_dict(), f, indent=2)
+
+        return metrics
+
+    def _run_episode(self, episode_id: int) -> EpisodeRecord:
+        """Run a single episode following the proposal's structure."""
+        config = self.config
+        episode_seed = config.seed + episode_id
+
+        # Create environment
+        env = DynamicGoalEnv(
+            grid_size=config.grid_size,
+            num_keys=config.num_keys,
+            key_positions=config.key_positions,
+            max_steps=config.max_steps,
+            goal_change_config=self._goal_change_config,
+            seed=episode_seed,
+        )
+
+        # Reset
+        obs, info = env.reset(seed=episode_seed)
+        initial_goal = info["current_goal"]
+        grid_state = env.get_grid_state()
+
+        # Create options library
+        options = {
+            color: NavigateToOption(target_color=color)
+            for color in env.goal_colors
+        }
+
+        # Reset termination strategy
+        self.termination_strategy.reset()
+
+        # Select initial option
+        active_option = self.meta_policy.select_option(
+            grid_state, initial_goal, options
+        )
+
+        # Start logging
+        self.logger.start_episode(
+            episode_id=episode_id,
+            initial_goal=initial_goal,
+            termination_strategy=self.termination_strategy.name,
+            mismatch_type=self.mismatch_detector.name,
+        )
+
+        # Episode loop
+        done = False
+        total_reward = 0.0
+        option_step_count = 0
+        first_goal_change_step = None
+        agent_pos_at_change = None
+
+        while not done:
+            grid_state = env.get_grid_state()
+            current_goal = env.current_goal
+
+            # Compute mismatch
+            mismatch = self.mismatch_detector.compute(
+                grid_state, active_option, current_goal
+            )
+
+            # Check if mismatch crosses threshold
+            if mismatch > config.mismatch_threshold:
+                self.logger.log_mismatch_detection(env.step_count)
+
+            # --- Termination logic ---
+            # 1. Check if the option has naturally completed (β_o fires)
+            natural_termination = active_option.termination(grid_state) >= 1.0
+
+            # 2. Evaluate the objective-aware termination strategy β(s,o,g)
+            strategy_termination = self.termination_strategy.should_terminate(
+                state=grid_state,
+                active_option=active_option,
+                current_goal=current_goal,
+                mismatch_signal=mismatch,
+                step_count=option_step_count,
+                goal_changed=env.goal_changed_this_step,
+            )
+
+            # 3. Decide whether to switch options:
+            #    - Natural termination: ALWAYS reselect (option is done)
+            #    - Strategy termination + goal mismatch: reselect to new goal
+            should_switch = False
+            switch_reason = ""
+
+            if natural_termination:
+                # Option completed its sub-goal — always reselect
+                should_switch = True
+                switch_reason = "natural"
+            elif strategy_termination and active_option.target_goal != current_goal:
+                # Strategy says terminate and we're targeting the wrong goal
+                should_switch = True
+                switch_reason = "termination_strategy"
+
+            if should_switch:
+                old_option_name = active_option.name
+                active_option = self.meta_policy.select_option(
+                    grid_state, current_goal, options
+                )
+                option_step_count = 0
+
+                self.logger.log_option_switch(OptionSwitchRecord(
+                    step=env.step_count,
+                    old_option=old_option_name,
+                    new_option=active_option.name,
+                    reason=switch_reason,
+                ))
+
+            # Execute primitive action
+            action = active_option.policy(grid_state)
+            obs, reward, terminated, truncated, info = env.step(action)
+            option_step_count += 1
+            total_reward += reward
+            done = terminated or truncated
+
+            # Log goal change if it happened
+            if info.get("goal_changed", False):
+                event = info["goal_change_event"]
+                if event is not None:
+                    self.logger.log_goal_change(GoalChangeRecord(
+                        step=env.step_count,
+                        old_goal=event.old_goal,
+                        new_goal=event.new_goal,
+                        severity=event.severity.value,
+                        is_decoy=event.is_decoy,
+                    ))
+                    if first_goal_change_step is None:
+                        first_goal_change_step = env.step_count
+                        agent_pos_at_change = info.get("agent_pos")
+
+            # Log step
+            self.logger.log_step(StepRecord(
+                step=env.step_count,
+                agent_pos=info.get("agent_pos", (0, 0)),
+                agent_dir=info.get("agent_dir", 0),
+                active_option=active_option.name,
+                current_goal=current_goal,
+                goal_changed=info.get("goal_changed", False),
+                change_type=info["goal_change_event"].severity.value
+                    if info.get("goal_change_event") else None,
+                mismatch_score=mismatch,
+                termination_triggered=should_switch,
+                action_taken=action,
+                reward=reward,
+                done=done,
+            ))
+
+        # Compute oracle steps
+        grid_state = env.get_grid_state()
+        final_goal = env.current_goal
+        oracle_result = BFSOracle.compute_optimal(
+            walkable=grid_state["walkable"],
+            agent_start_pos=tuple(env.agent_pos)
+                if agent_pos_at_change is None
+                else info.get("agent_pos", tuple(env.agent_pos)),
+            key_positions=grid_state["key_positions"],
+            initial_goal=initial_goal,
+            goal_change_step=first_goal_change_step,
+            final_goal=final_goal if first_goal_change_step else None,
+            agent_path_at_change=agent_pos_at_change,
+        )
+
+        # End episode
+        record = self.logger.end_episode(
+            success=terminated and reward > 0,
+            total_reward=total_reward,
+            oracle_steps=oracle_result.total_steps,
+        )
+
+        env.close()
+        return record

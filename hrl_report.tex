@@ -1,0 +1,400 @@
+\documentclass[12pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage[colorlinks=true,linkcolor=black,citecolor=blue,urlcolor=blue]{hyperref}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{natbib}
+\usepackage{booktabs}
+
+\title{Objective-Aware Option Termination in Hierarchical Reinforcement Learning}
+\author{Master's Research Project}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Hierarchical Reinforcement Learning (HRL) utilises temporally extended actions, known as options, to solve complex, long-horizon tasks. A critical challenge arises when an agent's objective changes dynamically while an option is actively executing. This report formalises a Master-level research project addressing the problem of \emph{objective-aware option termination}, mathematically captured by the goal-conditioned termination function $\beta(s, o, g)$. We structure the underlying literature, tracing the evolution from traditional flat reinforcement learning limitations to advanced option discovery, interruption, and context-adaptive strategies. We identify a research gap concerning the responsiveness--stability trade-off under exogenous goal reassignment, formalise a dynamic-goal MiniGrid experiment, and propose a systematic comparison of six termination strategies ranging from na\"ive fixed-duration baselines to learned termination functions that collectively span the responsiveness--stability spectrum. The work is divided across two complementary student tracks: goal-aware mismatch detection $M(s, o, g)$ and objective-aware termination strategies $\beta(s, o, g)$.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%----------------------------------------------------------------------
+\section{Introduction}
+\label{sec:intro}
+%----------------------------------------------------------------------
+
+Reinforcement learning (RL) is a general computational framework for building agents that learn to maximise a scalar reward from their experience. Standard RL agents make decisions and produce actions at every single discrete timestep. However, as control tasks scale in complexity, effective reward maximisation requires reasoning over vast horizons which is a challenge that flat RL struggles to meet due to exponential growth in the state-action space. Hierarchical reinforcement learning (HRL) formalises the ability to flexibly reason over different timescales by developing agents that learn, predict, and act at multiple levels of abstraction~\citep{sutton1999between,hutsebaut2022survey,klissarov2024discovering}.
+
+At the core of HRL is the concept of \emph{temporal abstraction}, which enables agents to execute long-duration actions called \emph{options} or \emph{skills}. An active research area within the options framework is the formulation of the termination condition which is the explicit mathematical decision of when an ongoing option should stop executing. While substantial research has explored predefined, value-driven, and learned termination signals, this project isolates a highly specific and novel problem: \textbf{objective-aware option termination}.
+
+In highly dynamic, non-stationary environments, the overarching objective $g$ provided to an agent may change while an option is mid-execution. For example, consider an agent executing the option ``Navigate to Red Key.'' Halfway to the destination, a higher-level manager or external system shifts the objective to ``Reach Blue Key.'' The agent is now faced with a critical decision: should it continue the current option, terminate and replan, or incur a switching cost to adapt? This decision is formally captured by expanding the traditional termination function into a goal-conditioned variant $\beta(s, o, g)$. The primary research question driving this project is:
+
+\begin{quote}
+\emph{How should an HRL agent decide whether to continue or terminate an ongoing option when the objective changes during execution?}
+\end{quote}
+
+%----------------------------------------------------------------------
+\section{Research Gap and Contributions}
+\label{sec:gap}
+%----------------------------------------------------------------------
+
+Despite significant progress in option termination methods, existing approaches do not account for exogenous changes to the agent's objective during option execution. This section identifies the specific gap in the literature that the present work addresses.
+
+\subsection{Positioning in the HRL Taxonomy}
+
+The project occupies a specific, narrow node in the broader HRL landscape:
+\begin{align*}
+\text{RL} \;\to\; \text{HRL} \;\to\; \text{Options/Skills} \;\to\; \text{Option Termination} \\
+\to\; \text{Context-Adaptive Termination} \;\to\; \textbf{Objective-Aware Termination}
+\end{align*}
+Each level to the left is well established in the literature. Option termination has been studied as a function of state $\beta(s)$, of state and option $\beta(s,o)$, of execution duration (TRIO~\citep{mann2014trio}), of representation quality (the Termination Critic~\citep{harutyunyan2019termination}), and of inter-agent predictability (the dynamic termination Bellman equation~\citep{han2019dynamic}). What remains comparatively unaddressed is termination as a function of an \emph{explicitly changing external objective} in the case where $g$ itself is reassigned mid-option by a process outside the agent's control, such as a human operator, a higher-level planner, or a non-stationary task curriculum.
+
+\subsection{The Gap}
+
+We identify the gap as a conjunction of three claims, each grounded in the literature reviewed in subsequent sections.
+
+First, \textbf{termination is rarely conditioned on an explicit goal variable}. Option-Critic~\citep{bacon2017option}, TRIO, and the deliberation-cost line of work define $\beta$ over $(s)$ or $(s, o)$. Goal-conditioned RL conditions the \emph{policy} on $g$, but the termination literature surveyed does not symmetrically condition $\beta$ on $g$.
+
+Second, \textbf{the closest precedent addresses a different non-stationarity}. Han et al.'s dynamic termination Bellman equation~\citep{han2019dynamic} reacts to other agents' evolving behaviour in a multi-agent setting, not to a redefinition of the acting agent's own objective. The triggering signal, the cost structure, and the appropriate response differ fundamentally: an agent does not need to discard its current skill because a teammate moved. It instead needs to discard its current skill because the skill no longer serves any current purpose.
+
+Third, \textbf{detection and decision are conflated in most existing work}. Interruption methods such as TRIO and Learning to Interrupt~\citep{li2019learning} bundle ``has something changed'' and ``should I stop'' into a single value comparison. We argue these are separable sub-problems. Detecting that option $o$ is now goal-inconsistent, and deciding how and when to act on that detection. This separation permits a cleaner study of the responsiveness-stability trade-off.
+
+\subsection{Formal Problem Statement}
+
+We define the goal-conditioned termination function
+\begin{equation}
+\beta : \mathcal{S} \times \Omega \times \mathcal{G} \to [0,1], \qquad \beta(s, o, g),
+\end{equation}
+where $\mathcal{G}$ is the space of objectives the environment may assign. This function is supported by an auxiliary mismatch signal
+\begin{equation}
+M : \mathcal{S} \times \Omega \times \mathcal{G} \to \mathbb{R}, \qquad M(s, o, g),
+\end{equation}
+which quantifies the degree to which the active option $o$, in state $s$, remains a sensible course of action under objective $g$. The central trade-off is between \emph{responsiveness}---minimising the delay and the number of wasted environment steps between the goal change ($g_1 \to g_2$) and the agent's termination of the now-obsolete option---and \emph{stability}---avoiding termination triggered by noise, transient mismatch signals, or goal changes that do not actually conflict with the current option (e.g., partially overlapping sub-goals), which would otherwise cause option degeneracy and excess deliberation cost.
+
+This framing is intentionally narrow. We are not proposing a new option-discovery method, a new intra-option policy class, or a new exploration strategy. The contribution is isolated to the termination decision under exogenous, agent-external goal reassignment, which is a setting that is under-specified in the current literature despite being common in practical multi-task and human-in-the-loop deployments, such as a household robot whose task is changed mid-execution by a user.
+
+%----------------------------------------------------------------------
+\section{Traditional RL, Limitations, and Hierarchical Reinforcement Learning}
+\label{sec:flat-rl}
+%----------------------------------------------------------------------
+
+Reinforcement learning formalises sequential decision-making as a Markov Decision Process (MDP), defined by the tuple $(\mathcal{S}, \mathcal{A}, P, R, \gamma)$. Here $\mathcal{S}$ is a finite set of states, $\mathcal{A}$ is a finite set of actions, $P(s' \mid s, a)$ specifies the probability of transitioning to state $s'$ after taking action $a$ in state $s$, $R(s, a)$ is the expected immediate reward, and $\gamma \in [0,1)$ is a discount factor that controls the relative importance of future rewards. At each discrete timestep $t$, the agent observes the current state $s_t \in \mathcal{S}$, selects a primitive action $a_t \in \mathcal{A}$ according to its policy $\pi(a \mid s)$, receives a scalar reward $r_t = R(s_t, a_t)$, and transitions to a successor state $s_{t+1} \sim P(\cdot \mid s_t, a_t)$.
+
+The agent's objective is to learn a policy $\pi^*$ that maximises the expected discounted return $G_t = \sum_{k=0}^{\infty} \gamma^k r_{t+k}$. This objective is characterised by two central quantities: the state-value function $V^\pi(s) = \mathbb{E}_\pi[G_t \mid s_t = s]$, which estimates the expected return from state $s$ under policy $\pi$, and the action-value function $Q^\pi(s, a) = \mathbb{E}_\pi[G_t \mid s_t = s, a_t = a]$, which estimates the expected return after taking action $a$ in state $s$ and then following $\pi$. Both functions satisfy the Bellman equations, which express the value of a state (or state-action pair) recursively in terms of the values of its successors. Classical algorithms such as Q-learning and SARSA exploit these recursive relationships to iteratively approximate $Q^*$ from sampled experience, while policy gradient methods directly optimise the parameters of a differentiable policy $\pi_\theta$.
+
+While this framework is general and foundational, it encounters fundamental difficulties as tasks grow in complexity. The following subsections identify four core limitations of flat RL that motivate the transition to hierarchical methods.
+
+\subsection{Limitations of Traditional Reinforcement Learning}
+
+\subsubsection{The Credit Assignment Problem}
+
+In flat RL, an agent must determine which of potentially thousands of primitive actions in a trajectory were responsible for an eventual reward. Because value updates propagate backward one step at a time, learning about temporally distant outcomes is highly inefficient. Long-horizon tasks incur the \emph{action-gap}, where the value difference between competing primitive actions shrinks toward zero, making accurate value estimation impractical without abstraction.
+
+\subsubsection{Sample Inefficiency and Exploration}
+
+Flat agents explore one primitive action at a time, producing undirected random walks that are unlikely to reach distant reward-bearing states within a tractable number of episodes. The problem is acute in sparse-reward settings, where the vast majority of trajectories yield no learning signal and the agent must stumble upon informative states by chance.
+
+\subsubsection{Lack of Transfer and Reusability}
+
+Flat RL produces monolithic policies: a single state-to-action mapping optimised for one task that cannot be decomposed or reused. When the reward function changes or the agent faces a structurally similar but distinct environment, learning must restart from scratch, forfeiting any previously acquired behavioural competence.
+
+\subsubsection{State-Action Space Explosion}
+
+As state spaces, action sets, and planning horizons grow, the number of possible trajectories increases exponentially. This \emph{curse of dimensionality} renders flat value estimation and planning computationally intractable for realistic control problems, even with function approximation.
+
+\subsection{Hierarchical Reinforcement Learning}
+
+Hierarchical reinforcement learning addresses these limitations by introducing multiple levels of abstraction into the decision-making process. Rather than selecting a primitive action at every timestep, an HRL agent decomposes complex tasks into sequences of temporally extended sub-behaviours commonly called \emph{options}, \emph{skills}, or \emph{macro-actions} that encapsulate coherent strategies spanning many timesteps~\citep{hutsebaut2022survey,klissarov2024discovering}. A higher-level policy selects which sub-behaviour to execute, and a lower-level policy carries it out until a termination condition is met.
+
+Early HRL methodologies relied on problem-specific models that structurally divided the state or value space. Feudal RL~\citep{vezhnevets2017feudal} separates decision-making into a ``manager'' that sets abstract subgoals and ``workers'' that achieve them via primitive actions, using information hiding to enforce abstraction boundaries. The MAXQ framework decomposes the value function itself into a structured graph of tasks and subtasks. Hierarchies of Abstract Machines (HAMs) use finite state machines that invoke each other like software subroutines~\citep{ryan2002using}. While these approaches demonstrated the power of hierarchical decomposition, their reliance on handcrafted, domain-specific design limited scalability and precluded automatic abstraction discovery.
+
+Despite these early limitations, the core principle of temporal abstraction directly addresses each of the flat RL shortcomings identified above. It compresses the credit assignment chain from hundreds of primitive steps to a handful of option-level decisions, where the action-gap is larger and more informative. It enables \emph{structured exploration}, allowing agents to commit to coherent behaviours that reach distant states far more efficiently than random primitive walks. It produces modular, reusable sub-policies that can be transferred across tasks, with only the high-level composition needing to be relearned. And it reduces the effective dimensionality of the planning problem by converting the original MDP into a Semi-Markov Decision Process (SMDP) with a smaller action space and shorter effective horizon. The SMDP formulation is formalised in the options framework discussed in the next section.
+
+%----------------------------------------------------------------------
+\section{HRL and The Options Framework}
+\label{sec:hrl-options}
+%----------------------------------------------------------------------
+
+\subsection{The Options Framework and SMDPs}
+
+To overcome the limitations of heavily engineered hierarchies, the options framework~\citep{sutton1999between} provides a generic and comprehensive way to model and train reusable temporal abstractions. By defining temporally extended actions, the options framework converts a standard MDP into a Semi-Markov Decision Process (SMDP), where actions can take variable amounts of time to complete.
+
+A Markovian option $o \in \Omega$ is formally defined by a three-tuple $o = (\mathcal{I}_o, \pi_o, \beta_o)$. The \emph{initiation set} $\mathcal{I}_o \subseteq \mathcal{S}$ denotes the subset of states in which the option is available to be triggered. The \emph{intra-option policy} $\pi_o(a \mid s)$ is a low-level mapping from states to a probability distribution over primitive actions. The \emph{termination function} $\beta_o(s) \to [0,1]$ defines the probability that the option halts execution in state $s$. In the traditional call-and-return execution model, an agent uses a higher-level policy over options, $\pi_\Omega(o \mid s)$, to select an available option $o$. The agent then follows the intra-option policy $\pi_o$ until the stochastic termination condition $\beta_o$ halts execution, at which point the meta-policy selects a new option.
+
+\subsection{Option Discovery and Bottleneck States}
+
+A significant challenge in the options framework is \emph{option discovery}, the process of autonomously identifying useful subgoals and creating options to reach them. A common approach is identifying bottleneck states, which are states frequently visited on successful trajectories but rarely on unsuccessful ones~\citep{bagaria2020option}. Bottlenecks can be interpreted as ``accumulation'' nodes in a graph where many paths coincide. Algorithms like Q-Cut model trajectories as graphs and find minimum cuts to identify these bottlenecks. Other methods utilise betweenness centrality to count how many shortest paths pass through a specific state, designating highly central states as subgoals for new options. Additionally, the Skill Chaining algorithm constructs options by working backward from a goal, creating an option to reach the goal, and then defining the initiation set of that option as the target for the next option in the chain.
+
+\subsection{The Option-Critic Architecture}
+
+Historically, learning options required the manual specification of subgoals. A major breakthrough in autonomous option discovery was the Option-Critic architecture~\citep{bacon2017option}. The Option-Critic framework derives policy gradient theorems for options, enabling an agent to simultaneously learn both the internal intra-option policies and the termination conditions in an end-to-end fashion, without relying on pseudo-rewards or subgoals.
+
+By extending the policy gradient theorem to the SMDP level, Option-Critic updates the option policies utilising the intra-option Q-learning target and improves termination functions using the advantage function over options, defined as $A_\Omega(s', \omega) = Q_\Omega(s', \omega) - V_\Omega(s')$. The gradient of the expected discounted return with respect to the termination parameters updates the termination logic to halt when the value of the current option falls below the value of the general policy over options. This breakthrough made it feasible to autonomously discover modular, composable skills directly from an environment's reward signal. However, this framework generally assumes a stationary underlying task objective---a limitation our project directly addresses.
+
+%----------------------------------------------------------------------
+\section{Option Termination: Theory and Learning}
+\label{sec:termination-theory}
+%----------------------------------------------------------------------
+
+\subsection{The Dilemma of Option Duration}
+
+The termination function $\beta$ is the critical mechanism that controls the temporal extent of an option. Standard RL taxonomies classify termination into state-only termination $\beta(s)$ and state-option termination $\beta(s, o)$. The termination condition intrinsically links learning efficiency to solution quality. Planning with longer, temporally extended options yields significantly faster convergence and more structured exploration, acting similarly to multi-step $\lambda$-returns in standard RL. However, if the learned options are suboptimal and cannot perfectly express the optimal primitive policy, enforcing long option durations restricts the agent's flexibility and yields a poorer overall solution. Thus, the termination condition puts learning efficiency directly at odds with solution quality.
+
+\subsection{Learning with Off-Policy Termination: $Q(\beta)$}
+
+To resolve the dilemma between the efficiency of long options and the solution quality of shorter options, Harutyunyan et al.~\citep{harutyunyan2018learning} proposed decoupling the behaviour termination condition $\zeta$ (how long an option is actually followed) from the target termination condition $\beta$ (what factors into the solution update). By defining a general off-policy termination algorithm called $Q(\beta)$, the agent can execute long behaviour options to maintain rapid exploration and fast convergence, while mathematically updating the target policy with respect to a different, shorter termination condition $\beta$.
+
+The $Q(\beta)$ algorithm introduces off-policy corrections. It evaluates the degree of partial ``off-policy-ness'': at the next state, with weight $1 - \beta_o(S_{t+1})$, the option is assumed to continue (``on-policy''), and with weight $\beta_o(S_{t+1})$, the option terminates, relying on the ``off-policy'' value with respect to the overarching policy over options. Theoretical analysis of this decoupling proves that learning about shorter target options from longer behaviour options is asymptotically more efficient than on-policy learning, effectively allowing agents to optimise for fine primitive control while benefiting from temporally extended exploration.
+
+\subsection{The Termination Critic}
+
+A further refinement asks not just when to stop, but what makes a stopping point good from a representation-learning perspective. The Termination Critic~\citep{harutyunyan2019termination} frames termination as a separate optimisation problem: it learns a termination policy that makes the option's resulting state distribution maximally predictable, independent of the reward-maximising policy gradient used to learn the intra-option behaviour. This decouples ``termination for reward'' from ``termination for representation quality,'' reducing degenerate single-step options and producing terminations aligned with semantically coherent sub-tasks. This idea is conceptually important for our project: it demonstrates that termination can be optimised for a criterion other than instantaneous value comparison and in our case, goal-consistency rather than state-predictability.
+
+\subsection{Option Degeneracy and Deliberation Costs}
+
+When algorithms like Option-Critic learn termination functions purely to optimise expected return, the termination gradient mathematically tends to shrink options over time. This phenomenon, known as \emph{option degeneracy}, occurs because an optimal policy can always be represented using primitive actions alone; the options collapse into single-step actions, reverting the hierarchical architecture back into a flat MDP~\citep{harb2018deliberation}.
+
+To preserve temporal abstraction and combat this instability, researchers introduced the concept of a \emph{deliberation cost} or \emph{switching cost}. By adding a small penalty margin to the termination gradient's advantage function, the agent is discouraged from terminating the current option unless the value of switching to a new option exceeds the value of continuing by at least the margin of the deliberation cost. This stabilises the hierarchy, preventing hyper-reactive switching and effectively stretching the duration of the learned options.
+
+%----------------------------------------------------------------------
+\section{Termination Strategies in the Literature}
+\label{sec:strategies-lit}
+%----------------------------------------------------------------------
+
+Beyond continuous gradient-based learning of $\beta$, the literature explores several explicit strategic mechanisms for interrupting and terminating options.
+
+\subsection{Time-Regularised Interruption (TRIO)}
+
+Executing an option until its natural termination can be severely suboptimal if the option is poorly matched to the domain. To address this, Sutton et al.\ originally introduced a basic interruption rule allowing an agent to terminate early if the value of switching exceeds continuing. However, applying this interruption iteratively shrinks option durations to single steps.
+
+To counteract this, the Time-Regularised Interrupting Options (TRIO) algorithm~\citep{mann2014trio} incorporates an Interrupting Bellman operator combined with a time-based regularisation term. TRIO penalises options for terminating too quickly by making the termination probability a function of both the state and the execution duration~$t$. It introduces a penalty function $\rho(t, \lambda)$ where $\lambda$ dictates the degree of regularisation. As $\lambda$ approaches~1, the option is mathematically forced to run longer, ensuring that Interrupting Option Value Iteration converges to an optimal option set without collapsing high-level skills into primitive actions.
+
+\subsection{Multi-Agent Dynamic Termination}
+
+A closely related, and directly relevant, mechanism comes from multi-agent HRL. Han et al.~\citep{han2019dynamic} observe that in a multi-agent system, an agent's optimal policy depends on the policies of others, which makes predicting and reacting to changes in other agents' behaviour a central problem. Broadcasting one's currently executing option as an ``intention'' signal is one solution, but it creates inflexibility when options are long and the environment is dynamic; conversely, adjusting the executed option at every step improves flexibility but causes inconsistency between an agent's broadcast intention and its actual behaviour. To resolve this, they propose a dynamic termination Bellman equation that lets an agent flexibly terminate its option to balance flexibility against predictability, demonstrating the approach on multi-agent pursuit and taxi tasks.
+
+This is the closest published precedent to objective-aware termination: it treats $\beta$ as a function that must respond to a changing external context (other agents' behaviour) rather than a fixed condition evaluated purely on $(s, o)$. Our project transposes this idea from inter-agent predictability to single-agent objective change, making it a distinct and, to our knowledge, unaddressed setting.
+
+\subsection{Option Interruption in Deep RL}
+
+The Learning to Interrupt framework~\citep{li2019learning} explicitly embeds learnable termination functions inside otherwise deterministic, human-designed options. This hybrid architecture relies on the insight that learning entire skills from scratch on physical robots is dangerous and sample-inefficient. Instead, the agent utilises predefined expert knowledge (such as robust obstacle avoidance routines) but maintains a learned interruption mechanism $\beta_\omega(s)$ to respond quickly to dynamic changes in the external environment. For instance, if an agent is executing an option to navigate a hallway and that hallway suddenly becomes blocked by a dynamic obstacle, the interruption mechanism allows the agent to flexibly switch its policy rather than blindly executing the option to its predefined end, demonstrating a profound increase in exploration efficiency and safety.
+
+%----------------------------------------------------------------------
+\section{Related Areas}
+\label{sec:related}
+%----------------------------------------------------------------------
+
+The challenge of objective-aware termination intersects with several related subfields of HRL, which provide essential supporting mechanisms.
+
+\subsection{Context-Adaptive and Goal-Conditioned RL}
+
+Context-adaptive HRL moves beyond state-only abstraction. The Options of Interest framework~\citep{khetarpal2020options} generalises the rigid binary concept of initiation sets $\mathcal{I}_o$ into continuous, differentiable interest functions $I_\omega(s)$. By restricting the availability of options to relevant regions of the state space based on a threshold $k$, interest functions control the complexity of the agent's decision-making. The Option-Critic gradients are mathematically adapted to incorporate the interest function, leading to options that are highly specialised to specific regions of the state space and protecting previously learned knowledge from catastrophic forgetting.
+
+Furthermore, Situationally Aware Options (SAOs)~\citep{mankowitz2017situationally} incorporate contextual awareness directly into the option structure. SAOs feature an awareness parameter that controls the vigour or execution style of the option based on current situational factors such as winning or losing a game, or navigating risky environments. By jointly learning this awareness parameter and the inter-option policy within a Probabilistic Goal SMDP (PG-SMDP), the agent can dynamically adapt its behaviour without relearning intra-option policies.
+
+\subsection{Robust Options}
+
+Model uncertainty in dynamical systems requires options to operate across non-stationary transition dynamics. The Robust Options Policy Iteration (ROPI) algorithm optimises robust options using a Robust Projected Value Iteration (RPVI) step paired with a robust policy gradient. The robust TD error selects the transition function from a predefined uncertainty set that generates the worst-case value, ensuring that the learned option policy maintains performance despite severe feature-based model misspecification.
+
+\subsection{Exogenous Termination and TerMDPs}
+
+While objective-aware termination evaluates internal agent goals, related research addresses external termination. The Termination Markov Decision Process (TerMDP)~\citep{tennant2023terminator} models environments where an exogenous, non-Markovian observer (such as a human operator) can interrupt and terminate the agent's operation if undesirable behaviour accumulates. This relates to objective-aware termination by formalising how agents adapt their execution spans in response to exogenous signals, although the trigger in that setting is an external observer's judgement rather than a redefinition of the agent's own goal.
+
+%----------------------------------------------------------------------
+\section{Experimental Design: MiniGrid with Dynamic Goals}
+\label{sec:experiment}
+%----------------------------------------------------------------------
+
+\subsection{Environment Specification}
+
+We propose building on the MiniGrid library~\citep{chevalierboisvert2018minigrid} given its lightweight, fully-observable or partially-observable grid-world API and its established use in HRL and options research, including in the Options of Interest evaluation. The base environment consists of an $N \times N$ grid (we recommend starting at $8 \times 8$, scaling to $12 \times 12$ for harder configurations) containing walls and $K \geq 2$ coloured keys (e.g., red, blue, green, yellow) placed at fixed or randomised positions per episode. The agent operates in a discrete action space $\{\texttt{turn\_left},\; \texttt{turn\_right},\; \texttt{move\_forward},\; \texttt{pick\_up}\}$ and has access to a library of pre-trained or hand-specified primitive options $o_{\text{color}} = \texttt{NavigateTo}(\text{color})$, implemented either as scripted shortest-path controllers (for a clean, controlled first pass) or as small pre-trained policies (e.g., trained via PPO on the single-key-reaching task) for a more realistic intra-option policy $\pi_o$.
+
+\subsection{The Goal-Change Generator}
+
+The defining feature of the environment is a \emph{goal-change generator}, a configurable process $g_t \sim P(g_t \mid g_{t-1}, t)$ that governs when and how the objective changes within an episode. The generator is parameterised along three axes.
+
+\textbf{Trigger timing.} Goal changes are sampled either (a) uniformly at random within the episode, (b) at a fixed step for controlled comparison, or (c) conditioned on agent progress (e.g., only after the agent has covered at least $x\%$ of the distance to the original goal, guaranteeing the option is genuinely mid-execution).
+
+\textbf{Change severity.} We distinguish \emph{conflicting} changes (new goal is incompatible with continuing the current option, e.g., Red Key $\to$ Blue Key in opposite corners), \emph{compatible} changes (new goal is reachable via a sub-path of the current option, e.g., Red Key $\to$ a key the agent passes en route), and \emph{decoy} changes (a goal is announced but reverts, used to test against false positives and stability).
+
+\textbf{Frequency.} Single goal-change episodes (one switch per episode) constitute the main study. Multi-switch episodes (two to three switches) serve as a stretch extension once single-switch results are stable.
+
+\subsection{Episode Structure}
+
+A representative episode unfolds as follows. The episode initialises with objective $g_1 = $ ``Reach Red Key'' and the meta-policy selects $o_1 = \texttt{NavigateTo}(\text{Red})$. The agent executes $\pi_{o_1}$ for $t$ steps. At a sampled step $t^*$, the goal-change generator fires: $g_1 \to g_2 = $ ``Reach Blue Key.'' From $t^*$ onward, both $M(s, o_1, g_2)$ (the mismatch signal) and $\beta(s, o_1, g_2)$ (the termination decision) are evaluated at every step. If $\beta$ triggers termination, the meta-policy reselects, ideally choosing $o_2 = \texttt{NavigateTo}(\text{Blue})$. The episode-level cost of this transition (steps lost, deliberation cost incurred) is logged. The episode ends on success (the correct key is reached under the current objective) or on timeout.
+
+\subsection{Why MiniGrid Suffices for This Study}
+
+Because the research question concerns the termination decision logic rather than perception or low-level control, a deliberately simple, fully interpretable environment is a feature, not a limitation. It allows both students to inspect mismatch scores and termination probabilities directly against ground-truth optimal behaviour (which is computable by hand in MiniGrid, e.g., via BFS shortest paths). This transparency is essential for debugging $M$ and $\beta$ and for producing interpretable plots of the responsiveness--stability trade-off.
+
+%----------------------------------------------------------------------
+\section{Student Split and Metrics}
+\label{sec:split}
+%----------------------------------------------------------------------
+
+\subsection{Student~1: Goal-Aware Option Monitoring and Mismatch Detection}
+
+The core question for Student~1 is: \emph{How can the agent detect that the active option $o$ no longer matches the current objective $g$?} This is operationalised through the mismatch signal $M(s, o, g)$, a real-valued score. Candidate formulations are compared in increasing order of sophistication.
+
+A \emph{goal-identity mismatch} provides a binary or discrete signal that fires whenever $g$ changes at all; it is the cheapest signal but ignores compatibility. A \emph{geometric or feature-based mismatch} computes the distance between the option's current target representation and the new goal's representation in a learned or hand-specified feature space, thereby capturing partial compatibility such as shared sub-paths. A \emph{value-based mismatch} takes the form $M(s, o, g) = V_g(s) - Q_g(s, o)$ or a similar comparison of the value of the current option versus the value of an ``ideal'' option under the new goal $g$, estimated via a goal-conditioned value function. Finally, a \emph{predictive mismatch} compares the option's predicted terminal state (or its initiation-set-style ``reachable set'') against what the new goal requires, using a learned forward or termination-state model.
+
+The theoretical grounding for this track draws on goal-conditioned RL (universal value function approximators), non-stationary objective and continual RL framings, and the detection-versus-decision separation argued in Section~\ref{sec:gap}.
+
+Student~1's evaluation metrics include: \emph{detection delay}, the number of steps between the true goal change at $t^*$ and the first step at which $M$ crosses a calibrated threshold (reported as mean $\pm$ standard deviation across episodes, separately for conflicting vs.\ compatible changes); \emph{false positive rate}, the fraction of decoy or compatible-change episodes in which $M$ falsely signals a conflicting mismatch; \emph{wasted steps}, the steps taken under the obsolete option after $t^*$ but before correct detection, measured against the BFS-optimal step count; and an \emph{ROC or precision--recall curve} across thresholds, communicating the detection delay versus false-positive trade-off independently of any single chosen operating point. This curve is the primary artifact that Student~2 consumes to configure threshold-based termination strategies.
+
+\subsection{Student~2: Objective-Aware Termination Strategies}
+
+The core question for Student~2 is: \emph{Given an objective mismatch (signalled by $M$), when exactly should the agent terminate?} This is operationalised through $\beta(s, o, g)$, which translates the (possibly noisy, possibly delayed) mismatch signal into a stop/continue decision. We propose a systematic comparison of six termination strategies, deliberately spanning the full responsiveness--stability spectrum.
+
+\subsubsection{Strategy 1: Fixed-Duration Termination}
+
+The option executes for a pre-specified number of steps $T_{\text{fixed}}$ (or until its native termination condition $\beta_o(s)$ fires), completely ignoring any change in $g$. This serves as the unresponsive baseline and is expected to incur maximum regret when objectives change mid-execution, but to exhibit zero false-positive-induced switching.
+
+\subsubsection{Strategy 2: Goal-Reached Termination}
+
+The option terminates if and only if its original sub-goal has been achieved, irrespective of whether the overarching objective $g$ has changed. This strategy captures the ``finish what you started'' philosophy common in classical options-framework implementations. It is more responsive than fixed-duration termination in the sense that fast options are not needlessly extended, but it remains oblivious to objective changes and may waste significant steps completing a sub-goal that no longer contributes to the agent's current purpose.
+
+\subsubsection{Strategy 3: Immediate Termination When the Objective Changes}
+
+The option is terminated as soon as any goal change is observed, regardless of the magnitude or direction of $M$. This is the maximally responsive strategy, eliminating all wasted steps after $t^*$, but it is expected to be highly unstable: decoy changes and compatible goal switches trigger unnecessary replanning, incurring large deliberation costs and destabilising the option hierarchy.
+
+\subsubsection{Strategy 4: Value-Based Termination}
+
+The agent terminates option $o$ when the estimated value of switching to the best available alternative under the new goal exceeds the value of continuing, net of a deliberation cost $\zeta$:
+\begin{equation}
+\beta(s, o, g) = \mathbf{1}\!\left[Q_g(s, o_{\text{new}}) - \zeta > Q_g(s, o)\right].
+\end{equation}
+This directly extends the Option-Critic and deliberation-cost formulation~\citep{bacon2017option,harb2018deliberation} to be goal-conditioned. The deliberation cost $\zeta$ acts as a stability mechanism: small values of $\zeta$ make the agent more willing to switch (favouring responsiveness), while large values bias toward continuation (favouring stability). Sensitivity analysis over $\zeta$ is a core part of the experimental programme.
+
+\subsubsection{Strategy 5: Learned Termination Function}
+
+A parametric termination function $\beta_\theta(s, o, g)$ is trained end-to-end via a goal-conditioned policy-gradient update analogous to Option-Critic's termination gradient, or via the dynamic termination Bellman equation of Han et al.~\citep{han2019dynamic} adapted from inter-agent predictability to single-agent goal change. In this formulation, the deliberation cost $\zeta$ may itself be state- and context-dependent, learned jointly with $\beta_\theta$. This strategy has the greatest representational capacity but also the highest sample complexity, and its performance relative to the simpler heuristic strategies is an empirical question central to this project.
+
+\subsubsection{Strategy 6: Deliberation-Cost Termination}
+
+Building on the theoretical framework of Harb et al.~\citep{harb2018deliberation}, this strategy explicitly models the \emph{cost of deliberation} as a first-class component of the termination decision. Rather than treating switching cost as a fixed hyperparameter $\zeta$ (as in Strategy~4), deliberation-cost termination incorporates an adaptive penalty that accounts for the computational and opportunity costs of interrupting the current option, re-evaluating the policy over options, and initiating a new skill. The agent terminates only when the expected gain from switching, computed under the new objective $g$, exceeds the accumulated deliberation cost, which may grow with the complexity of the re-planning required. This strategy occupies a middle ground between the fixed-threshold approaches and fully learned termination: it provides a principled, theoretically grounded mechanism for balancing responsiveness and stability without requiring end-to-end gradient-based learning of $\beta_\theta$.
+
+\subsection{Evaluation Metrics for Student~2}
+
+The six strategies are evaluated along five complementary dimensions. \emph{Switching frequency} counts the number of terminations per episode under decoy and compatible-change conditions, where lower values indicate greater stability. \emph{Average episodic return and task success rate} under the post-change objective constitute the primary measures of whether the termination strategy actually helps the agent achieve the new goal. \emph{Regret relative to an oracle} measures the extra steps taken compared to an oracle that terminates and replans exactly at $t^*$ with zero deliberation cost, directly operationalising responsiveness. \emph{Deliberation cost incurred} (cumulative $\zeta$ paid across an episode) directly operationalises stability. Finally, a \emph{combined responsiveness--stability scatter plot} (regret on one axis, switching frequency or false-positive-induced switches on the other) across all six strategies constitutes the single most important figure for the final comparison. This plot is the natural place where Student~1's ROC curve and Student~2's strategy comparison are unified.
+
+\subsection{Integration Point}
+
+Student~1's output is the mismatch signal $M$ and its ROC characteristics, which is the direct input to Student~2's threshold- and value-based strategies. This creates a natural, well-defined handoff: Student~1 delivers a calibrated, characterised signal, and Student~2 delivers a comparison of decision policies built on top of it, including strategies (fixed-duration, goal-reached, immediate, value-based) that do not depend on $M$ at all. This design ensures that the contribution of mismatch detection itself can be isolated in the final results.
+
+%----------------------------------------------------------------------
+\section{Theoretical Grounding}
+\label{sec:theory}
+%----------------------------------------------------------------------
+
+The six termination strategies proposed in this work are grounded in a constellation of established theoretical results. The options framework~\citep{sutton1999between} provides the foundational formalism of initiation sets, intra-option policies, and termination functions. Option-Critic's termination gradient~\citep{bacon2017option} establishes the mechanism by which $\beta$ can be learned end-to-end via policy gradient methods. TRIO's duration regularisation~\citep{mann2014trio} contributes the insight that temporal penalties are necessary to prevent option degeneracy under iterative interruption. The Termination Critic~\citep{harutyunyan2019termination} demonstrates that termination can be optimised for objectives beyond instantaneous value comparison---a principle we extend from state-predictability to goal-consistency. Finally, the dynamic termination Bellman equation~\citep{han2019dynamic}, originally formulated for inter-agent non-stationarity, provides the closest formal precedent for our adaptation to inter-goal non-stationarity in the single-agent setting.
+
+%----------------------------------------------------------------------
+\bibliographystyle{plainnat}
+
+\begin{thebibliography}{19}
+
+\bibitem[Sutton et~al.(1999)]{sutton1999between}
+Sutton, R.~S., Precup, D., \& Singh, S. (1999).
+\newblock Between {MDPs} and semi-{MDPs}: A framework for temporal abstraction in reinforcement learning.
+\newblock \textit{Artificial Intelligence}, 112(1-2), 181--211.
+
+\bibitem[Bacon et~al.(2017)]{bacon2017option}
+Bacon, P.-L., Harb, J., \& Precup, D. (2017).
+\newblock The {Option-Critic} Architecture.
+\newblock In \textit{AAAI} (pp.\ 1726--1734).
+
+\bibitem[Mann et~al.(2014)]{mann2014trio}
+Mann, T.~A., Mankowitz, D.~J., \& Mannor, S. (2014).
+\newblock Time-Regularized Interrupting Options ({TRIO}).
+\newblock In \textit{ICML} (pp.\ 1350--1358).
+
+\bibitem[Harutyunyan et~al.(2018)]{harutyunyan2018learning}
+Harutyunyan, A., Vrancx, P., Bacon, P.-L., Precup, D., \& Now\'{e}, A. (2018).
+\newblock Learning with Options that Terminate Off-Policy.
+\newblock In \textit{AAAI} (pp.\ 3178--3185).
+
+\bibitem[Harutyunyan et~al.(2019)]{harutyunyan2019termination}
+Harutyunyan, A., Dabney, W., Borsa, D., Heess, N., Munos, R., \& Precup, D. (2019).
+\newblock The Termination Critic.
+\newblock In \textit{AISTATS} (pp.\ 2231--2240).
+
+\bibitem[Khetarpal et~al.(2020)]{khetarpal2020options}
+Khetarpal, K., Klissarov, M., Chevalier-Boisvert, M., Bacon, P.-L., \& Precup, D. (2020).
+\newblock Options of Interest: Temporal Abstraction with Interest Functions.
+\newblock In \textit{AAAI} (pp.\ 4444--4451).
+
+\bibitem[Hutsebaut-Buysse et~al.(2022)]{hutsebaut2022survey}
+Hutsebaut-Buysse, M., Mets, K., \& Latr\'{e}, S. (2022).
+\newblock Hierarchical Reinforcement Learning: A Survey and Open Research Challenges.
+\newblock \textit{Machine Learning and Knowledge Extraction}, 4(1), 172--221.
+
+\bibitem[Li et~al.(2019)]{li2019learning}
+Li, T., Pan, J., Zhu, D., \& Meng, M.~Q.-H. (2019).
+\newblock Learning to Interrupt: A Hierarchical Deep Reinforcement Learning Framework for Efficient Exploration.
+\newblock In \textit{IEEE International Conference on Robotics and Automation}.
+
+\bibitem[Harb et~al.(2018)]{harb2018deliberation}
+Harb, J., Bacon, P.-L., Klissarov, M., \& Precup, D. (2018).
+\newblock When Waiting is Not an Option: Learning Options with a Deliberation Cost.
+\newblock In \textit{AAAI}.
+
+\bibitem[Mankowitz et~al.(2016)]{mankowitz2016asap}
+Mankowitz, D.~J., Mann, T.~A., \& Mannor, S. (2016).
+\newblock Adaptive Skills, Adaptive Partitions ({ASAP}).
+\newblock In \textit{Advances in Neural Information Processing Systems} (pp.\ 1588--1596).
+
+\bibitem[Mankowitz et~al.(2017)]{mankowitz2017situationally}
+Mankowitz, D.~J., Tamar, A., \& Mannor, S. (2017).
+\newblock Situationally Aware Options.
+\newblock In \textit{NIPS} (pp.\ 1--13).
+
+\bibitem[Klissarov et~al.(2024)]{klissarov2024discovering}
+Klissarov, M., Bagaria, A., Luo, Z., Konidaris, G., Precup, D., \& Machado, M.~C. (2024).
+\newblock Discovering Temporal Structure: An Overview of Hierarchical Reinforcement Learning.
+\newblock \textit{ArXiv}.
+
+\bibitem[Vezhnevets et~al.(2017)]{vezhnevets2017feudal}
+Vezhnevets, A.~S., Osindero, S., Schaul, T., Heess, N., Jaderberg, M., Silver, D., \& Kavukcuoglu, K. (2017).
+\newblock {FeUdal} Networks for Hierarchical Reinforcement Learning.
+\newblock In \textit{ICML}.
+
+\bibitem[Ryan(2002)]{ryan2002using}
+Ryan, M.~R.~K. (2002).
+\newblock Using Abstract Models of Behaviours to Automatically Generate Reinforcement Learning Hierarchies.
+\newblock In \textit{ICML} (pp.\ 522--529).
+
+\bibitem[Comanici \& Precup(2010)]{comanici2010optimal}
+Comanici, G. \& Precup, D. (2010).
+\newblock Optimal Policy Switching Algorithms for Reinforcement Learning.
+\newblock In \textit{AAMAS} (pp.\ 709--714).
+
+\bibitem[Bagaria \& Konidaris(2020)]{bagaria2020option}
+Bagaria, A. \& Konidaris, G. (2020).
+\newblock Option Discovery using Deep Skill Chaining.
+\newblock In \textit{ICLR}.
+
+\bibitem[Tennant et~al.(2023)]{tennant2023terminator}
+Tennant, G. et~al. (2023).
+\newblock Reinforcement Learning with a Terminator.
+\newblock \textit{ArXiv}.
+
+\bibitem[Han et~al.(2019)]{han2019dynamic}
+Han, D., B\"{o}hmer, W., Wooldridge, M., \& Rogers, A. (2019).
+\newblock Multi-agent Hierarchical Reinforcement Learning with Dynamic Termination.
+\newblock In \textit{PRICAI 2019: Trends in Artificial Intelligence}, LNCS vol.\ 11671, Springer, Cham, 80--92.
+
+\bibitem[Chevalier-Boisvert et~al.(2018)]{chevalierboisvert2018minigrid}
+Chevalier-Boisvert, M., Willems, L., \& Pal, S. (2018).
+\newblock Minimalistic Gridworld Environment for {Gymnasium}.
+\newblock GitHub repository.
+
+\end{thebibliography}
+
+\end{document}
