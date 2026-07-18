@@ -41,9 +41,49 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mismatch_type", type=str, default="value_based")
     parser.add_argument("--deliberation_cost", type=float, default=2.0)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--ascii", "--asci", dest="ascii", action="store_true",
+                        help="Print ASCII grid map at each step.")
     parser.add_argument("--render", action="store_true",
-                        help="Render the environment (requires display).")
+                        help="Render the environment GUI window (requires display).")
+    parser.add_argument("--save_gif", action="store_true",
+                        help="Save episode animation as a GIF file in results/episode.gif.")
     return parser.parse_args()
+
+
+def render_ascii(env: DynamicGoalEnv) -> str:
+    """Render the current environment state as a clean ASCII grid map."""
+    grid_state = env.get_grid_state()
+    walkable = grid_state["walkable"]
+    w, h = grid_state["width"], grid_state["height"]
+    agent_pos = grid_state["agent_pos"]
+    agent_dir = grid_state["agent_dir"]
+    key_positions = grid_state["key_positions"]
+
+    dir_chars = {0: ">", 1: "v", 2: "<", 3: "^"}
+    agent_char = dir_chars.get(agent_dir, "A")
+
+    lines = []
+    for y in range(h):
+        row = []
+        for x in range(w):
+            pos = (x, y)
+            if pos == agent_pos:
+                row.append(agent_char)
+            elif not walkable[x, y]:
+                row.append("#")
+            else:
+                # Check for key
+                key_found = False
+                for color, kpos in key_positions.items():
+                    if kpos == pos:
+                        row.append(color[0].upper())
+                        key_found = True
+                        break
+                if not key_found:
+                    row.append(".")
+        lines.append(" ".join(row))
+
+    return "\n".join(lines)
 
 
 def main():
@@ -70,7 +110,7 @@ def main():
     }
 
     # Create environment
-    render_mode = "human" if args.render else None
+    render_mode = "rgb_array" if (args.save_gif or not args.render) else "human"
     env = DynamicGoalEnv(
         grid_size=args.grid_size,
         num_keys=args.num_keys,
@@ -93,6 +133,8 @@ def main():
     print(f"Initial goal: {info['current_goal']}")
     print(f"Key positions: {info['key_positions']}")
     print(f"Agent start: {grid_state['agent_pos']}")
+    print("\nInitial Grid Map (# = wall, R/B/G/Y = key, ^/>/v/< = agent):")
+    print(render_ascii(env))
     print()
 
     # Create options
@@ -106,6 +148,10 @@ def main():
         grid_state, info["current_goal"], options
     )
     print(f"Selected option: {active_option.name}")
+
+    frames = []
+    if args.save_gif:
+        frames.append(env.render())
 
     # Episode loop
     done = False
@@ -155,6 +201,9 @@ def main():
         option_step_count += 1
         done = terminated or truncated
 
+        if args.save_gif:
+            frames.append(env.render())
+
         # Print step info with human-readable direction & action
         dir_names = {0: "right", 1: "down", 2: "left", 3: "up"}
         dir_str = dir_names.get(info.get("agent_dir", 0), str(info.get("agent_dir")))
@@ -166,13 +215,37 @@ def main():
             f"goal={current_goal} | M={mismatch:.2f} | reward={reward:.1f}{goal_marker}"
         )
 
+        if args.ascii:
+            print(render_ascii(env))
+            print()
+
         step += 1
 
     status = "SUCCESS" if terminated and reward > 0 else "TIMEOUT"
     print(f"\nEpisode ended: {status} after {step} steps")
+
+    if args.save_gif and frames:
+        try:
+            from PIL import Image
+            out_dir = Path("results")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            gif_path = out_dir / "episode_animation.gif"
+            imgs = [Image.fromarray(f) for f in frames if f is not None]
+            if imgs:
+                imgs[0].save(
+                    gif_path,
+                    save_all=True,
+                    append_images=imgs[1:],
+                    duration=300,
+                    loop=0,
+                )
+                print(f"Saved episode animation GIF to {gif_path}")
+        except Exception as e:
+            print(f"Could not save GIF: {e}")
 
     env.close()
 
 
 if __name__ == "__main__":
     main()
+
