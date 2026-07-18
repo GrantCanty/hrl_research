@@ -45,6 +45,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--goal_change_mode", type=str, default="fixed_step")
     parser.add_argument("--goal_change_step", type=int, default=25)
     parser.add_argument("--change_severity", type=str, default="conflicting")
+    parser.add_argument("--num_switches", type=int, default=1,
+                        help="Number of goal switches per episode (1 for single, 2+ for multi-goal).")
 
     # Mismatch
     parser.add_argument("--mismatch_type", type=str, default="goal_identity")
@@ -100,6 +102,7 @@ def main():
                 goal_change_mode=args.goal_change_mode,
                 goal_change_step=args.goal_change_step,
                 change_severity=args.change_severity,
+                num_switches=args.num_switches,
                 mismatch_type=args.mismatch_type,
                 mismatch_threshold=args.mismatch_threshold,
                 termination_strategy=strategy,
@@ -138,6 +141,7 @@ def main():
             goal_change_mode=args.goal_change_mode,
             goal_change_step=args.goal_change_step,
             change_severity=args.change_severity,
+            num_switches=args.num_switches,
             mismatch_type=args.mismatch_type,
             mismatch_threshold=args.mismatch_threshold,
             termination_strategy=args.termination_strategy,
