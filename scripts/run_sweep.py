@@ -60,6 +60,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num_episodes", type=int, default=500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output_dir", type=str, default="results/sweep")
+    parser.add_argument("--intra_option_policy", choices=["dqn", "bfs"], default="dqn")
+    parser.add_argument("--dqn_checkpoint", default="checkpoints/navigation_dqn.pt")
 
     # Parallelism
     parser.add_argument("--parallel_configs", type=int, default=4)
@@ -85,6 +87,8 @@ def main():
         num_episodes=args.num_episodes,
         base_seed=args.seed,
         output_dir=args.output_dir,
+        intra_option_policy=args.intra_option_policy,
+        dqn_checkpoint=args.dqn_checkpoint,
         max_parallel_configs=args.parallel_configs,
         parallel_episodes_per_config=args.parallel_episodes,
     )

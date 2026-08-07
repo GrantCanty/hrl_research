@@ -1,0 +1,160 @@
+"""Goal-conditioned Double DQN for learned navigation options.
+
+The network is shared by all ``NavigateTo(colour)`` options.  The option
+target is part of the input, so one model learns the family of policies
+``pi(a | s, target)`` rather than one hard-coded planner per colour.
+
+Research assumption (to revisit): Double DQN is currently used because this
+environment has a small, discrete action space.  It is infrastructure for the
+termination study, not a claimed contribution; compare it with alternatives
+(for example tabular Q-learning or PPO) before finalising the methodology.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+import random
+from typing import Deque, Dict, Iterable, Tuple
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+# MiniGrid's drop action is necessary for recovery after an exploratory
+# wrong-key pickup.  Leaving it out makes such states irrecoverable.
+NAVIGATION_ACTIONS = (0, 1, 2, 3, 4)  # left, right, forward, pick_up, drop
+
+
+class QNetwork(nn.Module):
+    def __init__(self, input_dim: int, action_dim: int, hidden_dim: int = 128):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim), nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+            nn.Linear(hidden_dim, action_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+@dataclass
+class Transition:
+    state: np.ndarray
+    action: int
+    reward: float
+    next_state: np.ndarray
+    done: bool
+
+
+class GoalConditionedDQN:
+    """A small replay-buffer Double DQN with a portable checkpoint format."""
+
+    def __init__(
+        self, goal_names: Iterable[str], grid_size: int, *, hidden_dim: int = 128,
+        learning_rate: float = 1e-3, gamma: float = 0.99, seed: int = 0,
+        device: str | None = None,
+    ):
+        self.goal_names = list(goal_names)
+        self.grid_size = grid_size
+        self.gamma = gamma
+        self.rng = random.Random(seed)
+        torch.manual_seed(seed)
+        # These tiny MLP batches run substantially faster and reproducibly on
+        # one CPU thread than under a large BLAS thread pool.
+        torch.set_num_threads(1)
+        self.device = torch.device(device or "cpu")
+        # agent position (2), direction (4), every key position + presence
+        # (3K), carrying (K+1), requested target (K).
+        self.input_dim = 2 + 4 + 3 * len(self.goal_names) + len(self.goal_names) + 1 + len(self.goal_names)
+        self.online = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
+        self.target = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
+        self.target.load_state_dict(self.online.state_dict())
+        self.optimizer = torch.optim.Adam(self.online.parameters(), lr=learning_rate)
+        self.replay: Deque[Transition] = deque(maxlen=50_000)
+        self.updates = 0
+
+    def encode(self, state: Dict, target_goal: str) -> np.ndarray:
+        """Encode only observable grid facts and the selected option target."""
+        scale = max(1, self.grid_size - 1)
+        agent_x, agent_y = state["agent_pos"]
+        features = [agent_x / scale, agent_y / scale]
+        features.extend(float(state["agent_dir"] == direction) for direction in range(4))
+        positions = state["key_positions"]
+        for colour in self.goal_names:
+            pos = positions.get(colour)
+            if pos is None:
+                features.extend((0.0, 0.0, 0.0))
+            else:
+                features.extend((pos[0] / scale, pos[1] / scale, 1.0))
+        carrying = state.get("carrying")
+        features.extend(float(carrying == colour) for colour in self.goal_names)
+        features.append(float(carrying is None))
+        features.extend(float(target_goal == colour) for colour in self.goal_names)
+        return np.asarray(features, dtype=np.float32)
+
+    def act(self, state: Dict, target_goal: str, epsilon: float = 0.0) -> int:
+        if self.rng.random() < epsilon:
+            return self.rng.choice(NAVIGATION_ACTIONS)
+        encoded = torch.from_numpy(self.encode(state, target_goal)).to(self.device).unsqueeze(0)
+        with torch.no_grad():
+            action_index = int(self.online(encoded).argmax(dim=1).item())
+        return NAVIGATION_ACTIONS[action_index]
+
+    def add(self, transition: Transition) -> None:
+        self.replay.append(transition)
+
+    def update(self, batch_size: int = 64) -> float | None:
+        if len(self.replay) < batch_size:
+            return None
+        batch = self.rng.sample(self.replay, batch_size)
+        states = torch.as_tensor(np.stack([item.state for item in batch]), device=self.device)
+        actions = torch.as_tensor([item.action for item in batch], device=self.device).unsqueeze(1)
+        rewards = torch.as_tensor([item.reward for item in batch], dtype=torch.float32, device=self.device)
+        next_states = torch.as_tensor(np.stack([item.next_state for item in batch]), device=self.device)
+        dones = torch.as_tensor([item.done for item in batch], dtype=torch.float32, device=self.device)
+        q_values = self.online(states).gather(1, actions).squeeze(1)
+        with torch.no_grad():
+            next_actions = self.online(next_states).argmax(dim=1, keepdim=True)
+            next_q = self.target(next_states).gather(1, next_actions).squeeze(1)
+            target = rewards + self.gamma * (1.0 - dones) * next_q
+        loss = F.smooth_l1_loss(q_values, target)
+        self.optimizer.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.online.parameters(), 10.0)
+        self.optimizer.step()
+        self.updates += 1
+        return float(loss.item())
+
+    def sync_target(self) -> None:
+        self.target.load_state_dict(self.online.state_dict())
+
+    def save(self, path: str | Path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({
+            "goal_names": self.goal_names, "grid_size": self.grid_size,
+            "input_dim": self.input_dim, "online": self.online.state_dict(),
+            "target": self.target.state_dict(), "updates": self.updates,
+            "action_count": len(NAVIGATION_ACTIONS),
+        }, path)
+
+    @classmethod
+    def load(cls, path: str | Path, *, device: str | None = None) -> "GoalConditionedDQN":
+        checkpoint = torch.load(Path(path), map_location=device or "cpu", weights_only=True)
+        action_count = checkpoint.get("action_count", checkpoint["online"]["net.4.bias"].numel())
+        if action_count != len(NAVIGATION_ACTIONS):
+            raise ValueError(
+                f"Checkpoint has {action_count} actions but this policy requires "
+                f"{len(NAVIGATION_ACTIONS)}. Retrain the navigation DQN."
+            )
+        agent = cls(checkpoint["goal_names"], checkpoint["grid_size"], device=device)
+        agent.online.load_state_dict(checkpoint["online"])
+        agent.target.load_state_dict(checkpoint.get("target", checkpoint["online"]))
+        agent.updates = checkpoint.get("updates", 0)
+        agent.online.eval()
+        return agent

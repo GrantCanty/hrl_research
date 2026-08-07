@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Train the learned intra-option navigation policy."""
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from hrl_termination.agents.train_navigation import train_navigation_dqn
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train goal-conditioned DQN navigation options.")
+    parser.add_argument("--episodes", type=int, default=2000)
+    parser.add_argument("--grid_size", type=int, default=8)
+    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument("--max_steps", type=int, default=100)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--checkpoint", default="checkpoints/navigation_dqn.pt")
+    args = parser.parse_args()
+    train_navigation_dqn(
+        episodes=args.episodes, grid_size=args.grid_size, num_keys=args.num_keys,
+        max_steps=args.max_steps, seed=args.seed, checkpoint_path=args.checkpoint,
+        progress=lambda ep, success, loss: print(f"episode {ep:4d} | recent success {success:.1%} | loss {loss}"),
+    )
+    print(f"Saved learned policy to {args.checkpoint}")
+
+
+if __name__ == "__main__":
+    main()

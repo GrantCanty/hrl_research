@@ -48,6 +48,8 @@ from hrl_termination.mismatch.predictive import PredictiveMismatch
 from hrl_termination.mismatch.value_based import ValueBasedMismatch
 from hrl_termination.options.meta_policy import GreedyMetaPolicy
 from hrl_termination.options.navigate_to import NavigateToOption
+from hrl_termination.options.rl_navigate_to import RLNavigateToOption
+from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
 from hrl_termination.oracle.bfs_oracle import BFSOracle
 from hrl_termination.termination.base_termination import TerminationStrategy
 from hrl_termination.termination.deliberation_cost import DeliberationCostTermination
@@ -151,6 +153,19 @@ class ExperimentRunner:
             config.termination_strategy, config
         )
         self.meta_policy = GreedyMetaPolicy()
+        self.navigation_agent: Optional[GoalConditionedDQN] = None
+        if config.intra_option_policy == "dqn":
+            if not config.dqn_checkpoint or not Path(config.dqn_checkpoint).is_file():
+                raise FileNotFoundError(
+                    "A trained DQN checkpoint is required for intra_option_policy='dqn'. "
+                    "Train one first, e.g. `python scripts/train_navigation_dqn.py`, "
+                    "or explicitly use --intra_option_policy bfs for the diagnostic baseline."
+                )
+            self.navigation_agent = GoalConditionedDQN.load(config.dqn_checkpoint)
+            if self.navigation_agent.grid_size != config.grid_size or len(self.navigation_agent.goal_names) != config.num_keys:
+                raise ValueError("DQN checkpoint grid_size/num_keys does not match the experiment config.")
+        elif config.intra_option_policy != "bfs":
+            raise ValueError("intra_option_policy must be 'dqn' or 'bfs'.")
 
     def run(self) -> AggregateMetrics:
         """
@@ -211,10 +226,11 @@ class ExperimentRunner:
         grid_state = env.get_grid_state()
 
         # Create options library
-        options = {
-            color: NavigateToOption(target_color=color)
-            for color in env.goal_colors
-        }
+        if self.navigation_agent is not None:
+            options = {color: RLNavigateToOption(color, self.navigation_agent) for color in env.goal_colors}
+        else:
+            # Kept solely as a reproducible diagnostic / oracle-style baseline.
+            options = {color: NavigateToOption(target_color=color) for color in env.goal_colors}
 
         # Reset termination strategy
         self.termination_strategy.reset()

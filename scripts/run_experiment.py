@@ -57,6 +57,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--deliberation_cost", type=float, default=2.0)
     parser.add_argument("--fixed_duration_steps", type=int, default=50)
 
+    # Intra-option policy
+    parser.add_argument("--intra_option_policy", choices=["dqn", "bfs"], default="dqn")
+    parser.add_argument("--dqn_checkpoint", default="checkpoints/navigation_dqn.pt")
+
     # Experiment
     parser.add_argument("--num_episodes", type=int, default=500)
     parser.add_argument("--seed", type=int, default=42)
@@ -108,6 +112,8 @@ def main():
                 termination_strategy=strategy,
                 deliberation_cost=args.deliberation_cost,
                 fixed_duration_steps=args.fixed_duration_steps,
+                intra_option_policy=args.intra_option_policy,
+                dqn_checkpoint=args.dqn_checkpoint,
                 num_episodes=args.num_episodes,
                 seed=args.seed,
                 output_dir=f"{args.output_dir}/{strategy}",
@@ -147,6 +153,8 @@ def main():
             termination_strategy=args.termination_strategy,
             deliberation_cost=args.deliberation_cost,
             fixed_duration_steps=args.fixed_duration_steps,
+            intra_option_policy=args.intra_option_policy,
+            dqn_checkpoint=args.dqn_checkpoint,
             num_episodes=args.num_episodes,
             seed=args.seed,
             output_dir=args.output_dir,

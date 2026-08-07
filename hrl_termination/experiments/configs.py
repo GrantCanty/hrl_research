@@ -39,6 +39,10 @@ class ExperimentConfig:
     deliberation_step_penalty: float = 0.1
     deliberation_switch_penalty: float = 1.0
 
+    # Intra-option policy. ``dqn`` requires a compatible checkpoint.
+    intra_option_policy: str = "dqn"  # "dqn" | "bfs" (debug baseline only)
+    dqn_checkpoint: Optional[str] = "checkpoints/navigation_dqn.pt"
+
     # Experiment
     num_episodes: int = 500
     seed: int = 42
@@ -68,6 +72,8 @@ class ExperimentConfig:
             "deliberation_cost": self.deliberation_cost,
             "deliberation_step_penalty": self.deliberation_step_penalty,
             "deliberation_switch_penalty": self.deliberation_switch_penalty,
+            "intra_option_policy": self.intra_option_policy,
+            "dqn_checkpoint": self.dqn_checkpoint,
             "num_episodes": self.num_episodes,
             "seed": self.seed,
             "output_dir": self.output_dir,
@@ -107,6 +113,10 @@ class SweepConfig:
     base_seed: int = 42
     output_dir: str = "results/sweep"
 
+    # Shared learned intra-option policy used by every sweep configuration.
+    intra_option_policy: str = "dqn"
+    dqn_checkpoint: Optional[str] = "checkpoints/navigation_dqn.pt"
+
     # Parallelism
     max_parallel_configs: int = 8
     parallel_episodes_per_config: int = 4
@@ -144,6 +154,8 @@ class SweepConfig:
                                 mismatch_threshold=threshold,
                                 termination_strategy=strategy,
                                 deliberation_cost=cost,
+                                intra_option_policy=self.intra_option_policy,
+                                dqn_checkpoint=self.dqn_checkpoint,
                                 num_episodes=self.num_episodes,
                                 seed=self.base_seed + config_index,
                                 output_dir=f"{self.output_dir}/config_{config_index:04d}",
