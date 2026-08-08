@@ -27,6 +27,8 @@ from torch.nn import functional as F
 # MiniGrid's drop action is necessary for recovery after an exploratory
 # wrong-key pickup.  Leaving it out makes such states irrecoverable.
 NAVIGATION_ACTIONS = (0, 1, 2, 3, 4)  # left, right, forward, pick_up, drop
+LAYOUT_NAMES = ("open", "four_rooms")
+STATE_ENCODING_VERSION = "v2_walkability_layout"
 
 
 class QNetwork(nn.Module):
@@ -68,9 +70,17 @@ class GoalConditionedDQN:
         # one CPU thread than under a large BLAS thread pool.
         torch.set_num_threads(1)
         self.device = torch.device(device or "cpu")
-        # agent position (2), direction (4), every key position + presence
-        # (3K), carrying (K+1), requested target (K).
-        self.input_dim = 2 + 4 + 3 * len(self.goal_names) + len(self.goal_names) + 1 + len(self.goal_names)
+        # Agent position (2), direction (4), wall/layout map (grid_size²),
+        # layout identifier (2), every key position + presence (3K), carrying
+        # (K+1), and requested target (K).
+        #
+        # The walkability map is essential in FourRooms: coordinates alone do
+        # not tell a policy which direct routes are blocked by internal walls.
+        self.input_dim = (
+            2 + 4 + grid_size * grid_size + len(LAYOUT_NAMES)
+            + 3 * len(self.goal_names) + len(self.goal_names) + 1
+            + len(self.goal_names)
+        )
         self.online = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
         self.target = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
         self.target.load_state_dict(self.online.state_dict())
@@ -84,6 +94,16 @@ class GoalConditionedDQN:
         agent_x, agent_y = state["agent_pos"]
         features = [agent_x / scale, agent_y / scale]
         features.extend(float(state["agent_dir"] == direction) for direction in range(4))
+        walkable = state["walkable"].astype(np.float32).flatten()
+        if walkable.size != self.grid_size * self.grid_size:
+            raise ValueError(
+                "State walkability shape does not match the DQN checkpoint grid_size."
+            )
+        features.extend(walkable)
+        layout = state.get("layout", "open")
+        if layout not in LAYOUT_NAMES:
+            raise ValueError(f"Unsupported layout for DQN encoding: {layout}")
+        features.extend(float(layout == name) for name in LAYOUT_NAMES)
         positions = state["key_positions"]
         for colour in self.goal_names:
             pos = positions.get(colour)
@@ -141,11 +161,17 @@ class GoalConditionedDQN:
             "input_dim": self.input_dim, "online": self.online.state_dict(),
             "target": self.target.state_dict(), "updates": self.updates,
             "action_count": len(NAVIGATION_ACTIONS),
+            "state_encoding_version": STATE_ENCODING_VERSION,
         }, path)
 
     @classmethod
     def load(cls, path: str | Path, *, device: str | None = None) -> "GoalConditionedDQN":
         checkpoint = torch.load(Path(path), map_location=device or "cpu", weights_only=True)
+        if checkpoint.get("state_encoding_version") != STATE_ENCODING_VERSION:
+            raise ValueError(
+                "Checkpoint uses an older state encoding without the wall/layout map. "
+                "Retrain the navigation DQN."
+            )
         action_count = checkpoint.get("action_count", checkpoint["online"]["net.4.bias"].numel())
         if action_count != len(NAVIGATION_ACTIONS):
             raise ValueError(
