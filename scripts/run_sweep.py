@@ -54,6 +54,7 @@ def parse_args() -> argparse.Namespace:
     # Fixed params
     parser.add_argument("--grid_size", type=int, default=8)
     parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument("--layout", choices=["open", "four_rooms"], default="open")
     parser.add_argument("--max_steps", type=int, default=100)
     parser.add_argument("--goal_change_mode", type=str, default="fixed_step")
     parser.add_argument("--goal_change_step", type=int, default=25)
@@ -81,6 +82,7 @@ def main():
         change_severities=args.severities,
         grid_size=args.grid_size,
         num_keys=args.num_keys,
+        layout=args.layout,
         max_steps=args.max_steps,
         goal_change_mode=args.goal_change_mode,
         goal_change_step=args.goal_change_step,
