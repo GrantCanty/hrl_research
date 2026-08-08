@@ -89,6 +89,11 @@ class GoalChangeGenerator:
         Random number generator for reproducibility.
     key_positions : dict mapping colour → (x, y) or None
         Needed for severity-aware goal selection and progress conditioning.
+    selection_reference : str
+        ``"current_agent"`` selects compatible/conflicting goals relative to
+        the agent when the change fires. ``"initial_agent"`` uses its reset
+        position instead, making goal schedules identical for agents evaluated
+        on the same seeded episode.
     """
 
     def __init__(
@@ -104,6 +109,7 @@ class GoalChangeGenerator:
         decoy_duration: int = 5,
         rng: Optional[np.random.Generator] = None,
         key_positions: Optional[dict] = None,
+        selection_reference: str = "current_agent",
     ):
         self.available_goals = list(available_goals)
         self.mode = mode
@@ -116,6 +122,9 @@ class GoalChangeGenerator:
         self.decoy_duration = decoy_duration
         self.rng = rng or np.random.default_rng()
         self.key_positions = key_positions or {}
+        if selection_reference not in {"current_agent", "initial_agent"}:
+            raise ValueError("selection_reference must be 'current_agent' or 'initial_agent'")
+        self.selection_reference = selection_reference
 
         # Episode state (reset each episode)
         self._switches_made: int = 0
@@ -126,12 +135,18 @@ class GoalChangeGenerator:
         self._decoy_revert_step: Optional[int] = None
         self._decoy_original_goal: Optional[str] = None
         self._events: List[GoalChangeEvent] = []
+        self._initial_agent_pos: Optional[Tuple[int, int]] = None
 
     # ------------------------------------------------------------------
     # Episode lifecycle
     # ------------------------------------------------------------------
 
-    def reset(self, initial_goal: str, max_steps: int) -> None:
+    def reset(
+        self,
+        initial_goal: str,
+        max_steps: int,
+        initial_agent_pos: Optional[Tuple[int, int]] = None,
+    ) -> None:
         """Call at the start of each episode."""
         self._switches_made = 0
         self._current_goal = initial_goal
@@ -140,6 +155,7 @@ class GoalChangeGenerator:
         self._decoy_revert_step = None
         self._decoy_original_goal = None
         self._events = []
+        self._initial_agent_pos = initial_agent_pos
 
         # Pre-schedule the change step based on trigger mode
         if self.mode == TriggerMode.FIXED_STEP:
@@ -203,7 +219,10 @@ class GoalChangeGenerator:
             return None
 
         # Select the new goal based on severity
-        new_goal = self._select_new_goal(current_goal, agent_pos)
+        selection_pos = agent_pos
+        if self.selection_reference == "initial_agent" and self._initial_agent_pos is not None:
+            selection_pos = self._initial_agent_pos
+        new_goal = self._select_new_goal(current_goal, selection_pos)
         if new_goal is None:
             return None
 

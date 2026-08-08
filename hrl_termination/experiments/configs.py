@@ -25,6 +25,7 @@ class ExperimentConfig:
     goal_change_mode: str = "fixed_step"  # "uniform_random" | "progress_conditioned"
     goal_change_step: int = 25
     goal_change_window: Tuple[int, int] = (10, 50)
+    goal_selection_reference: str = "current_agent"  # "initial_agent" enables matched comparisons
     change_severity: str = "conflicting"  # "compatible" | "decoy"
     num_switches: int = 1
     decoy_duration: int = 5
@@ -64,6 +65,7 @@ class ExperimentConfig:
             "goal_change_mode": self.goal_change_mode,
             "goal_change_step": self.goal_change_step,
             "goal_change_window": self.goal_change_window,
+            "goal_selection_reference": self.goal_selection_reference,
             "change_severity": self.change_severity,
             "num_switches": self.num_switches,
             "decoy_duration": self.decoy_duration,
@@ -112,6 +114,7 @@ class SweepConfig:
     max_steps: int = 100
     goal_change_mode: str = "fixed_step"
     goal_change_step: int = 25
+    goal_selection_reference: str = "current_agent"
     num_episodes: int = 500
     base_seed: int = 42
     output_dir: str = "results/sweep"
@@ -153,6 +156,7 @@ class SweepConfig:
                                 max_steps=self.max_steps,
                                 goal_change_mode=self.goal_change_mode,
                                 goal_change_step=self.goal_change_step,
+                                goal_selection_reference=self.goal_selection_reference,
                                 change_severity=severity,
                                 mismatch_type=mismatch_type,
                                 mismatch_threshold=threshold,

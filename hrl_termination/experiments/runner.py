@@ -143,6 +143,7 @@ class ExperimentRunner:
             else ChangeFrequency.MULTI,
             "fixed_change_step": config.goal_change_step,
             "random_window": config.goal_change_window,
+            "selection_reference": config.goal_selection_reference,
             "max_switches": config.num_switches,
             "decoy_duration": config.decoy_duration,
         }

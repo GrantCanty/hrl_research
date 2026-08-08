@@ -110,6 +110,7 @@ class EpisodeLogger:
         self._wasted_steps: int = 0
         self._termination_strategy: str = ""
         self._mismatch_type: str = ""
+        self._track_option_waste: bool = True
 
         # Accumulated episode records
         self._all_episodes: List[EpisodeRecord] = []
@@ -120,6 +121,7 @@ class EpisodeLogger:
         initial_goal: str,
         termination_strategy: str = "",
         mismatch_type: str = "",
+        track_option_waste: bool = True,
     ) -> None:
         """Begin recording a new episode."""
         self._episode_id = episode_id
@@ -133,20 +135,29 @@ class EpisodeLogger:
         self._wasted_steps = 0
         self._termination_strategy = termination_strategy
         self._mismatch_type = mismatch_type
+        self._track_option_waste = track_option_waste
 
     def log_step(self, record: StepRecord) -> None:
         """Record a single step."""
         self._step_records.append(record)
 
         # Track wasted steps: steps under obsolete option after goal change
-        if self._goal_change_step is not None and not record.termination_triggered:
-            if record.active_option != f"NavigateTo({record.current_goal})":
+        if (
+            self._track_option_waste
+            and self._goal_change_step is not None
+            and not record.termination_triggered
+        ):
+            # Both scripted ``NavigateTo(goal)`` and learned
+            # ``RLNavigateTo(goal)`` options are aligned when their target
+            # suffix matches the current goal.
+            if not record.active_option.endswith(f"({record.current_goal})"):
                 # Still running the wrong option
                 self._wasted_steps += 1
 
     def log_goal_change(self, record: GoalChangeRecord) -> None:
         """Record a goal-change event."""
         self._goal_changes.append(record)
+        self._current_goal = record.new_goal
         if self._goal_change_step is None:
             self._goal_change_step = record.step
 

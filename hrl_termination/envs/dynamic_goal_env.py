@@ -192,7 +192,9 @@ class DynamicGoalEnv(MiniGridEnv):
             **self._goal_change_config,
         )
         self._goal_generator.reset(
-            initial_goal=self.current_goal, max_steps=self.max_steps
+            initial_goal=self.current_goal,
+            max_steps=self.max_steps,
+            initial_agent_pos=tuple(self.agent_pos),
         )
 
         # Reset tracking
