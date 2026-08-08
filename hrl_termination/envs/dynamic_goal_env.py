@@ -46,7 +46,12 @@ class DynamicGoalEnv(MiniGridEnv):
     Parameters
     ----------
     grid_size : int
-        Width and height of the square grid (default 8).
+        Width and height of the square grid (default 8). The ``four_rooms``
+        layout requires at least 9 cells per side.
+    layout : str
+        ``"open"`` for the original empty room or ``"four_rooms"`` for four
+        rooms joined by narrow doorways. With random key placement, the latter
+        places one key in each room (up to four keys).
     num_keys : int
         Number of coloured keys to place (default 4, max 4).
     key_positions : list of (int, int) or "random"
@@ -66,6 +71,7 @@ class DynamicGoalEnv(MiniGridEnv):
         grid_size: int = 8,
         num_keys: int = 4,
         key_positions: Any = "random",
+        layout: str = "open",
         max_steps: int = 100,
         goal_change_config: Optional[dict] = None,
         render_mode: Optional[str] = None,
@@ -78,12 +84,19 @@ class DynamicGoalEnv(MiniGridEnv):
 
         self.num_keys = num_keys
         self._key_positions_config = key_positions
+        if layout not in {"open", "four_rooms"}:
+            raise ValueError("layout must be 'open' or 'four_rooms'")
+        if layout == "four_rooms" and grid_size < 9:
+            raise ValueError("four_rooms layout requires grid_size >= 9")
+        self.layout = layout
         self.goal_colors = GOAL_COLORS[:num_keys]
         self._goal_change_config = goal_change_config or {}
         self._seed = seed
 
         # Will be set during _gen_grid
         self.key_positions: Dict[str, Tuple[int, int]] = {}
+        self.goal_rooms: Dict[str, Optional[str]] = {}
+        self.room_bounds: Dict[str, Tuple[int, int, int, int]] = {}
         self.current_goal: str = ""
         self.goal_changed_this_step: bool = False
         self.goal_change_event: Optional[GoalChangeEvent] = None
@@ -121,23 +134,29 @@ class DynamicGoalEnv(MiniGridEnv):
         """Generate the grid with walls and coloured keys."""
         self.grid = Grid(width, height)
 
-        # Outer walls
+        # Outer walls and, optionally, the internal FourRooms walls.
         self.grid.wall_rect(0, 0, width, height)
+        if self.layout == "four_rooms":
+            self._build_four_rooms(width, height)
 
         # Place the agent at a random position
         self.place_agent()
 
         # Place keys
         self.key_positions = {}
+        self.goal_rooms = {}
         if self._key_positions_config == "random":
-            for color in self.goal_colors:
-                pos = self.place_obj(Key(color))
+            for index, color in enumerate(self.goal_colors):
+                room = self._room_names()[index] if self.layout == "four_rooms" else None
+                pos = self._place_key(color, room)
                 self.key_positions[color] = pos
+                self.goal_rooms[color] = room
         else:
             # Fixed positions
             for color, pos in zip(self.goal_colors, self._key_positions_config):
                 self.put_obj(Key(color), *pos)
                 self.key_positions[color] = tuple(pos)
+                self.goal_rooms[color] = self.room_for_position(tuple(pos))
 
         # Set initial goal
         self.current_goal = self.goal_colors[0]
@@ -176,6 +195,7 @@ class DynamicGoalEnv(MiniGridEnv):
         obs = self._make_obs(obs)
         info["current_goal"] = self.current_goal
         info["key_positions"] = dict(self.key_positions)
+        info["goal_rooms"] = dict(self.goal_rooms)
         return obs, info
 
     # ------------------------------------------------------------------
@@ -222,6 +242,8 @@ class DynamicGoalEnv(MiniGridEnv):
         info["goal_changed"] = self.goal_changed_this_step
         info["goal_change_event"] = self.goal_change_event
         info["key_positions"] = dict(self.key_positions)
+        info["goal_rooms"] = dict(self.goal_rooms)
+        info["agent_room"] = self.room_for_position(tuple(self.agent_pos))
         info["agent_pos"] = tuple(self.agent_pos)
         info["agent_dir"] = self.agent_dir
 
@@ -246,6 +268,62 @@ class DynamicGoalEnv(MiniGridEnv):
     # Utility
     # ------------------------------------------------------------------
 
+    def _build_four_rooms(self, width: int, height: int) -> None:
+        """Split the grid into four connected rooms with one doorway per side.
+
+        The doorways are empty cells rather than interactive MiniGrid doors.
+        This keeps the first multi-room benchmark focused on navigation and
+        objective-aware interruption; locked-door skills can be added later.
+        """
+        mid_x, mid_y = width // 2, height // 2
+        upper_door_y, lower_door_y = mid_y // 2, mid_y + (height - 1 - mid_y) // 2
+        left_door_x, right_door_x = mid_x // 2, mid_x + (width - 1 - mid_x) // 2
+
+        for y in range(1, height - 1):
+            if y not in {upper_door_y, lower_door_y}:
+                self.put_obj(Wall(), mid_x, y)
+        for x in range(1, width - 1):
+            if x not in {left_door_x, right_door_x}:
+                self.put_obj(Wall(), x, mid_y)
+
+        self.room_bounds = {
+            "top_left": (1, mid_x - 1, 1, mid_y - 1),
+            "top_right": (mid_x + 1, width - 2, 1, mid_y - 1),
+            "bottom_left": (1, mid_x - 1, mid_y + 1, height - 2),
+            "bottom_right": (mid_x + 1, width - 2, mid_y + 1, height - 2),
+        }
+
+    def _room_names(self) -> List[str]:
+        return ["top_left", "top_right", "bottom_left", "bottom_right"]
+
+    def _place_key(self, color: str, room: Optional[str]) -> Tuple[int, int]:
+        """Place a key in a designated room, never on the agent's cell."""
+        if room is None:
+            candidates = [
+                (x, y) for x in range(1, self.grid.width - 1)
+                for y in range(1, self.grid.height - 1)
+                if self.grid.get(x, y) is None and (x, y) != tuple(self.agent_pos)
+            ]
+        else:
+            min_x, max_x, min_y, max_y = self.room_bounds[room]
+            candidates = [
+                (x, y) for x in range(min_x, max_x + 1)
+                for y in range(min_y, max_y + 1)
+                if self.grid.get(x, y) is None and (x, y) != tuple(self.agent_pos)
+            ]
+        if not candidates:
+            raise RuntimeError(f"No free cell available for {color} key in {room}")
+        pos = candidates[self._rand_int(0, len(candidates))]
+        self.put_obj(Key(color), *pos)
+        return pos
+
+    def room_for_position(self, pos: Tuple[int, int]) -> Optional[str]:
+        """Return the room containing ``pos``; doorways return ``None``."""
+        for room, (min_x, max_x, min_y, max_y) in self.room_bounds.items():
+            if min_x <= pos[0] <= max_x and min_y <= pos[1] <= max_y:
+                return room
+        return None
+
     def get_key_position(self, color: str) -> Optional[Tuple[int, int]]:
         """Get the grid position of a key by colour."""
         return self.key_positions.get(color)
@@ -266,6 +344,9 @@ class DynamicGoalEnv(MiniGridEnv):
             "agent_pos": tuple(self.agent_pos),
             "agent_dir": int(self.agent_dir),
             "key_positions": dict(self.key_positions),
+            "goal_rooms": dict(self.goal_rooms),
+            "agent_room": self.room_for_position(tuple(self.agent_pos)),
+            "layout": self.layout,
             "current_goal": self.current_goal,
             "carrying": self.carrying.color if self.carrying is not None else None,
             "width": w,

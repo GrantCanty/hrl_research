@@ -200,6 +200,7 @@ class ExperimentRunner:
             grid_size=config.grid_size,
             num_keys=config.num_keys,
             key_positions=config.key_positions,
+            layout=config.layout,
             max_steps=config.max_steps,
             goal_change_config=self._goal_change_config,
             seed=episode_seed,
