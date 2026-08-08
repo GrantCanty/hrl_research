@@ -24,6 +24,7 @@ def main() -> None:
     parser.add_argument("--change_severity", choices=["conflicting", "compatible", "decoy"], default="conflicting")
     parser.add_argument("--num_switches", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", default="cpu", help="PyTorch device, e.g. cuda:0")
     parser.add_argument("--checkpoint", default="checkpoints/flat_dqn.pt")
     args = parser.parse_args()
 
@@ -39,6 +40,7 @@ def main() -> None:
         num_switches=args.num_switches,
         seed=args.seed,
         checkpoint_path=args.checkpoint,
+        device=args.device,
         progress=lambda ep, success, loss: print(
             f"episode {ep:4d} | recent success {success:.1%} | loss {loss}"
         ),

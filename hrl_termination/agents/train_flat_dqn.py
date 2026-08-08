@@ -29,7 +29,7 @@ def train_flat_dqn(
     goal_change_mode: str = "fixed_step", goal_change_step: int = 20,
     goal_change_window: Tuple[int, int] = (10, 50),
     change_severity: str = "conflicting", num_switches: int = 1,
-    checkpoint_path: str | Path,
+    checkpoint_path: str | Path, device: str | None = None,
     progress: Callable[[int, float, float | None], None] | None = None,
 ) -> GoalConditionedDQN:
     """Train a flat policy that acts on the current external goal each step.
@@ -60,7 +60,7 @@ def train_flat_dqn(
         goal_change_config=goal_change_config,
         seed=seed,
     )
-    agent = GoalConditionedDQN(env.goal_colors, grid_size, seed=seed)
+    agent = GoalConditionedDQN(env.goal_colors, grid_size, seed=seed, device=device)
     recent_success: list[float] = []
 
     for episode in range(episodes):
