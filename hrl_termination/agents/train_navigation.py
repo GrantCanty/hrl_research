@@ -11,7 +11,8 @@ from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
 
 def train_navigation_dqn(
     *, grid_size: int = 8, num_keys: int = 4, episodes: int = 2_000,
-    max_steps: int = 100, seed: int = 42, checkpoint_path: str | Path,
+    layout: str = "open", max_steps: int = 100, seed: int = 42,
+    checkpoint_path: str | Path,
     progress: Callable[[int, float, float | None], None] | None = None,
 ) -> GoalConditionedDQN:
     """Train on stationary, randomly sampled subgoals with progress shaping.
@@ -27,7 +28,8 @@ def train_navigation_dqn(
     ``gamma * Phi(s_next) - Phi(s)`` before producing final results.
     """
     env = DynamicGoalEnv(
-        grid_size=grid_size, num_keys=num_keys, max_steps=max_steps,
+        grid_size=grid_size, num_keys=num_keys, layout=layout,
+        max_steps=max_steps,
         goal_change_config={"fixed_change_step": max_steps + 1}, seed=seed,
     )
     agent = GoalConditionedDQN(env.goal_colors, grid_size, seed=seed)

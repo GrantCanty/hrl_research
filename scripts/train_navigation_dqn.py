@@ -15,12 +15,14 @@ def main() -> None:
     parser.add_argument("--episodes", type=int, default=2000)
     parser.add_argument("--grid_size", type=int, default=8)
     parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument("--layout", choices=["open", "four_rooms"], default="open")
     parser.add_argument("--max_steps", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--checkpoint", default="checkpoints/navigation_dqn.pt")
     args = parser.parse_args()
     train_navigation_dqn(
         episodes=args.episodes, grid_size=args.grid_size, num_keys=args.num_keys,
+        layout=args.layout,
         max_steps=args.max_steps, seed=args.seed, checkpoint_path=args.checkpoint,
         progress=lambda ep, success, loss: print(f"episode {ep:4d} | recent success {success:.1%} | loss {loss}"),
     )
