@@ -173,6 +173,16 @@ class DynamicGoalEnv(MiniGridEnv):
         use_seed = seed if seed is not None else self._seed
         obs, info = super().reset(seed=use_seed, options=options)
 
+        # A caller may choose the initial external objective for balanced
+        # goal-conditioned training. The standard experiment runner leaves
+        # this unset, preserving the original red-first protocol.
+        initial_goal = (options or {}).get("initial_goal")
+        if initial_goal is not None:
+            if initial_goal not in self.goal_colors:
+                raise ValueError(f"Unknown initial_goal: {initial_goal}")
+            self.current_goal = initial_goal
+            self.mission = f"pick up the {self.current_goal} key"
+
         # Create / reset the goal-change generator now that key_positions are set
         rng = np.random.default_rng(use_seed)
         self._goal_generator = GoalChangeGenerator(
