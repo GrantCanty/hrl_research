@@ -71,7 +71,7 @@ class DynamicGoalEnv(MiniGridEnv):
         grid_size: int = 8,
         num_keys: int = 4,
         key_positions: Any = "random",
-        layout: str = "open",
+        layout: str = "four_rooms",
         max_steps: int = 100,
         goal_change_config: Optional[dict] = None,
         render_mode: Optional[str] = None,
