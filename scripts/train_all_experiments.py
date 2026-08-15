@@ -53,6 +53,7 @@ DECAY_FRACTIONS = [0.7, 0.3]
 
 @dataclass
 class ExperimentConfig:
+    index: int
     name: str
     agent_type: str
     shaping_strategy: str
@@ -88,6 +89,7 @@ def generate_experiment_grid(
                         ckpt_path = str(Path(checkpoint_dir) / f"{name}.pt")
 
                         config = ExperimentConfig(
+                            index=len(configs),
                             name=name,
                             agent_type=agent_type,
                             shaping_strategy=shaping,
@@ -124,7 +126,11 @@ def _run_single_job(config_dict: Dict[str, Any], device: str) -> Dict[str, Any]:
             flush=True,
         )
 
-    print(f"--> Starting experiment {config.name} on device {device}", flush=True)
+    print(
+        f"--> Starting experiment [index {config.index:02d}] "
+        f"{config.name} on device {device}",
+        flush=True,
+    )
 
     if config.agent_type == "nav":
         agent = train_navigation_dqn(
@@ -158,9 +164,14 @@ def _run_single_job(config_dict: Dict[str, Any], device: str) -> Dict[str, Any]:
         )
 
     elapsed = time.time() - start_time
-    print(f"<-- Completed {config.name} in {elapsed:.1f}s", flush=True)
+    print(
+        f"<-- Completed experiment [index {config.index:02d}] "
+        f"{config.name} in {elapsed:.1f}s",
+        flush=True,
+    )
 
     return {
+        "index": config.index,
         "name": config.name,
         "agent_type": config.agent_type,
         "shaping_strategy": config.shaping_strategy,
@@ -179,8 +190,16 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--gpus", default="0,1", help="Comma-separated GPU IDs, e.g. 0,1")
     parser.add_argument("--workers_per_gpu", type=int, default=2, help="Parallel workers per GPU")
-    parser.add_argument("--parallel_all", action="store_true", help="Launch all 96 training jobs simultaneously in parallel")
+    parser.add_argument("--parallel_all", action="store_true", help="Launch every selected training job simultaneously")
     parser.add_argument("--episodes", type=int, default=25000, help="Episodes per training run")
+    parser.add_argument(
+        "--start_index", type=int, default=0,
+        help="Zero-based index of the first grid configuration to run.",
+    )
+    parser.add_argument(
+        "--end_index", type=int,
+        help="Exclusive zero-based end index; defaults to the end of the grid.",
+    )
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--layout", default="four_rooms")
     parser.add_argument("--max_steps", type=int, default=150)
@@ -195,7 +214,7 @@ def main() -> None:
     args = parse_args()
     episodes = 10 if args.dry_run else args.episodes
 
-    configs = generate_experiment_grid(
+    all_configs = generate_experiment_grid(
         episodes=episodes,
         grid_size=args.grid_size,
         layout=args.layout,
@@ -203,6 +222,13 @@ def main() -> None:
         base_seed=args.seed,
         checkpoint_dir=args.checkpoint_dir,
     )
+    end_index = len(all_configs) if args.end_index is None else args.end_index
+    if not 0 <= args.start_index < end_index <= len(all_configs):
+        raise ValueError(
+            "Expected 0 <= --start_index < --end_index <= "
+            f"{len(all_configs)}; got [{args.start_index}, {end_index})."
+        )
+    configs = all_configs[args.start_index:end_index]
 
     import torch
 
@@ -225,8 +251,10 @@ def main() -> None:
         total_workers = len(devices)
 
     print("=" * 80)
-    print(f"Launching 96-Experiment RL Training Grid")
-    print(f"Total experiments: {len(configs)}")
+    print("Launching RL Training Grid")
+    print(f"Full grid:         {len(all_configs)} experiments")
+    print(f"Selected indices:  [{args.start_index}, {end_index})")
+    print(f"Selected runs:     {len(configs)}")
     print(f"Episodes per run:  {episodes}")
     print(f"Parallel workers:  {total_workers}")
     print(f"CUDA Available:    {cuda_available}")
