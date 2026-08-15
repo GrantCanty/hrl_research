@@ -77,8 +77,6 @@ def generate_experiment_grid(
 ) -> List[ExperimentConfig]:
     """Generate all 96 experiment configurations."""
     configs: List[ExperimentConfig] = []
-    idx = 0
-
     for agent_type in AGENT_TYPES:
         for shaping in SHAPING_STRATEGIES:
             for lr in LEARNING_RATES:
@@ -100,11 +98,15 @@ def generate_experiment_grid(
                             grid_size=grid_size,
                             layout=layout,
                             max_steps=max_steps,
-                            seed=base_seed + idx,
+                            # Keep the random seed fixed across the complete
+                            # grid.  This makes strategy and hyperparameter
+                            # comparisons paired: every run sees the same
+                            # initialization and deterministic episode/reset
+                            # sequence for a given --seed value.
+                            seed=base_seed,
                             checkpoint_path=ckpt_path,
                         )
                         configs.append(config)
-                        idx += 1
     return configs
 
 
