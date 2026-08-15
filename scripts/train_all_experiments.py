@@ -29,6 +29,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 import json
+import multiprocessing as mp
 import os
 from pathlib import Path
 import sys
@@ -236,7 +237,15 @@ def main() -> None:
     results: List[Dict[str, Any]] = []
     start_all = time.time()
 
-    with ProcessPoolExecutor(max_workers=total_workers) as executor:
+    # CUDA cannot be safely inherited through ``fork``.  In particular,
+    # probing CUDA in this parent process before creating workers makes a
+    # forked child fail with "Cannot re-initialize CUDA in forked subprocess".
+    # ``spawn`` starts each training worker with a clean interpreter and CUDA
+    # context.  It is also safe for CPU-only runs.
+    with ProcessPoolExecutor(
+        max_workers=total_workers,
+        mp_context=mp.get_context("spawn"),
+    ) as executor:
         futures = []
         for idx, config in enumerate(configs):
             device = devices[idx % total_workers]
