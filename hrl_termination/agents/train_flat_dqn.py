@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Callable, Tuple
 
 from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN, Transition
-from hrl_termination.agents.shaping import compute_shaping_distance
+from hrl_termination.agents.shaping import compute_reward_shaping_distance
 from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
 from hrl_termination.envs.goal_change_generator import (
     ChangeFrequency,
@@ -21,7 +21,8 @@ def train_flat_dqn(
     goal_change_mode: str = "fixed_step", goal_change_step: int = 20,
     goal_change_window: Tuple[int, int] = (10, 50),
     change_severity: str = "conflicting", num_switches: int = 1,
-    shaping_strategy: str = "no_change", decay_fraction: float = 0.7,
+    feature_strategy: str = "none", reward_shaping_strategy: str = "manhattan",
+    decay_fraction: float = 0.7,
     hidden_dim: int = 128, learning_rate: float = 1e-3,
     checkpoint_path: str | Path, device: str | None = None,
     progress: Callable[[int, float, float | None], None] | None = None,
@@ -47,6 +48,7 @@ def train_flat_dqn(
     agent = GoalConditionedDQN(
         env.goal_colors, grid_size, hidden_dim=hidden_dim,
         learning_rate=learning_rate, seed=seed, device=device,
+        feature_strategy=feature_strategy,
     )
     recent_success: list[float] = []
     metrics_history: list[dict[str, float | int | None]] = []
@@ -68,7 +70,9 @@ def train_flat_dqn(
 
         for _ in range(max_steps):
             current_goal = env.current_goal
-            old_distance = compute_shaping_distance(state, current_goal, strategy=shaping_strategy, grid_size=grid_size)
+            old_distance = compute_reward_shaping_distance(
+                state, current_goal, reward_shaping_strategy, grid_size
+            )
             epsilon = max(0.05, 1.0 - episode / (episodes * decay_fraction))
             action = agent.act(state, current_goal, epsilon=epsilon)
 
@@ -79,7 +83,9 @@ def train_flat_dqn(
 
             progress_reward = 0.0
             if next_goal == current_goal:
-                new_distance = compute_shaping_distance(next_state, next_goal, strategy=shaping_strategy, grid_size=grid_size)
+                new_distance = compute_reward_shaping_distance(
+                    next_state, next_goal, reward_shaping_strategy, grid_size
+                )
                 progress_reward = 0.15 * (old_distance - new_distance)
             shaped_reward = float(reward) + progress_reward - 0.01
             done = terminated or truncated

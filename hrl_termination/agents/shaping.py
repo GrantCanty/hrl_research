@@ -1,32 +1,72 @@
-"""Centralized reward shaping distance calculations for RL agents.
+"""Navigation features and dense reward-shaping distances for DQN ablations.
 
-Supports 4 shaping strategies:
-1. `no_change`: Manhattan distance to the goal key.
-2. `bfs`: Wall-aware BFS shortest-path distance to the goal key.
-3. `doors_all4`: Sum of Manhattan distances from agent to all 4 room doorways.
-4. `doors_correct`: Manhattan distance from agent to the optimal doorway leading toward goal room.
+Doorway distances are optional network inputs.  Manhattan or wall-aware BFS
+distance to the requested key supplies the dense progress reward.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 
-from hrl_termination.options.navigate_to import NavigateToOption
 
-
-FOUR_ROOM_DOORS = [(6, 3), (6, 9), (3, 6), (9, 6)]
-
-ROOM_DOOR_MAP: Dict[str, List[Tuple[int, int]]] = {
-    "top_left": [(6, 3), (3, 6)],
-    "top_right": [(6, 3), (9, 6)],
-    "bottom_left": [(6, 9), (3, 6)],
-    "bottom_right": [(6, 9), (9, 6)],
-}
+FEATURE_STRATEGIES = ("none", "doors_all4", "doors_correct")
+REWARD_SHAPING_STRATEGIES = ("manhattan", "bfs")
 
 
 def _manhattan(pos1: Tuple[int, int], pos2: Tuple[int, int]) -> int:
     return abs(pos1[0] - pos2[0]) + abs(pos1[1] - pos2[1])
+
+
+def _bfs_distance(
+    start: Tuple[int, int], goal: Tuple[int, int], walkable: np.ndarray
+) -> int:
+    """Return grid-cell BFS distance, or 9999 when no route exists."""
+    if start == goal:
+        return 0
+    width, height = walkable.shape
+    queue = deque([(start, 0)])
+    visited = {start}
+    while queue:
+        (x, y), distance = queue.popleft()
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, ny = x + dx, y + dy
+            if (
+                0 <= nx < width
+                and 0 <= ny < height
+                and (nx, ny) not in visited
+                and walkable[nx, ny]
+            ):
+                if (nx, ny) == goal:
+                    return distance + 1
+                visited.add((nx, ny))
+                queue.append(((nx, ny), distance + 1))
+    return 9999
+
+
+def get_four_room_doors(grid_size: int) -> List[Tuple[int, int]]:
+    """Return FourRooms doorway coordinates in the environment's order."""
+    mid = grid_size // 2
+    upper_or_left = mid // 2
+    lower_or_right = mid + (grid_size - 1 - mid) // 2
+    return [
+        (mid, upper_or_left),
+        (mid, lower_or_right),
+        (upper_or_left, mid),
+        (lower_or_right, mid),
+    ]
+
+
+def get_room_door_map(grid_size: int) -> Dict[str, List[Tuple[int, int]]]:
+    """Return the doorways that leave each FourRooms room."""
+    top, bottom, left, right = get_four_room_doors(grid_size)
+    return {
+        "top_left": [top, left],
+        "top_right": [top, right],
+        "bottom_left": [bottom, left],
+        "bottom_right": [bottom, right],
+    }
 
 
 def get_room_for_pos(pos: Tuple[int, int], grid_size: int = 13) -> Optional[str]:
@@ -44,13 +84,13 @@ def get_room_for_pos(pos: Tuple[int, int], grid_size: int = 13) -> Optional[str]
     return None  # On a wall or doorway
 
 
-def compute_shaping_distance(
+def compute_navigation_features(
     state: Dict,
     target_goal: str,
-    strategy: str = "no_change",
+    strategy: str = "none",
     grid_size: int = 13,
-) -> float:
-    """Compute current shaping distance metric based on strategy.
+) -> np.ndarray:
+    """Return the requested normalised auxiliary navigation feature vector.
 
     Parameters
     ----------
@@ -59,42 +99,71 @@ def compute_shaping_distance(
     target_goal : str
         Color name of the target key (e.g. "red").
     strategy : str
-        One of "no_change", "bfs", "doors_all4", "doors_correct".
+        One of "none", "doors_all4", "doors_correct".
     grid_size : int
         Grid size for room geometry.
     """
+    if strategy not in FEATURE_STRATEGIES:
+        raise ValueError(f"Unknown feature strategy: {strategy}")
+    if strategy == "none":
+        return np.empty(0, dtype=np.float32)
+
+    agent_pos: Tuple[int, int] = state["agent_pos"]
+    normalizer = max(1, grid_size - 1)
+
+    if strategy == "doors_all4":
+        # Fixed ordering: top, bottom, left, right.  Each doorway is supplied
+        # as a signed relative coordinate so the policy receives direction as
+        # well as distance.
+        return np.asarray([
+            coordinate
+            for door in get_four_room_doors(grid_size)
+            for coordinate in (
+                (door[0] - agent_pos[0]) / normalizer,
+                (door[1] - agent_pos[1]) / normalizer,
+            )
+        ], dtype=np.float32)
+
+    if strategy == "doors_correct":
+        key_pos: Optional[Tuple[int, int]] = state["key_positions"].get(target_goal)
+        if key_pos is None:
+            return np.zeros(2, dtype=np.float32)
+        agent_room = get_room_for_pos(agent_pos, grid_size)
+        goal_room = get_room_for_pos(key_pos, grid_size)
+        if agent_room is None or agent_room == goal_room:
+            waypoint = key_pos
+        else:
+            candidate_doors = get_room_door_map(grid_size).get(
+                agent_room, get_four_room_doors(grid_size)
+            )
+            waypoint = min(
+                candidate_doors,
+                key=lambda door: _manhattan(agent_pos, door) + _manhattan(door, key_pos),
+            )
+        return np.asarray([
+            (waypoint[0] - agent_pos[0]) / normalizer,
+            (waypoint[1] - agent_pos[1]) / normalizer,
+        ], dtype=np.float32)
+
+
+def compute_reward_shaping_distance(
+    state: Dict,
+    target_goal: str,
+    strategy: str = "manhattan",
+    grid_size: int = 13,
+) -> float:
+    """Return Manhattan or wall-aware BFS distance for dense progress reward."""
+    if strategy not in REWARD_SHAPING_STRATEGIES:
+        raise ValueError(f"Unknown reward shaping strategy: {strategy}")
     agent_pos: Tuple[int, int] = state["agent_pos"]
     key_pos: Optional[Tuple[int, int]] = state["key_positions"].get(target_goal)
     if key_pos is None:
         return 0.0
-
-    if strategy == "no_change":
+    if strategy == "manhattan":
         return float(_manhattan(agent_pos, key_pos))
+    distance = _bfs_distance(agent_pos, key_pos, state["walkable"])
+    return float(distance if distance < 9999 else _manhattan(agent_pos, key_pos))
 
-    elif strategy == "bfs":
-        walkable: np.ndarray = state["walkable"]
-        dist = NavigateToOption.bfs_distance(agent_pos, key_pos, walkable)
-        return float(dist if dist < 9999 else _manhattan(agent_pos, key_pos))
 
-    elif strategy == "doors_all4":
-        total_dist = sum(_manhattan(agent_pos, door) for door in FOUR_ROOM_DOORS)
-        return float(total_dist)
-
-    elif strategy == "doors_correct":
-        agent_room = get_room_for_pos(agent_pos, grid_size)
-        goal_room = get_room_for_pos(key_pos, grid_size)
-
-        # If agent is in the same room as the goal (or in doorway), target key directly
-        if agent_room is None or agent_room == goal_room:
-            return float(_manhattan(agent_pos, key_pos))
-
-        # Agent is in a different room: pick door out of agent_room that minimizes total path
-        candidate_doors = ROOM_DOOR_MAP.get(agent_room, FOUR_ROOM_DOORS)
-        best_door = min(
-            candidate_doors,
-            key=lambda door: _manhattan(agent_pos, door) + _manhattan(door, key_pos)
-        )
-        return float(_manhattan(agent_pos, best_door))
-
-    else:
-        raise ValueError(f"Unknown shaping strategy: {strategy}")
+# Backwards-compatible import name for older callers.
+compute_shaping_distance = compute_reward_shaping_distance

@@ -6,14 +6,15 @@ from pathlib import Path
 from typing import Callable
 
 from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN, Transition
-from hrl_termination.agents.shaping import compute_shaping_distance
+from hrl_termination.agents.shaping import compute_reward_shaping_distance
 from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
 
 
 def train_navigation_dqn(
     *, grid_size: int = 8, num_keys: int = 4, episodes: int = 2_000,
     layout: str = "open", max_steps: int = 100, seed: int = 42,
-    shaping_strategy: str = "no_change", decay_fraction: float = 0.7,
+    feature_strategy: str = "none", reward_shaping_strategy: str = "manhattan",
+    decay_fraction: float = 0.7,
     hidden_dim: int = 128, learning_rate: float = 1e-3,
     checkpoint_path: str | Path, device: str | None = None,
     progress: Callable[[int, float, float | None], None] | None = None,
@@ -28,6 +29,7 @@ def train_navigation_dqn(
     agent = GoalConditionedDQN(
         env.goal_colors, grid_size, hidden_dim=hidden_dim,
         learning_rate=learning_rate, seed=seed, device=device,
+        feature_strategy=feature_strategy,
     )
     recent_success: list[float] = []
     metrics_history: list[dict[str, float | int | None]] = []
@@ -49,12 +51,16 @@ def train_navigation_dqn(
         episode_environment_return = 0.0
         episode_steps = 0
         for _ in range(max_steps):
-            old_distance = compute_shaping_distance(state, target, strategy=shaping_strategy, grid_size=grid_size)
+            old_distance = compute_reward_shaping_distance(
+                state, target, reward_shaping_strategy, grid_size
+            )
             epsilon = max(0.05, 1.0 - episode / (episodes * decay_fraction))
             action = agent.act(state, target, epsilon=epsilon)
             _, reward, terminated, truncated, _ = env.step(action)
             next_state = env.get_grid_state()
-            new_distance = compute_shaping_distance(next_state, target, strategy=shaping_strategy, grid_size=grid_size)
+            new_distance = compute_reward_shaping_distance(
+                next_state, target, reward_shaping_strategy, grid_size
+            )
             success = next_state.get("carrying") == target or (terminated and reward > 0)
             shaped_reward = float(reward) + 0.15 * (old_distance - new_distance) - 0.01
             terminal = success or truncated

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Train the four static primitive DQNs used by learned NavigateTo options.
+"""Train six static primitive DQNs used by learned NavigateTo options.
 
 Each model learns primitive actions conditioned on a fixed target colour:
 ``Q(state, target_colour, action)``.  A single checkpoint therefore supports
-all four ``NavigateTo(colour)`` options.  The four checkpoints differ only in
-their reward-shaping condition and are trained on stationary-target episodes.
+all four ``NavigateTo(colour)`` options.  The six checkpoints differ in their
+doorway input features and target-distance reward shaping.
 
 By default this launcher runs two jobs on each of GPUs 0 and 1:
 
@@ -30,13 +30,21 @@ sys.path.insert(0, str(ROOT))
 from hrl_termination.agents.train_navigation import train_navigation_dqn
 
 
-SHAPING_STRATEGIES = ("no_change", "bfs", "doors_all4", "doors_correct")
+EXPERIMENTS = (
+    ("none", "manhattan"),
+    ("none", "bfs"),
+    ("doors_all4", "manhattan"),
+    ("doors_all4", "bfs"),
+    ("doors_correct", "manhattan"),
+    ("doors_correct", "bfs"),
+)
 
 
 @dataclass
 class PrimitiveDQNConfig:
     index: int
-    shaping_strategy: str
+    feature_strategy: str
+    reward_shaping_strategy: str
     episodes: int
     grid_size: int
     num_keys: int
@@ -60,7 +68,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
 
     print(
         f"--> Starting primitive DQN [index {config.index}] "
-        f"{config.shaping_strategy} on {device}",
+        f"features={config.feature_strategy}, reward={config.reward_shaping_strategy} on {device}",
         flush=True,
     )
 
@@ -83,7 +91,8 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         episodes=config.episodes,
         max_steps=config.max_steps,
         seed=config.seed,
-        shaping_strategy=config.shaping_strategy,
+        feature_strategy=config.feature_strategy,
+        reward_shaping_strategy=config.reward_shaping_strategy,
         decay_fraction=config.decay_fraction,
         hidden_dim=config.hidden_dim,
         learning_rate=config.learning_rate,
@@ -100,13 +109,15 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
     elapsed_seconds = round(time.time() - started_at, 2)
     print(
         f"<-- Completed primitive DQN [index {config.index}] "
-        f"{config.shaping_strategy} in {elapsed_seconds:.1f}s",
+        f"features={config.feature_strategy}, reward={config.reward_shaping_strategy} "
+        f"in {elapsed_seconds:.1f}s",
         flush=True,
     )
     return {
         "index": config.index,
         "name": config.name,
-        "shaping_strategy": config.shaping_strategy,
+        "feature_strategy": config.feature_strategy,
+        "reward_shaping_strategy": config.reward_shaping_strategy,
         "device": device,
         "config": config_dict,
         "metrics": agent.training_metrics,
@@ -143,7 +154,8 @@ def main() -> None:
     configs = [
         PrimitiveDQNConfig(
             index=index,
-            shaping_strategy=strategy,
+            feature_strategy=feature_strategy,
+            reward_shaping_strategy=reward_shaping_strategy,
             episodes=episodes,
             grid_size=args.grid_size,
             num_keys=args.num_keys,
@@ -155,10 +167,13 @@ def main() -> None:
             decay_fraction=args.decay_fraction,
             checkpoint_path=str(
                 Path(args.checkpoint_dir)
-                / f"primitive_{strategy}_lr{lr_label}_h{args.hidden_dim}_{decay_label}.pt"
+                / (
+                    f"primitive_{feature_strategy}_reward_{reward_shaping_strategy}_"
+                    f"lr{lr_label}_h{args.hidden_dim}_{decay_label}.pt"
+                )
             ),
         )
-        for index, strategy in enumerate(SHAPING_STRATEGIES)
+        for index, (feature_strategy, reward_shaping_strategy) in enumerate(EXPERIMENTS)
     ]
 
     import torch
@@ -166,27 +181,26 @@ def main() -> None:
     gpu_ids = [gpu.strip() for gpu in args.gpus.split(",") if gpu.strip()]
     cuda_available = torch.cuda.is_available()
     if cuda_available and gpu_ids:
-        devices = [
-            f"cuda:{gpu}"
-            for gpu in gpu_ids
-            for _ in range(args.workers_per_gpu)
-        ]
+        devices = [f"cuda:{gpu}" for gpu in gpu_ids]
+        workers = min(len(configs), len(gpu_ids) * args.workers_per_gpu)
     else:
         if not cuda_available:
             print("[INFO] CUDA is unavailable; running the primitive DQNs on CPU.")
-        devices = ["cpu"] * min(len(configs), 4)
-    workers = min(len(configs), len(devices))
+        devices = ["cpu"]
+        workers = min(len(configs), 4)
 
     Path(args.checkpoint_dir).mkdir(parents=True, exist_ok=True)
     Path(args.output_results).parent.mkdir(parents=True, exist_ok=True)
 
     print("=" * 80)
-    print("Training four static goal-conditioned primitive DQNs")
-    print(f"Shaping conditions: {', '.join(SHAPING_STRATEGIES)}")
+    print("Training six static goal-conditioned primitive DQNs")
+    print("Feature/reward conditions:")
+    for index, (feature_strategy, reward_shaping_strategy) in enumerate(EXPERIMENTS):
+        print(f"  {index}: features={feature_strategy}, reward={reward_shaping_strategy}")
     print(f"Episodes per model: {episodes}")
     print(f"Network: h{args.hidden_dim}, lr={args.learning_rate:g}, decay={args.decay_fraction:g}")
     print(f"Parallel workers: {workers} ({args.workers_per_gpu} per requested GPU)")
-    print(f"Devices: {', '.join(devices[:workers])}")
+    print(f"Requested GPUs: {', '.join(devices)}")
     print(f"Checkpoint directory: {args.checkpoint_dir}")
     print("=" * 80)
 
@@ -213,7 +227,8 @@ def main() -> None:
             except Exception as exc:
                 failures.append({
                     "index": config.index,
-                    "shaping_strategy": config.shaping_strategy,
+                    "feature_strategy": config.feature_strategy,
+                    "reward_shaping_strategy": config.reward_shaping_strategy,
                     "config": asdict(config),
                     "exception_type": type(exc).__name__,
                     "message": str(exc),
@@ -221,7 +236,8 @@ def main() -> None:
                 })
                 print(
                     f"[ERROR] Primitive DQN [index {config.index}] "
-                    f"{config.shaping_strategy} failed: {exc}",
+                    f"features={config.feature_strategy}, reward={config.reward_shaping_strategy} "
+                    f"failed: {exc}",
                     file=sys.stderr,
                 )
 

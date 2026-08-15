@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
 """
-Master runner for the 96-experiment RL training grid.
+Master runner for the full RL training grid.
 
-Configurations (8 agent variants x 2 learning rates x 3 hidden dims x 2 decay rates = 96 runs):
+Configurations (12 agent variants x 2 learning rates x 3 hidden dims x 2 decay rates = 144 runs):
   Agent variants:
-    1. flat_no_change
-    2. flat_bfs
-    3. flat_doors_all4
-    4. flat_doors_correct
-    5. nav_no_change
-    6. nav_bfs
-    7. nav_doors_all4
-    8. nav_doors_correct
+    1-6.  flat: every doorway feature / reward-shaping combination
+    7-12. nav:  every doorway feature / reward-shaping combination
 
   Hyperparameters:
     Learning rates: [3e-4, 5e-4]
@@ -46,7 +40,14 @@ from hrl_termination.agents.train_navigation import train_navigation_dqn
 
 
 AGENT_TYPES = ["flat", "nav"]
-SHAPING_STRATEGIES = ["no_change", "bfs", "doors_all4", "doors_correct"]
+EXPERIMENT_VARIANTS = [
+    ("none", "manhattan"),
+    ("none", "bfs"),
+    ("doors_all4", "manhattan"),
+    ("doors_all4", "bfs"),
+    ("doors_correct", "manhattan"),
+    ("doors_correct", "bfs"),
+]
 LEARNING_RATES = [3e-4, 5e-4]
 HIDDEN_DIMS = [128, 256, 512]
 DECAY_FRACTIONS = [0.7, 0.3]
@@ -57,7 +58,8 @@ class ExperimentConfig:
     index: int
     name: str
     agent_type: str
-    shaping_strategy: str
+    feature_strategy: str
+    reward_shaping_strategy: str
     learning_rate: float
     hidden_dim: int
     decay_fraction: float
@@ -77,23 +79,27 @@ def generate_experiment_grid(
     base_seed: int = 42,
     checkpoint_dir: str = "checkpoints/sweep_grid",
 ) -> List[ExperimentConfig]:
-    """Generate all 96 experiment configurations."""
+    """Generate every agent, feature, reward, and hyperparameter combination."""
     configs: List[ExperimentConfig] = []
     for agent_type in AGENT_TYPES:
-        for shaping in SHAPING_STRATEGIES:
+        for feature, reward_shaping in EXPERIMENT_VARIANTS:
             for lr in LEARNING_RATES:
                 for h_dim in HIDDEN_DIMS:
                     for decay in DECAY_FRACTIONS:
                         lr_str = f"{lr:.0e}".replace("-0", "-")
                         decay_str = "orig0.7" if decay == 0.7 else "fast0.3"
-                        name = f"{agent_type}_{shaping}_lr{lr_str}_h{h_dim}_{decay_str}"
+                        name = (
+                            f"{agent_type}_{feature}_reward_{reward_shaping}_"
+                            f"lr{lr_str}_h{h_dim}_{decay_str}"
+                        )
                         ckpt_path = str(Path(checkpoint_dir) / f"{name}.pt")
 
                         config = ExperimentConfig(
                             index=len(configs),
                             name=name,
                             agent_type=agent_type,
-                            shaping_strategy=shaping,
+                            feature_strategy=feature,
+                            reward_shaping_strategy=reward_shaping,
                             learning_rate=lr,
                             hidden_dim=h_dim,
                             decay_fraction=decay,
@@ -140,7 +146,8 @@ def _run_single_job(config_dict: Dict[str, Any], device: str) -> Dict[str, Any]:
             episodes=config.episodes,
             max_steps=config.max_steps,
             seed=config.seed,
-            shaping_strategy=config.shaping_strategy,
+            feature_strategy=config.feature_strategy,
+            reward_shaping_strategy=config.reward_shaping_strategy,
             decay_fraction=config.decay_fraction,
             hidden_dim=config.hidden_dim,
             learning_rate=config.learning_rate,
@@ -156,7 +163,8 @@ def _run_single_job(config_dict: Dict[str, Any], device: str) -> Dict[str, Any]:
             episodes=config.episodes,
             max_steps=config.max_steps,
             seed=config.seed,
-            shaping_strategy=config.shaping_strategy,
+            feature_strategy=config.feature_strategy,
+            reward_shaping_strategy=config.reward_shaping_strategy,
             decay_fraction=config.decay_fraction,
             hidden_dim=config.hidden_dim,
             learning_rate=config.learning_rate,
@@ -180,7 +188,8 @@ def _run_single_job(config_dict: Dict[str, Any], device: str) -> Dict[str, Any]:
         # Keep common analysis columns at the result's top level while the
         # nested config preserves every parameter needed for reproduction.
         "agent_type": config.agent_type,
-        "shaping_strategy": config.shaping_strategy,
+        "feature_strategy": config.feature_strategy,
+        "reward_shaping_strategy": config.reward_shaping_strategy,
         "learning_rate": config.learning_rate,
         "hidden_dim": config.hidden_dim,
         "decay_fraction": config.decay_fraction,
@@ -223,7 +232,7 @@ def _write_summary(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run 96-experiment training grid across Flat and Navigation DQNs."
+        description="Run the full feature/reward training grid across Flat and Navigation DQNs."
     )
     parser.add_argument("--gpus", default="0,1", help="Comma-separated GPU IDs, e.g. 0,1")
     parser.add_argument("--workers_per_gpu", type=int, default=2, help="Parallel workers per GPU")

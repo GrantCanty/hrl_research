@@ -23,12 +23,14 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hrl_termination.agents.shaping import FEATURE_STRATEGIES, compute_navigation_features
+
 
 # MiniGrid's drop action is necessary for recovery after an exploratory
 # wrong-key pickup.  Leaving it out makes such states irrecoverable.
 NAVIGATION_ACTIONS = (0, 1, 2, 3, 4)  # left, right, forward, pick_up, drop
 LAYOUT_NAMES = ("open", "four_rooms")
-STATE_ENCODING_VERSION = "v2_walkability_layout"
+STATE_ENCODING_VERSION = "v3_walkability_layout_aux_features"
 
 
 class QNetwork(nn.Module):
@@ -59,11 +61,17 @@ class GoalConditionedDQN:
     def __init__(
         self, goal_names: Iterable[str], grid_size: int, *, hidden_dim: int = 128,
         learning_rate: float = 1e-3, gamma: float = 0.99, seed: int = 0,
-        device: str | None = None,
+        device: str | None = None, feature_strategy: str = "none",
     ):
         self.goal_names = list(goal_names)
         self.grid_size = grid_size
         self.gamma = gamma
+        if feature_strategy not in FEATURE_STRATEGIES:
+            raise ValueError(
+                f"Unknown feature strategy: {feature_strategy}. "
+                f"Available: {FEATURE_STRATEGIES}"
+            )
+        self.feature_strategy = feature_strategy
         self.rng = random.Random(seed)
         torch.manual_seed(seed)
         # These tiny MLP batches run substantially faster and reproducibly on
@@ -76,10 +84,14 @@ class GoalConditionedDQN:
         #
         # The walkability map is essential in FourRooms: coordinates alone do
         # not tell a policy which direct routes are blocked by internal walls.
+        self.feature_dim = 8 if feature_strategy == "doors_all4" else (
+            2 if feature_strategy == "doors_correct" else 0
+        )
         self.input_dim = (
             2 + 4 + grid_size * grid_size + len(LAYOUT_NAMES)
             + 3 * len(self.goal_names) + len(self.goal_names) + 1
             + len(self.goal_names)
+            + self.feature_dim
         )
         self.online = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
         self.target = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
@@ -119,6 +131,11 @@ class GoalConditionedDQN:
         features.extend(float(carrying == colour) for colour in self.goal_names)
         features.append(float(carrying is None))
         features.extend(float(target_goal == colour) for colour in self.goal_names)
+        features.extend(
+            compute_navigation_features(
+                state, target_goal, self.feature_strategy, self.grid_size
+            )
+        )
         return np.asarray(features, dtype=np.float32)
 
     def act(self, state: Dict, target_goal: str, epsilon: float = 0.0) -> int:
@@ -168,6 +185,7 @@ class GoalConditionedDQN:
             "online": self.online.state_dict(),
             "target": self.target.state_dict(), "updates": self.updates,
             "action_count": len(NAVIGATION_ACTIONS),
+            "feature_strategy": self.feature_strategy,
             "state_encoding_version": STATE_ENCODING_VERSION,
         }
         if metadata is not None:
@@ -179,7 +197,7 @@ class GoalConditionedDQN:
         checkpoint = torch.load(Path(path), map_location=device or "cpu", weights_only=True)
         if checkpoint.get("state_encoding_version") != STATE_ENCODING_VERSION:
             raise ValueError(
-                "Checkpoint uses an older state encoding without the wall/layout map. "
+                "Checkpoint uses an incompatible state/feature encoding. "
                 "Retrain the navigation DQN."
             )
         action_count = checkpoint.get("action_count", checkpoint["online"]["net.4.bias"].numel())
@@ -189,7 +207,10 @@ class GoalConditionedDQN:
                 f"{len(NAVIGATION_ACTIONS)}. Retrain the navigation DQN."
             )
         hidden_dim = checkpoint.get("hidden_dim", checkpoint["online"]["net.0.weight"].shape[0])
-        agent = cls(checkpoint["goal_names"], checkpoint["grid_size"], hidden_dim=hidden_dim, device=device)
+        agent = cls(
+            checkpoint["goal_names"], checkpoint["grid_size"], hidden_dim=hidden_dim,
+            device=device, feature_strategy=checkpoint.get("feature_strategy", "none"),
+        )
         agent.online.load_state_dict(checkpoint["online"])
         agent.target.load_state_dict(checkpoint.get("target", checkpoint["online"]))
         agent.updates = checkpoint.get("updates", 0)
