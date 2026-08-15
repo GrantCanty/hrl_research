@@ -21,14 +21,19 @@ def main() -> None:
     parser.add_argument("--device", default="cpu", help="PyTorch device, e.g. cuda:0")
     parser.add_argument("--checkpoint", default="checkpoints/navigation_dqn.pt")
     args = parser.parse_args()
+    def _format_loss(l: float | None) -> str:
+        return f"{l:.6f}" if l is not None else "N/A"
+
     train_navigation_dqn(
         episodes=args.episodes, grid_size=args.grid_size, num_keys=args.num_keys,
         layout=args.layout,
         max_steps=args.max_steps, seed=args.seed, checkpoint_path=args.checkpoint,
         device=args.device,
-        progress=lambda ep, success, loss: print(f"episode {ep:4d} | recent success {success:.1%} | loss {loss}"),
+        progress=lambda ep, success, loss: print(
+            f"[Navigation DQN] episode {ep:4d} | recent success {success:.1%} | loss {_format_loss(loss)}"
+        ),
     )
-    print(f"Saved learned policy to {args.checkpoint}")
+    print(f"[Navigation DQN] Saved learned policy to {args.checkpoint}")
 
 
 if __name__ == "__main__":

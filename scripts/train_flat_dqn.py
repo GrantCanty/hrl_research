@@ -28,6 +28,9 @@ def main() -> None:
     parser.add_argument("--checkpoint", default="checkpoints/flat_dqn.pt")
     args = parser.parse_args()
 
+    def _format_loss(l: float | None) -> str:
+        return f"{l:.6f}" if l is not None else "N/A"
+
     train_flat_dqn(
         episodes=args.episodes,
         grid_size=args.grid_size,
@@ -42,10 +45,10 @@ def main() -> None:
         checkpoint_path=args.checkpoint,
         device=args.device,
         progress=lambda ep, success, loss: print(
-            f"episode {ep:4d} | recent success {success:.1%} | loss {loss}"
+            f"[Flat DQN]       episode {ep:4d} | recent success {success:.1%} | loss {_format_loss(loss)}"
         ),
     )
-    print(f"Saved flat policy to {args.checkpoint}")
+    print(f"[Flat DQN] Saved flat policy to {args.checkpoint}")
 
 
 if __name__ == "__main__":
