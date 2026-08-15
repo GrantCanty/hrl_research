@@ -16,7 +16,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 import random
-from typing import Deque, Dict, Iterable, Tuple
+from typing import Any, Deque, Dict, Iterable, Tuple
 
 import numpy as np
 import torch
@@ -87,6 +87,10 @@ class GoalConditionedDQN:
         self.optimizer = torch.optim.Adam(self.online.parameters(), lr=learning_rate)
         self.replay: Deque[Transition] = deque(maxlen=50_000)
         self.updates = 0
+        # Populated by the training helpers.  Keeping this on the agent makes
+        # the training result available to experiment launchers without
+        # changing their established return type.
+        self.training_metrics: Dict[str, Any] = {}
 
     def encode(self, state: Dict, target_goal: str) -> np.ndarray:
         """Encode only observable grid facts and the selected option target."""
@@ -153,19 +157,22 @@ class GoalConditionedDQN:
     def sync_target(self) -> None:
         self.target.load_state_dict(self.online.state_dict())
 
-    def save(self, path: str | Path) -> None:
+    def save(self, path: str | Path, *, metadata: Dict[str, Any] | None = None) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         # Infer hidden_dim from linear weight shape
         hidden_dim = self.online.net[0].out_features
-        torch.save({
+        checkpoint = {
             "goal_names": self.goal_names, "grid_size": self.grid_size,
             "input_dim": self.input_dim, "hidden_dim": hidden_dim,
             "online": self.online.state_dict(),
             "target": self.target.state_dict(), "updates": self.updates,
             "action_count": len(NAVIGATION_ACTIONS),
             "state_encoding_version": STATE_ENCODING_VERSION,
-        }, path)
+        }
+        if metadata is not None:
+            checkpoint["training_metadata"] = metadata
+        torch.save(checkpoint, path)
 
     @classmethod
     def load(cls, path: str | Path, *, device: str | None = None) -> "GoalConditionedDQN":

@@ -17,6 +17,7 @@ def train_navigation_dqn(
     hidden_dim: int = 128, learning_rate: float = 1e-3,
     checkpoint_path: str | Path, device: str | None = None,
     progress: Callable[[int, float, float | None], None] | None = None,
+    checkpoint_metadata: dict[str, object] | None = None,
 ) -> GoalConditionedDQN:
     """Train on stationary, randomly sampled subgoals with progress shaping."""
     env = DynamicGoalEnv(
@@ -29,6 +30,12 @@ def train_navigation_dqn(
         learning_rate=learning_rate, seed=seed, device=device,
     )
     recent_success: list[float] = []
+    metrics_history: list[dict[str, float | int | None]] = []
+    total_successes = 0
+    total_environment_return = 0.0
+    total_shaped_return = 0.0
+    total_steps = 0
+    last_update_loss: float | None = None
     for episode in range(episodes):
         _, _ = env.reset(seed=seed + episode)
         target = env.goal_colors[episode % len(env.goal_colors)]
@@ -39,6 +46,8 @@ def train_navigation_dqn(
         success = False
         loss = None
         episode_return = 0.0
+        episode_environment_return = 0.0
+        episode_steps = 0
         for _ in range(max_steps):
             old_distance = compute_shaping_distance(state, target, strategy=shaping_strategy, grid_size=grid_size)
             epsilon = max(0.05, 1.0 - episode / (episodes * decay_fraction))
@@ -51,9 +60,13 @@ def train_navigation_dqn(
             terminal = success or truncated
             agent.add(Transition(agent.encode(state, target), action, shaped_reward, agent.encode(next_state, target), terminal))
             loss = agent.update()
+            if loss is not None:
+                last_update_loss = loss
             if agent.updates and agent.updates % 250 == 0:
                 agent.sync_target()
             episode_return += shaped_reward
+            episode_environment_return += float(reward)
+            episode_steps += 1
             state = next_state
             done = terminal
             if done:
@@ -61,8 +74,33 @@ def train_navigation_dqn(
         recent_success.append(float(success if done else False))
         if len(recent_success) > 100:
             recent_success.pop(0)
-        if progress and ((episode + 1) % 100 == 0 or episode == 0):
-            progress(episode + 1, sum(recent_success) / len(recent_success), loss)
+        total_successes += int(success if done else False)
+        total_environment_return += episode_environment_return
+        total_shaped_return += episode_return
+        total_steps += episode_steps
+        if (episode + 1) % 100 == 0 or episode == 0:
+            recent_success_rate = sum(recent_success) / len(recent_success)
+            metrics_history.append({
+                "episode": episode + 1,
+                "recent_success_rate": recent_success_rate,
+                "last_loss": last_update_loss,
+            })
+            if progress:
+                progress(episode + 1, recent_success_rate, loss)
     env.close()
-    agent.save(checkpoint_path)
+    agent.training_metrics = {
+        "episodes": episodes,
+        "successes": total_successes,
+        "success_rate": total_successes / episodes if episodes else 0.0,
+        "mean_environment_return": total_environment_return / episodes if episodes else 0.0,
+        "mean_shaped_return": total_shaped_return / episodes if episodes else 0.0,
+        "mean_episode_steps": total_steps / episodes if episodes else 0.0,
+        "final_recent_success_rate": sum(recent_success) / len(recent_success) if recent_success else 0.0,
+        "last_loss": last_update_loss,
+        "updates": agent.updates,
+        "history": metrics_history,
+    }
+    metadata = dict(checkpoint_metadata or {})
+    metadata["metrics"] = agent.training_metrics
+    agent.save(checkpoint_path, metadata=metadata)
     return agent

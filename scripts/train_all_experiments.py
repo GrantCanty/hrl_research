@@ -34,6 +34,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import traceback
 from typing import Any, Dict, List
 
 # Add project root to path
@@ -146,6 +147,7 @@ def _run_single_job(config_dict: Dict[str, Any], device: str) -> Dict[str, Any]:
             checkpoint_path=config.checkpoint_path,
             device=device,
             progress=_progress,
+            checkpoint_metadata={"experiment_config": config_dict, "device": device},
         )
     else:
         agent = train_flat_dqn(
@@ -161,6 +163,7 @@ def _run_single_job(config_dict: Dict[str, Any], device: str) -> Dict[str, Any]:
             checkpoint_path=config.checkpoint_path,
             device=device,
             progress=_progress,
+            checkpoint_metadata={"experiment_config": config_dict, "device": device},
         )
 
     elapsed = time.time() - start_time
@@ -173,15 +176,49 @@ def _run_single_job(config_dict: Dict[str, Any], device: str) -> Dict[str, Any]:
     return {
         "index": config.index,
         "name": config.name,
+        "device": device,
+        # Keep common analysis columns at the result's top level while the
+        # nested config preserves every parameter needed for reproduction.
         "agent_type": config.agent_type,
         "shaping_strategy": config.shaping_strategy,
         "learning_rate": config.learning_rate,
         "hidden_dim": config.hidden_dim,
         "decay_fraction": config.decay_fraction,
         "checkpoint_path": config.checkpoint_path,
+        "config": config_dict,
+        "metrics": agent.training_metrics,
         "updates": agent.updates,
         "elapsed_seconds": round(elapsed, 2),
     }
+
+
+def _write_summary(
+    output_path: str | Path,
+    *,
+    total_grid_experiments: int,
+    start_index: int,
+    end_index: int,
+    started_at: float,
+    results: List[Dict[str, Any]],
+    failures: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Atomically persist the current sweep state, including failed jobs."""
+    summary = {
+        "total_grid_experiments": total_grid_experiments,
+        "selected_index_range": [start_index, end_index],
+        "requested_experiments": end_index - start_index,
+        "completed_experiments": len(results),
+        "failed_experiments": len(failures),
+        "total_elapsed_seconds": round(time.time() - started_at, 2),
+        "results": sorted(results, key=lambda result: result["index"]),
+        "failures": sorted(failures, key=lambda failure: failure["index"]),
+    }
+    path = Path(output_path)
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    with open(temporary_path, "w") as file:
+        json.dump(summary, file, indent=2)
+    os.replace(temporary_path, path)
+    return summary
 
 
 def parse_args() -> argparse.Namespace:
@@ -265,7 +302,17 @@ def main() -> None:
     Path(args.output_results).parent.mkdir(parents=True, exist_ok=True)
 
     results: List[Dict[str, Any]] = []
+    failures: List[Dict[str, Any]] = []
     start_all = time.time()
+    _write_summary(
+        args.output_results,
+        total_grid_experiments=len(all_configs),
+        start_index=args.start_index,
+        end_index=end_index,
+        started_at=start_all,
+        results=results,
+        failures=failures,
+    )
 
     # CUDA cannot be safely inherited through ``fork``.  In particular,
     # probing CUDA in this parent process before creating workers makes a
@@ -276,35 +323,63 @@ def main() -> None:
         max_workers=total_workers,
         mp_context=mp.get_context("spawn"),
     ) as executor:
-        futures = []
+        futures: Dict[Any, ExperimentConfig] = {}
         for idx, config in enumerate(configs):
             device = devices[idx % total_workers]
-            futures.append(
-                executor.submit(_run_single_job, asdict(config), device)
-            )
+            future = executor.submit(_run_single_job, asdict(config), device)
+            futures[future] = config
 
         for future in as_completed(futures):
+            config = futures[future]
             try:
                 res = future.result()
                 results.append(res)
                 print(f"[PROGRESS] Completed {len(results)}/{len(configs)} experiments.")
             except Exception as exc:
-                print(f"[ERROR] Experiment failed with exception: {exc}", file=sys.stderr)
+                failure = {
+                    "index": config.index,
+                    "name": config.name,
+                    "config": asdict(config),
+                    "exception_type": type(exc).__name__,
+                    "message": str(exc),
+                    "traceback": traceback.format_exc(),
+                }
+                failures.append(failure)
+                print(
+                    f"[ERROR] Experiment [index {config.index:02d}] {config.name} "
+                    f"failed with {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+            _write_summary(
+                args.output_results,
+                total_grid_experiments=len(all_configs),
+                start_index=args.start_index,
+                end_index=end_index,
+                started_at=start_all,
+                results=results,
+                failures=failures,
+            )
 
-    total_elapsed = time.time() - start_all
-    summary = {
-        "total_experiments": len(results),
-        "total_elapsed_seconds": round(total_elapsed, 2),
-        "results": results,
-    }
-
-    with open(args.output_results, "w") as f:
-        json.dump(summary, f, indent=2)
+    summary = _write_summary(
+        args.output_results,
+        total_grid_experiments=len(all_configs),
+        start_index=args.start_index,
+        end_index=end_index,
+        started_at=start_all,
+        results=results,
+        failures=failures,
+    )
 
     print("=" * 80)
-    print(f"Grid sweep finished in {total_elapsed / 60:.2f} minutes.")
+    print(
+        f"Grid sweep finished in {summary['total_elapsed_seconds'] / 60:.2f} minutes: "
+        f"{summary['completed_experiments']} completed, "
+        f"{summary['failed_experiments']} failed."
+    )
     print(f"Results saved to {args.output_results}")
     print("=" * 80)
+    if failures:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
