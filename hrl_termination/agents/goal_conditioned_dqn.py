@@ -156,9 +156,12 @@ class GoalConditionedDQN:
     def save(self, path: str | Path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        # Infer hidden_dim from linear weight shape
+        hidden_dim = self.online.net[0].out_features
         torch.save({
             "goal_names": self.goal_names, "grid_size": self.grid_size,
-            "input_dim": self.input_dim, "online": self.online.state_dict(),
+            "input_dim": self.input_dim, "hidden_dim": hidden_dim,
+            "online": self.online.state_dict(),
             "target": self.target.state_dict(), "updates": self.updates,
             "action_count": len(NAVIGATION_ACTIONS),
             "state_encoding_version": STATE_ENCODING_VERSION,
@@ -178,7 +181,8 @@ class GoalConditionedDQN:
                 f"Checkpoint has {action_count} actions but this policy requires "
                 f"{len(NAVIGATION_ACTIONS)}. Retrain the navigation DQN."
             )
-        agent = cls(checkpoint["goal_names"], checkpoint["grid_size"], device=device)
+        hidden_dim = checkpoint.get("hidden_dim", checkpoint["online"]["net.0.weight"].shape[0])
+        agent = cls(checkpoint["goal_names"], checkpoint["grid_size"], hidden_dim=hidden_dim, device=device)
         agent.online.load_state_dict(checkpoint["online"])
         agent.target.load_state_dict(checkpoint.get("target", checkpoint["online"]))
         agent.updates = checkpoint.get("updates", 0)

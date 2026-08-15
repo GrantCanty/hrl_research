@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""
+Master runner for the 96-experiment RL training grid.
+
+Configurations (8 agent variants x 2 learning rates x 3 hidden dims x 2 decay rates = 96 runs):
+  Agent variants:
+    1. flat_no_change
+    2. flat_bfs
+    3. flat_doors_all4
+    4. flat_doors_correct
+    5. nav_no_change
+    6. nav_bfs
+    7. nav_doors_all4
+    8. nav_doors_correct
+
+  Hyperparameters:
+    Learning rates: [3e-4, 5e-4]
+    Hidden dimensions: [128, 256, 512]
+    Decay fractions: [0.7, 0.3] (0.7 = original, 0.3 = 30% shorter)
+
+Usage:
+    python scripts/train_all_experiments.py --gpus 0,1 --episodes 25000
+    python scripts/train_all_experiments.py --dry_run
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from typing import Any, Dict, List
+
+# Add project root to path
+ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT))
+
+from hrl_termination.agents.train_flat_dqn import train_flat_dqn
+from hrl_termination.agents.train_navigation import train_navigation_dqn
+
+
+AGENT_TYPES = ["flat", "nav"]
+SHAPING_STRATEGIES = ["no_change", "bfs", "doors_all4", "doors_correct"]
+LEARNING_RATES = [3e-4, 5e-4]
+HIDDEN_DIMS = [128, 256, 512]
+DECAY_FRACTIONS = [0.7, 0.3]
+
+
+@dataclass
+class ExperimentConfig:
+    name: str
+    agent_type: str
+    shaping_strategy: str
+    learning_rate: float
+    hidden_dim: int
+    decay_fraction: float
+    episodes: int
+    grid_size: int
+    layout: str
+    max_steps: int
+    seed: int
+    checkpoint_path: str
+
+
+def generate_experiment_grid(
+    episodes: int = 25000,
+    grid_size: int = 13,
+    layout: str = "four_rooms",
+    max_steps: int = 150,
+    base_seed: int = 42,
+    checkpoint_dir: str = "checkpoints/sweep_grid",
+) -> List[ExperimentConfig]:
+    """Generate all 96 experiment configurations."""
+    configs: List[ExperimentConfig] = []
+    idx = 0
+
+    for agent_type in AGENT_TYPES:
+        for shaping in SHAPING_STRATEGIES:
+            for lr in LEARNING_RATES:
+                for h_dim in HIDDEN_DIMS:
+                    for decay in DECAY_FRACTIONS:
+                        lr_str = f"{lr:.0e}".replace("-0", "-")
+                        decay_str = "orig0.7" if decay == 0.7 else "fast0.3"
+                        name = f"{agent_type}_{shaping}_lr{lr_str}_h{h_dim}_{decay_str}"
+                        ckpt_path = str(Path(checkpoint_dir) / f"{name}.pt")
+
+                        config = ExperimentConfig(
+                            name=name,
+                            agent_type=agent_type,
+                            shaping_strategy=shaping,
+                            learning_rate=lr,
+                            hidden_dim=h_dim,
+                            decay_fraction=decay,
+                            episodes=episodes,
+                            grid_size=grid_size,
+                            layout=layout,
+                            max_steps=max_steps,
+                            seed=base_seed + idx,
+                            checkpoint_path=ckpt_path,
+                        )
+                        configs.append(config)
+                        idx += 1
+    return configs
+
+
+def _run_single_job(config_dict: Dict[str, Any], device: str) -> Dict[str, Any]:
+    """Worker task to execute one training experiment."""
+    config = ExperimentConfig(**config_dict)
+    start_time = time.time()
+
+    def _progress(ep: int, recent_success: float, loss: float | None) -> None:
+        loss_str = f"{loss:.6f}" if loss is not None else "N/A"
+        eps = max(0.05, 1.0 - (ep - 1) / (config.episodes * config.decay_fraction))
+        print(
+            f"[{config.name}] episode {ep:5d}/{config.episodes} | "
+            f"recent success {recent_success:.1%} | eps {eps:.2f} | loss {loss_str}",
+            flush=True,
+        )
+
+    print(f"--> Starting experiment {config.name} on device {device}", flush=True)
+
+    if config.agent_type == "nav":
+        agent = train_navigation_dqn(
+            grid_size=config.grid_size,
+            layout=config.layout,
+            episodes=config.episodes,
+            max_steps=config.max_steps,
+            seed=config.seed,
+            shaping_strategy=config.shaping_strategy,
+            decay_fraction=config.decay_fraction,
+            hidden_dim=config.hidden_dim,
+            learning_rate=config.learning_rate,
+            checkpoint_path=config.checkpoint_path,
+            device=device,
+            progress=_progress,
+        )
+    else:
+        agent = train_flat_dqn(
+            grid_size=config.grid_size,
+            layout=config.layout,
+            episodes=config.episodes,
+            max_steps=config.max_steps,
+            seed=config.seed,
+            shaping_strategy=config.shaping_strategy,
+            decay_fraction=config.decay_fraction,
+            hidden_dim=config.hidden_dim,
+            learning_rate=config.learning_rate,
+            checkpoint_path=config.checkpoint_path,
+            device=device,
+            progress=_progress,
+        )
+
+    elapsed = time.time() - start_time
+    print(f"<-- Completed {config.name} in {elapsed:.1f}s", flush=True)
+
+    return {
+        "name": config.name,
+        "agent_type": config.agent_type,
+        "shaping_strategy": config.shaping_strategy,
+        "learning_rate": config.learning_rate,
+        "hidden_dim": config.hidden_dim,
+        "decay_fraction": config.decay_fraction,
+        "checkpoint_path": config.checkpoint_path,
+        "updates": agent.updates,
+        "elapsed_seconds": round(elapsed, 2),
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run 96-experiment training grid across Flat and Navigation DQNs."
+    )
+    parser.add_argument("--gpus", default="0,1", help="Comma-separated GPU IDs, e.g. 0,1")
+    parser.add_argument("--workers_per_gpu", type=int, default=2, help="Parallel workers per GPU")
+    parser.add_argument("--parallel_all", action="store_true", help="Launch all 96 training jobs simultaneously in parallel")
+    parser.add_argument("--episodes", type=int, default=25000, help="Episodes per training run")
+    parser.add_argument("--grid_size", type=int, default=13)
+    parser.add_argument("--layout", default="four_rooms")
+    parser.add_argument("--max_steps", type=int, default=150)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--checkpoint_dir", default="checkpoints/sweep_grid")
+    parser.add_argument("--output_results", default="results/grid_sweep_results.json")
+    parser.add_argument("--dry_run", action="store_true", help="Run 10 episodes per job for validation")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    episodes = 10 if args.dry_run else args.episodes
+
+    configs = generate_experiment_grid(
+        episodes=episodes,
+        grid_size=args.grid_size,
+        layout=args.layout,
+        max_steps=args.max_steps,
+        base_seed=args.seed,
+        checkpoint_dir=args.checkpoint_dir,
+    )
+
+    import torch
+
+    gpu_ids = [g.strip() for g in args.gpus.split(",") if g.strip()]
+    cuda_available = torch.cuda.is_available()
+    if not cuda_available:
+        print("[INFO] CUDA is not available on this machine. Running on CPU workers.")
+
+    if args.parallel_all:
+        total_workers = len(configs)
+        if not cuda_available or not gpu_ids:
+            devices = ["cpu"] * total_workers
+        else:
+            devices = [f"cuda:{gpu_ids[i % len(gpu_ids)]}" for i in range(total_workers)]
+    else:
+        if not cuda_available or not gpu_ids:
+            devices = ["cpu"] * 4
+        else:
+            devices = [f"cuda:{gpu}" for gpu in gpu_ids for _ in range(args.workers_per_gpu)]
+        total_workers = len(devices)
+
+    print("=" * 80)
+    print(f"Launching 96-Experiment RL Training Grid")
+    print(f"Total experiments: {len(configs)}")
+    print(f"Episodes per run:  {episodes}")
+    print(f"Parallel workers:  {total_workers}")
+    print(f"CUDA Available:    {cuda_available}")
+    print(f"Checkpoint dir:    {args.checkpoint_dir}")
+    print("=" * 80)
+
+    Path(args.checkpoint_dir).mkdir(parents=True, exist_ok=True)
+    Path(args.output_results).parent.mkdir(parents=True, exist_ok=True)
+
+    results: List[Dict[str, Any]] = []
+    start_all = time.time()
+
+    with ProcessPoolExecutor(max_workers=total_workers) as executor:
+        futures = []
+        for idx, config in enumerate(configs):
+            device = devices[idx % total_workers]
+            futures.append(
+                executor.submit(_run_single_job, asdict(config), device)
+            )
+
+        for future in as_completed(futures):
+            try:
+                res = future.result()
+                results.append(res)
+                print(f"[PROGRESS] Completed {len(results)}/{len(configs)} experiments.")
+            except Exception as exc:
+                print(f"[ERROR] Experiment failed with exception: {exc}", file=sys.stderr)
+
+    total_elapsed = time.time() - start_all
+    summary = {
+        "total_experiments": len(results),
+        "total_elapsed_seconds": round(total_elapsed, 2),
+        "results": results,
+    }
+
+    with open(args.output_results, "w") as f:
+        json.dump(summary, f, indent=2)
+
+    print("=" * 80)
+    print(f"Grid sweep finished in {total_elapsed / 60:.2f} minutes.")
+    print(f"Results saved to {args.output_results}")
+    print("=" * 80)
+
+
+if __name__ == "__main__":
+    main()

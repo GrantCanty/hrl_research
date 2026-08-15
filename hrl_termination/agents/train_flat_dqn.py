@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Callable, Tuple
 
 from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN, Transition
+from hrl_termination.agents.shaping import compute_shaping_distance
 from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
 from hrl_termination.envs.goal_change_generator import (
     ChangeFrequency,
@@ -14,36 +15,18 @@ from hrl_termination.envs.goal_change_generator import (
 )
 
 
-def _distance_to_goal(state: dict, goal: str) -> int:
-    """Manhattan distance used only for the provisional training signal."""
-    target = state["key_positions"].get(goal)
-    if target is None:
-        return 0
-    agent = state["agent_pos"]
-    return abs(agent[0] - target[0]) + abs(agent[1] - target[1])
-
-
 def train_flat_dqn(
     *, grid_size: int = 13, num_keys: int = 4, layout: str = "four_rooms",
     episodes: int = 5_000, max_steps: int = 150, seed: int = 42,
     goal_change_mode: str = "fixed_step", goal_change_step: int = 20,
     goal_change_window: Tuple[int, int] = (10, 50),
     change_severity: str = "conflicting", num_switches: int = 1,
+    shaping_strategy: str = "no_change", decay_fraction: float = 0.7,
+    hidden_dim: int = 128, learning_rate: float = 1e-3,
     checkpoint_path: str | Path, device: str | None = None,
     progress: Callable[[int, float, float | None], None] | None = None,
 ) -> GoalConditionedDQN:
-    """Train a flat policy that acts on the current external goal each step.
-
-    Unlike an option policy, this agent has no active option target and no
-    termination decision. A goal change is simply part of its next state:
-    ``Q(s_t, g_t, a) -> Q(s_{t+1}, g_{t+1}, ·)``.
-
-    Research assumptions (to revisit): this uses the same provisional
-    distance-progress shaping as the traversal learner. Shaping is suppressed
-    on goal-change transitions because distances to two different objectives
-    must not be compared directly. Replace or ablate this heuristic before
-    final experiments.
-    """
+    """Train a flat policy that acts on the current external goal each step."""
     goal_change_config = {
         "mode": TriggerMode(goal_change_mode),
         "severity": ChangeSeverity(change_severity),
@@ -60,12 +43,13 @@ def train_flat_dqn(
         goal_change_config=goal_change_config,
         seed=seed,
     )
-    agent = GoalConditionedDQN(env.goal_colors, grid_size, seed=seed, device=device)
+    agent = GoalConditionedDQN(
+        env.goal_colors, grid_size, hidden_dim=hidden_dim,
+        learning_rate=learning_rate, seed=seed, device=device,
+    )
     recent_success: list[float] = []
 
     for episode in range(episodes):
-        # Balance starting goals. Goal changes then expose the policy to the
-        # remaining targets from intermediate positions as well.
         initial_goal = env.goal_colors[episode % len(env.goal_colors)]
         env.reset(seed=seed + episode, options={"initial_goal": initial_goal})
         state = env.get_grid_state()
@@ -74,8 +58,8 @@ def train_flat_dqn(
 
         for _ in range(max_steps):
             current_goal = env.current_goal
-            old_distance = _distance_to_goal(state, current_goal)
-            epsilon = max(0.05, 1.0 - episode / (episodes * 0.7))
+            old_distance = compute_shaping_distance(state, current_goal, strategy=shaping_strategy, grid_size=grid_size)
+            epsilon = max(0.05, 1.0 - episode / (episodes * decay_fraction))
             action = agent.act(state, current_goal, epsilon=epsilon)
 
             _, reward, terminated, truncated, info = env.step(action)
@@ -83,13 +67,10 @@ def train_flat_dqn(
             next_goal = env.current_goal
             success = terminated and reward > 0
 
-            # Do not compare pre- and post-change distances: they refer to
-            # different objectives. The environmental reward remains intact.
             progress_reward = 0.0
             if next_goal == current_goal:
-                progress_reward = 0.15 * (
-                    old_distance - _distance_to_goal(next_state, next_goal)
-                )
+                new_distance = compute_shaping_distance(next_state, next_goal, strategy=shaping_strategy, grid_size=grid_size)
+                progress_reward = 0.15 * (old_distance - new_distance)
             shaped_reward = float(reward) + progress_reward - 0.01
             done = terminated or truncated
             agent.add(Transition(
