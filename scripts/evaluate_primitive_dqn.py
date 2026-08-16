@@ -59,6 +59,7 @@ def evaluate_checkpoint(
     groups: dict[str, dict[str, float | int]] = {}
     total_successes = 0
     total_steps = 0
+    total_success_steps = 0
     env = DynamicGoalEnv(
         grid_size=grid_size,
         num_keys=num_keys,
@@ -76,7 +77,10 @@ def evaluate_checkpoint(
             env.mission = f"pick up the {target} key"
             state = env.get_grid_state()
             relation = target_relation(state, target)
-            group = groups.setdefault(relation, {"episodes": 0, "successes": 0, "steps": 0})
+            group = groups.setdefault(
+                relation,
+                {"episodes": 0, "successes": 0, "steps": 0, "success_steps": 0},
+            )
 
             success = False
             steps = 0
@@ -91,8 +95,10 @@ def evaluate_checkpoint(
             group["episodes"] += 1
             group["successes"] += int(success)
             group["steps"] += steps
+            group["success_steps"] += steps if success else 0
             total_successes += int(success)
             total_steps += steps
+            total_success_steps += steps if success else 0
             if progress_interval and (episode + 1) % progress_interval == 0:
                 print(
                     f"[{Path(checkpoint_path).stem}] evaluated {episode + 1}/{episodes} | "
@@ -108,6 +114,10 @@ def evaluate_checkpoint(
             "successes": int(group["successes"]),
             "success_rate": group["successes"] / group["episodes"],
             "mean_steps": group["steps"] / group["episodes"],
+            "mean_steps_on_success": (
+                group["success_steps"] / group["successes"]
+                if group["successes"] else None
+            ),
         }
         for relation, group in sorted(groups.items())
     }
@@ -118,6 +128,9 @@ def evaluate_checkpoint(
         "successes": total_successes,
         "success_rate": total_successes / episodes if episodes else 0.0,
         "mean_steps": total_steps / episodes if episodes else 0.0,
+        "mean_steps_on_success": (
+            total_success_steps / total_successes if total_successes else None
+        ),
         "by_target_relation": by_relation,
     }
 
@@ -170,13 +183,15 @@ def main() -> None:
         results.append(result)
         print(
             f"{Path(checkpoint).stem}: success={result['success_rate']:.1%}, "
-            f"mean steps={result['mean_steps']:.1f}"
+            f"mean steps={result['mean_steps']:.1f}, "
+            f"successful steps={result['mean_steps_on_success']}"
         )
         for relation, metrics in result["by_target_relation"].items():
             print(
                 f"  {relation}: success={metrics['success_rate']:.1%} "
                 f"({metrics['successes']}/{metrics['episodes']}), "
-                f"mean steps={metrics['mean_steps']:.1f}"
+                f"mean steps={metrics['mean_steps']:.1f}, "
+                f"successful steps={metrics['mean_steps_on_success']}"
             )
 
     payload = {
