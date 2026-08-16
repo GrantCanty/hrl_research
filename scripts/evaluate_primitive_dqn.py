@@ -46,6 +46,7 @@ def target_relation(state: dict, target: str) -> str:
 def evaluate_checkpoint(
     checkpoint_path: str, *, episodes: int, seed: int, grid_size: int,
     num_keys: int, layout: str, max_steps: int, device: str,
+    progress_interval: int, epsilon: float,
 ) -> dict[str, Any]:
     """Run one checkpoint greedily on a reproducible static held-out set."""
     agent = GoalConditionedDQN.load(checkpoint_path, device=device)
@@ -80,7 +81,7 @@ def evaluate_checkpoint(
             success = False
             steps = 0
             for steps in range(1, max_steps + 1):
-                action = agent.act(state, target, epsilon=0.0)
+                action = agent.act(state, target, epsilon=epsilon)
                 _, reward, terminated, truncated, _ = env.step(action)
                 state = env.get_grid_state()
                 if terminated or truncated:
@@ -92,6 +93,12 @@ def evaluate_checkpoint(
             group["steps"] += steps
             total_successes += int(success)
             total_steps += steps
+            if progress_interval and (episode + 1) % progress_interval == 0:
+                print(
+                    f"[{Path(checkpoint_path).stem}] evaluated {episode + 1}/{episodes} | "
+                    f"success so far {total_successes / (episode + 1):.1%}",
+                    flush=True,
+                )
     finally:
         env.close()
 
@@ -130,6 +137,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--layout", choices=("open", "four_rooms"), default="four_rooms")
     parser.add_argument("--max_steps", type=int, default=150)
     parser.add_argument("--device", default="cpu")
+    parser.add_argument(
+        "--epsilon", type=float, default=0.0,
+        help="Exploration rate for an audit run; use 0 for the required greedy evaluation.",
+    )
+    parser.add_argument(
+        "--progress_interval", type=int, default=100,
+        help="Print progress after this many episodes per checkpoint; 0 disables it.",
+    )
     parser.add_argument("--output", default="results/primitive_dqn_evaluation.json")
     return parser.parse_args()
 
@@ -149,6 +164,8 @@ def main() -> None:
             layout=args.layout,
             max_steps=args.max_steps,
             device=args.device,
+            progress_interval=args.progress_interval,
+            epsilon=args.epsilon,
         )
         results.append(result)
         print(
@@ -164,7 +181,7 @@ def main() -> None:
 
     payload = {
         "protocol": {
-            "epsilon": 0.0,
+            "epsilon": args.epsilon,
             "static_target": True,
             "episodes": args.episodes,
             "first_seed": args.seed,

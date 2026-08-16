@@ -215,13 +215,19 @@ class GoalConditionedDQN:
         hidden_dim = checkpoint.get("hidden_dim", checkpoint["online"]["net.0.weight"].shape[0])
         feature_strategy = checkpoint.get("feature_strategy", "none")
         if encoding_version == LEGACY_STATE_ENCODING_VERSION:
-            # Version 3 used scalar doorway distances.  Infer the exact
-            # legacy representation from the checkpoint input dimension so
-            # existing completed runs remain evaluable after the v4 switch to
-            # doorway-coordinate features.
-            if feature_strategy == "doors_all4":
+            # Version 3 was used briefly for both scalar doorway distances
+            # and the later coordinate encoding.  Infer the representation
+            # from the saved input width so both completed checkpoint types
+            # remain evaluable.
+            base_input_dim = (
+                2 + 4 + checkpoint["grid_size"] ** 2 + len(LAYOUT_NAMES)
+                + 3 * len(checkpoint["goal_names"]) + len(checkpoint["goal_names"])
+                + 1 + len(checkpoint["goal_names"])
+            )
+            saved_input_dim = checkpoint["input_dim"]
+            if feature_strategy == "doors_all4" and saved_input_dim == base_input_dim + 4:
                 feature_strategy = "doors_all4_distances"
-            elif feature_strategy == "doors_correct":
+            elif feature_strategy == "doors_correct" and saved_input_dim == base_input_dim + 1:
                 feature_strategy = "doors_correct_distance"
         agent = cls(
             checkpoint["goal_names"], checkpoint["grid_size"], hidden_dim=hidden_dim,
