@@ -30,7 +30,8 @@ from hrl_termination.agents.shaping import FEATURE_STRATEGIES, compute_navigatio
 # wrong-key pickup.  Leaving it out makes such states irrecoverable.
 NAVIGATION_ACTIONS = (0, 1, 2, 3, 4)  # left, right, forward, pick_up, drop
 LAYOUT_NAMES = ("open", "four_rooms")
-STATE_ENCODING_VERSION = "v3_walkability_layout_aux_features"
+STATE_ENCODING_VERSION = "v4_walkability_layout_door_coordinates"
+LEGACY_STATE_ENCODING_VERSION = "v3_walkability_layout_aux_features"
 
 
 class QNetwork(nn.Module):
@@ -84,9 +85,13 @@ class GoalConditionedDQN:
         #
         # The walkability map is essential in FourRooms: coordinates alone do
         # not tell a policy which direct routes are blocked by internal walls.
-        self.feature_dim = 8 if feature_strategy == "doors_all4" else (
-            2 if feature_strategy == "doors_correct" else 0
-        )
+        self.feature_dim = {
+            "none": 0,
+            "doors_all4": 8,
+            "doors_correct": 2,
+            "doors_all4_distances": 4,
+            "doors_correct_distance": 1,
+        }[feature_strategy]
         self.input_dim = (
             2 + 4 + grid_size * grid_size + len(LAYOUT_NAMES)
             + 3 * len(self.goal_names) + len(self.goal_names) + 1
@@ -195,7 +200,8 @@ class GoalConditionedDQN:
     @classmethod
     def load(cls, path: str | Path, *, device: str | None = None) -> "GoalConditionedDQN":
         checkpoint = torch.load(Path(path), map_location=device or "cpu", weights_only=True)
-        if checkpoint.get("state_encoding_version") != STATE_ENCODING_VERSION:
+        encoding_version = checkpoint.get("state_encoding_version")
+        if encoding_version not in {STATE_ENCODING_VERSION, LEGACY_STATE_ENCODING_VERSION}:
             raise ValueError(
                 "Checkpoint uses an incompatible state/feature encoding. "
                 "Retrain the navigation DQN."
@@ -207,9 +213,19 @@ class GoalConditionedDQN:
                 f"{len(NAVIGATION_ACTIONS)}. Retrain the navigation DQN."
             )
         hidden_dim = checkpoint.get("hidden_dim", checkpoint["online"]["net.0.weight"].shape[0])
+        feature_strategy = checkpoint.get("feature_strategy", "none")
+        if encoding_version == LEGACY_STATE_ENCODING_VERSION:
+            # Version 3 used scalar doorway distances.  Infer the exact
+            # legacy representation from the checkpoint input dimension so
+            # existing completed runs remain evaluable after the v4 switch to
+            # doorway-coordinate features.
+            if feature_strategy == "doors_all4":
+                feature_strategy = "doors_all4_distances"
+            elif feature_strategy == "doors_correct":
+                feature_strategy = "doors_correct_distance"
         agent = cls(
             checkpoint["goal_names"], checkpoint["grid_size"], hidden_dim=hidden_dim,
-            device=device, feature_strategy=checkpoint.get("feature_strategy", "none"),
+            device=device, feature_strategy=feature_strategy,
         )
         agent.online.load_state_dict(checkpoint["online"])
         agent.target.load_state_dict(checkpoint.get("target", checkpoint["online"]))

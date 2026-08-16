@@ -11,7 +11,11 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 
-FEATURE_STRATEGIES = ("none", "doors_all4", "doors_correct")
+FEATURE_STRATEGIES = (
+    "none", "doors_all4", "doors_correct",
+    # Checkpoint-only feature encodings used before doorway coordinates.
+    "doors_all4_distances", "doors_correct_distance",
+)
 REWARD_SHAPING_STRATEGIES = ("manhattan", "bfs")
 
 
@@ -99,7 +103,8 @@ def compute_navigation_features(
     target_goal : str
         Color name of the target key (e.g. "red").
     strategy : str
-        One of "none", "doors_all4", "doors_correct".
+        One of "none", "doors_all4", "doors_correct".  Legacy distance
+        strategies are retained solely to evaluate older checkpoints.
     grid_size : int
         Grid size for room geometry.
     """
@@ -143,6 +148,33 @@ def compute_navigation_features(
         return np.asarray([
             (waypoint[0] - agent_pos[0]) / normalizer,
             (waypoint[1] - agent_pos[1]) / normalizer,
+        ], dtype=np.float32)
+
+    if strategy == "doors_all4_distances":
+        distance_normalizer = max(1, 2 * (grid_size - 1))
+        return np.asarray([
+            _manhattan(agent_pos, door) / distance_normalizer
+            for door in get_four_room_doors(grid_size)
+        ], dtype=np.float32)
+
+    if strategy == "doors_correct_distance":
+        key_pos: Optional[Tuple[int, int]] = state["key_positions"].get(target_goal)
+        if key_pos is None:
+            return np.zeros(1, dtype=np.float32)
+        agent_room = get_room_for_pos(agent_pos, grid_size)
+        goal_room = get_room_for_pos(key_pos, grid_size)
+        if agent_room is None or agent_room == goal_room:
+            waypoint = key_pos
+        else:
+            candidate_doors = get_room_door_map(grid_size).get(
+                agent_room, get_four_room_doors(grid_size)
+            )
+            waypoint = min(
+                candidate_doors,
+                key=lambda door: _manhattan(agent_pos, door) + _manhattan(door, key_pos),
+            )
+        return np.asarray([
+            _manhattan(agent_pos, waypoint) / max(1, 2 * (grid_size - 1))
         ], dtype=np.float32)
 
 
