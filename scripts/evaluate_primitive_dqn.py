@@ -28,6 +28,7 @@ ADJACENT_ROOM_PAIRS = {
     frozenset(("top_right", "bottom_right")),
     frozenset(("bottom_left", "bottom_right")),
 }
+ACTION_NAMES = ("left", "right", "forward", "pick_up", "drop")
 
 
 def target_relation(state: dict, target: str) -> str:
@@ -46,7 +47,8 @@ def target_relation(state: dict, target: str) -> str:
 def evaluate_checkpoint(
     checkpoint_path: str, *, episodes: int, seed: int, grid_size: int,
     num_keys: int, layout: str, max_steps: int, device: str,
-    progress_interval: int, epsilon: float,
+    progress_interval: int, epsilon: float, trace_failures: int,
+    trace_relation: str | None,
 ) -> dict[str, Any]:
     """Run one checkpoint greedily on a reproducible static held-out set."""
     agent = GoalConditionedDQN.load(checkpoint_path, device=device)
@@ -60,6 +62,7 @@ def evaluate_checkpoint(
     total_successes = 0
     total_steps = 0
     total_success_steps = 0
+    failure_traces: list[dict[str, Any]] = []
     env = DynamicGoalEnv(
         grid_size=grid_size,
         num_keys=num_keys,
@@ -81,13 +84,38 @@ def evaluate_checkpoint(
                 relation,
                 {"episodes": 0, "successes": 0, "steps": 0, "success_steps": 0},
             )
+            capture_trace = (
+                len(failure_traces) < trace_failures
+                and (trace_relation is None or relation == trace_relation)
+            )
+            trace_steps: list[dict[str, Any]] = []
 
             success = False
             steps = 0
             for steps in range(1, max_steps + 1):
+                before = {
+                    "agent_pos": [int(value) for value in state["agent_pos"]],
+                    "agent_dir": int(state["agent_dir"]),
+                    "carrying": state["carrying"],
+                }
                 action = agent.act(state, target, epsilon=epsilon)
                 _, reward, terminated, truncated, _ = env.step(action)
                 state = env.get_grid_state()
+                if capture_trace:
+                    after = {
+                        "agent_pos": [int(value) for value in state["agent_pos"]],
+                        "agent_dir": int(state["agent_dir"]),
+                        "carrying": state["carrying"],
+                    }
+                    trace_steps.append({
+                        "step": steps,
+                        "action": action,
+                        "action_name": ACTION_NAMES[action],
+                        "before": before,
+                        "after": after,
+                        "state_changed": before != after,
+                        "reward": float(reward),
+                    })
                 if terminated or truncated:
                     success = terminated and reward > 0
                     break
@@ -99,6 +127,15 @@ def evaluate_checkpoint(
             total_successes += int(success)
             total_steps += steps
             total_success_steps += steps if success else 0
+            if capture_trace and not success:
+                failure_traces.append({
+                    "episode": episode,
+                    "episode_seed": episode_seed,
+                    "target": target,
+                    "target_relation": relation,
+                    "steps": steps,
+                    "trace": trace_steps,
+                })
             if progress_interval and (episode + 1) % progress_interval == 0:
                 print(
                     f"[{Path(checkpoint_path).stem}] evaluated {episode + 1}/{episodes} | "
@@ -132,6 +169,7 @@ def evaluate_checkpoint(
             total_success_steps / total_successes if total_successes else None
         ),
         "by_target_relation": by_relation,
+        "failure_traces": failure_traces,
     }
 
 
@@ -158,6 +196,15 @@ def parse_args() -> argparse.Namespace:
         "--progress_interval", type=int, default=100,
         help="Print progress after this many episodes per checkpoint; 0 disables it.",
     )
+    parser.add_argument(
+        "--trace_failures", type=int, default=0,
+        help="Capture this many timed-out episode traces per checkpoint; 0 disables tracing.",
+    )
+    parser.add_argument(
+        "--trace_relation",
+        choices=("same_room", "adjacent_room", "diagonal_room", "doorway_start"),
+        help="Only trace failures in this target-relation group.",
+    )
     parser.add_argument("--output", default="results/primitive_dqn_evaluation.json")
     return parser.parse_args()
 
@@ -179,6 +226,8 @@ def main() -> None:
             device=args.device,
             progress_interval=args.progress_interval,
             epsilon=args.epsilon,
+            trace_failures=args.trace_failures,
+            trace_relation=args.trace_relation,
         )
         results.append(result)
         print(
@@ -193,6 +242,16 @@ def main() -> None:
                 f"mean steps={metrics['mean_steps']:.1f}, "
                 f"successful steps={metrics['mean_steps_on_success']}"
             )
+        if result["failure_traces"]:
+            for trace in result["failure_traces"]:
+                no_change_actions = sum(
+                    not item["state_changed"] for item in trace["trace"]
+                )
+                print(
+                    f"  captured failure trace: episode={trace['episode']} "
+                    f"relation={trace['target_relation']} steps={trace['steps']} "
+                    f"no-change actions={no_change_actions}; full trace is in the JSON output"
+                )
 
     payload = {
         "protocol": {
