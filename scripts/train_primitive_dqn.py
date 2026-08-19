@@ -142,6 +142,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--decay_fraction", type=float, default=0.7)
     parser.add_argument("--checkpoint_dir", default="checkpoints/primitive_dqns")
     parser.add_argument("--output_results", default="results/primitive_dqn_results.json")
+    parser.add_argument(
+        "--indices",
+        default=None,
+        help=(
+            "Comma-separated condition index numbers to run, e.g. 1,5. "
+            "Omit to run all six conditions."
+        ),
+    )
     parser.add_argument("--dry_run", action="store_true", help="Train each model for 10 episodes.")
     return parser.parse_args()
 
@@ -175,6 +183,21 @@ def main() -> None:
         )
         for index, (feature_strategy, reward_shaping_strategy) in enumerate(EXPERIMENTS)
     ]
+    if args.indices is not None:
+        try:
+            requested_indices = {int(value.strip()) for value in args.indices.split(",") if value.strip()}
+        except ValueError as exc:
+            raise SystemExit("--indices must be comma-separated integers, e.g. --indices 1,5") from exc
+        valid_indices = set(range(len(EXPERIMENTS)))
+        unknown_indices = sorted(requested_indices - valid_indices)
+        if unknown_indices:
+            raise SystemExit(
+                f"Unknown condition index number(s): {unknown_indices}. "
+                f"Valid numbers are 0 through {len(EXPERIMENTS) - 1}."
+            )
+        if not requested_indices:
+            raise SystemExit("--indices did not contain any condition index numbers.")
+        configs = [config for config in configs if config.index in requested_indices]
 
     import torch
 
@@ -193,10 +216,11 @@ def main() -> None:
     Path(args.output_results).parent.mkdir(parents=True, exist_ok=True)
 
     print("=" * 80)
-    print("Training six static goal-conditioned primitive DQNs")
+    print("Training static goal-conditioned primitive DQNs")
     print("Feature/reward conditions:")
     for index, (feature_strategy, reward_shaping_strategy) in enumerate(EXPERIMENTS):
-        print(f"  {index}: features={feature_strategy}, reward={reward_shaping_strategy}")
+        selected = " [selected]" if any(config.index == index for config in configs) else ""
+        print(f"  {index}: features={feature_strategy}, reward={reward_shaping_strategy}{selected}")
     print(f"Episodes per model: {episodes}")
     print(f"Network: h{args.hidden_dim}, lr={args.learning_rate:g}, decay={args.decay_fraction:g}")
     print(f"Parallel workers: {workers} ({args.workers_per_gpu} per requested GPU)")
