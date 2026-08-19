@@ -42,11 +42,11 @@ from hrl_termination.agents.train_navigation import train_navigation_dqn
 AGENT_TYPES = ["flat", "nav"]
 EXPERIMENT_VARIANTS = [
     ("none", "manhattan"),
-    ("none", "bfs"),
+    ("none", "bfs_action_oracle"),
     ("doors_all4", "manhattan"),
-    ("doors_all4", "bfs"),
+    ("doors_all4", "bfs_action_oracle"),
     ("doors_correct", "manhattan"),
-    ("doors_correct", "bfs"),
+    ("doors_correct", "bfs_action_oracle"),
 ]
 LEARNING_RATES = [3e-4, 5e-4]
 HIDDEN_DIMS = [128, 256, 512]

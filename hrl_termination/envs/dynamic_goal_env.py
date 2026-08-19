@@ -342,20 +342,27 @@ class DynamicGoalEnv(MiniGridEnv):
 
     def get_grid_state(self) -> dict:
         """Get a snapshot of the full grid state for BFS / oracle use."""
-        # Build a 2D array: True = walkable, False = wall/blocked
+        # Build a 2D array: True = walkable, False = wall/blocked.  Keep a
+        # separate live key map as well: ``key_positions`` records original
+        # placements for goal-change bookkeeping, whereas a key may later be
+        # picked up or dropped during an episode.
         w, h = self.grid.width, self.grid.height
         walkable = np.ones((w, h), dtype=bool)
+        key_cells: Dict[str, Tuple[int, int]] = {}
         for x in range(w):
             for y in range(h):
                 cell = self.grid.get(x, y)
                 if cell is not None and isinstance(cell, Wall):
                     walkable[x, y] = False
+                elif cell is not None and isinstance(cell, Key):
+                    key_cells[cell.color] = (x, y)
 
         return {
             "walkable": walkable,
             "agent_pos": tuple(self.agent_pos),
             "agent_dir": int(self.agent_dir),
             "key_positions": dict(self.key_positions),
+            "key_cells": key_cells,
             "goal_rooms": dict(self.goal_rooms),
             "agent_room": self.room_for_position(tuple(self.agent_pos)),
             "layout": self.layout,

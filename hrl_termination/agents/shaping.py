@@ -1,7 +1,10 @@
-"""Navigation features and dense reward-shaping distances for DQN ablations.
+"""Navigation features and dense reward shaping for the DQN ablations.
 
-Doorway distances are optional network inputs.  Manhattan or wall-aware BFS
-distance to the requested key supplies the dense progress reward.
+Doorway coordinates are optional network inputs.  The Manhattan baseline uses
+cell distance.  The BFS condition uses an action-aware shortest-path oracle:
+it includes the agent direction, treats keys as obstacles, and counts the
+final ``pick_up`` action.  This lets the reward distinguish a useful turn from
+a wrong turn or collision.
 """
 
 from __future__ import annotations
@@ -16,7 +19,15 @@ FEATURE_STRATEGIES = (
     # Checkpoint-only feature encodings used before doorway coordinates.
     "doors_all4_distances", "doors_correct_distance",
 )
-REWARD_SHAPING_STRATEGIES = ("manhattan", "bfs")
+# ``bfs`` is retained to read older configurations/checkpoints.  New training
+# scripts deliberately use the explicit name below so results cannot be
+# confused with the earlier cell-only BFS reward.
+REWARD_SHAPING_STRATEGIES = ("manhattan", "bfs", "bfs_action_oracle")
+
+PROGRESS_REWARD_SCALE = 0.15
+STEP_PENALTY = 0.01
+INVALID_ACTION_PENALTY = 0.05
+_DIRECTION_VECTORS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 
 
 def _manhattan(pos1: Tuple[int, int], pos2: Tuple[int, int]) -> int:
@@ -47,6 +58,139 @@ def _bfs_distance(
                 visited.add((nx, ny))
                 queue.append(((nx, ny), distance + 1))
     return 9999
+
+
+class ActionDistanceOracle:
+    """Exact primitive-action distance to pick up one target key.
+
+    The oracle is rebuilt only when the key layout changes (for example after
+    a wrong key is picked up or dropped).  A table covers all position and
+    orientation states, so reward calculation during an episode is a lookup,
+    not a new BFS for every action.
+    """
+
+    def __init__(self, target_goal: str):
+        self.target_goal = target_goal
+        self._signature: tuple | None = None
+        self._distances: dict[tuple[int, int, int], int] = {}
+
+    @staticmethod
+    def _key_cells(state: Dict) -> Dict[str, Tuple[int, int]]:
+        # New states supply the current grid cells.  The fallback retains
+        # compatibility with saved/legacy state dictionaries.
+        return state.get("key_cells", state["key_positions"])
+
+    def _ensure_distances(self, state: Dict) -> bool:
+        key_cells = self._key_cells(state)
+        target_pos = key_cells.get(self.target_goal)
+        if target_pos is None:
+            self._distances = {}
+            return False
+
+        blocked_keys = tuple(sorted(
+            (color, tuple(pos)) for color, pos in key_cells.items()
+        ))
+        walkable = state["walkable"]
+        signature = (target_pos, blocked_keys, walkable.tobytes())
+        if signature == self._signature:
+            return True
+        self._signature = signature
+
+        width, height = walkable.shape
+        blocked_positions = {pos for _, pos in blocked_keys}
+
+        def passable(pos: Tuple[int, int]) -> bool:
+            x, y = pos
+            return (
+                0 <= x < width and 0 <= y < height
+                and walkable[x, y] and pos not in blocked_positions
+            )
+
+        # A state adjacent to and facing the target needs exactly one action:
+        # ``pick_up``.  Reverse BFS then gives the minimum primitive-action
+        # count for every valid (position, direction) state.
+        distances: dict[tuple[int, int, int], int] = {}
+        queue: deque[tuple[int, int, int]] = deque()
+        target_x, target_y = target_pos
+        for direction, (dx, dy) in enumerate(_DIRECTION_VECTORS):
+            position = (target_x - dx, target_y - dy)
+            node = (position[0], position[1], direction)
+            if passable(position):
+                distances[node] = 1
+                queue.append(node)
+
+        while queue:
+            x, y, direction = queue.popleft()
+            next_distance = distances[(x, y, direction)] + 1
+
+            # Reverse predecessors for left and right turns.
+            for predecessor_direction in ((direction + 1) % 4, (direction - 1) % 4):
+                predecessor = (x, y, predecessor_direction)
+                if predecessor not in distances:
+                    distances[predecessor] = next_distance
+                    queue.append(predecessor)
+
+            # Reverse predecessor for a forward move in this direction.
+            dx, dy = _DIRECTION_VECTORS[direction]
+            predecessor_position = (x - dx, y - dy)
+            predecessor = (*predecessor_position, direction)
+            if passable(predecessor_position) and predecessor not in distances:
+                distances[predecessor] = next_distance
+                queue.append(predecessor)
+
+        self._distances = distances
+        return True
+
+    def distance(self, state: Dict) -> Optional[int]:
+        """Return actions-to-success, or ``None`` if no valid plan exists."""
+        if state.get("carrying") == self.target_goal:
+            return 0
+        # A carried wrong key must be dropped before a target pickup.  We do
+        # not fabricate a plan through an unknown drop location.
+        if state.get("carrying") is not None:
+            return None
+        if not self._ensure_distances(state):
+            return None
+        x, y = state["agent_pos"]
+        return self._distances.get((x, y, int(state["agent_dir"])))
+
+
+def invalid_action_penalty(action: int, state: Dict, next_state: Dict) -> float:
+    """Return a penalty for a collision or unusable pick-up/drop action.
+
+    Turns are intentionally excluded: even a turn that appears unhelpful may
+    be the first action on an equally short route.  Forward is invalid when it
+    leaves the agent in the same cell; interaction is invalid when carrying
+    state does not change.
+    """
+    if action == 2 and state["agent_pos"] == next_state["agent_pos"]:
+        return -INVALID_ACTION_PENALTY
+    if action in (3, 4) and state.get("carrying") == next_state.get("carrying"):
+        return -INVALID_ACTION_PENALTY
+    return 0.0
+
+
+def progress_reward(old_distance: Optional[float], new_distance: Optional[float]) -> float:
+    """Turn an oracle/distance improvement into dense reward safely."""
+    if old_distance is None or new_distance is None:
+        return 0.0
+    return PROGRESS_REWARD_SCALE * (old_distance - new_distance)
+
+
+def reward_shaping_description(strategy: str) -> str:
+    """Human-readable checkpoint metadata for the active shaping semantics."""
+    if strategy == "bfs_action_oracle":
+        base = "orientation-aware action-distance BFS oracle; keys block movement"
+    elif strategy == "bfs":
+        base = "legacy cell-only wall-aware BFS distance"
+    elif strategy == "manhattan":
+        base = "cell Manhattan distance"
+    elif strategy != "bfs_action_oracle":
+        raise ValueError(f"Unknown reward shaping strategy: {strategy}")
+    return (
+        f"{base}; progress scale={PROGRESS_REWARD_SCALE}; "
+        f"step penalty={STEP_PENALTY}; invalid-action penalty={INVALID_ACTION_PENALTY}"
+    )
 
 
 def get_four_room_doors(grid_size: int) -> List[Tuple[int, int]]:
@@ -184,7 +328,11 @@ def compute_reward_shaping_distance(
     strategy: str = "manhattan",
     grid_size: int = 13,
 ) -> float:
-    """Return Manhattan or wall-aware BFS distance for dense progress reward."""
+    """Return a legacy cell-distance reward signal.
+
+    ``bfs_action_oracle`` requires :class:`ActionDistanceOracle`, because it
+    models orientation and the exact currently occupied key cells.
+    """
     if strategy not in REWARD_SHAPING_STRATEGIES:
         raise ValueError(f"Unknown reward shaping strategy: {strategy}")
     agent_pos: Tuple[int, int] = state["agent_pos"]
@@ -193,6 +341,10 @@ def compute_reward_shaping_distance(
         return 0.0
     if strategy == "manhattan":
         return float(_manhattan(agent_pos, key_pos))
+    if strategy == "bfs_action_oracle":
+        raise ValueError(
+            "bfs_action_oracle must use ActionDistanceOracle, not a cell-distance helper"
+        )
     distance = _bfs_distance(agent_pos, key_pos, state["walkable"])
     return float(distance if distance < 9999 else _manhattan(agent_pos, key_pos))
 

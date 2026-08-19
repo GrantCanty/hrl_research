@@ -6,7 +6,14 @@ from pathlib import Path
 from typing import Callable
 
 from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN, Transition
-from hrl_termination.agents.shaping import compute_reward_shaping_distance
+from hrl_termination.agents.shaping import (
+    ActionDistanceOracle,
+    STEP_PENALTY,
+    compute_reward_shaping_distance,
+    invalid_action_penalty,
+    progress_reward,
+    reward_shaping_description,
+)
 from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
 
 
@@ -44,6 +51,10 @@ def train_navigation_dqn(
         env.current_goal = target
         env.mission = f"pick up the {target} key"
         state = env.get_grid_state()
+        action_oracle = (
+            ActionDistanceOracle(target)
+            if reward_shaping_strategy == "bfs_action_oracle" else None
+        )
         done = False
         success = False
         loss = None
@@ -51,18 +62,31 @@ def train_navigation_dqn(
         episode_environment_return = 0.0
         episode_steps = 0
         for _ in range(max_steps):
-            old_distance = compute_reward_shaping_distance(
-                state, target, reward_shaping_strategy, grid_size
+            old_distance = (
+                action_oracle.distance(state)
+                if action_oracle is not None
+                else compute_reward_shaping_distance(
+                    state, target, reward_shaping_strategy, grid_size
+                )
             )
             epsilon = max(0.05, 1.0 - episode / (episodes * decay_fraction))
             action = agent.act(state, target, epsilon=epsilon)
             _, reward, terminated, truncated, _ = env.step(action)
             next_state = env.get_grid_state()
-            new_distance = compute_reward_shaping_distance(
-                next_state, target, reward_shaping_strategy, grid_size
+            new_distance = (
+                action_oracle.distance(next_state)
+                if action_oracle is not None
+                else compute_reward_shaping_distance(
+                    next_state, target, reward_shaping_strategy, grid_size
+                )
             )
             success = next_state.get("carrying") == target or (terminated and reward > 0)
-            shaped_reward = float(reward) + 0.15 * (old_distance - new_distance) - 0.01
+            shaped_reward = (
+                float(reward)
+                + progress_reward(old_distance, new_distance)
+                - STEP_PENALTY
+                + invalid_action_penalty(action, state, next_state)
+            )
             terminal = success or truncated
             agent.add(Transition(agent.encode(state, target), action, shaped_reward, agent.encode(next_state, target), terminal))
             loss = agent.update()
@@ -107,6 +131,7 @@ def train_navigation_dqn(
         "history": metrics_history,
     }
     metadata = dict(checkpoint_metadata or {})
+    metadata["reward_shaping_description"] = reward_shaping_description(reward_shaping_strategy)
     metadata["metrics"] = agent.training_metrics
     agent.save(checkpoint_path, metadata=metadata)
     return agent

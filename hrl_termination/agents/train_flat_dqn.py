@@ -6,7 +6,14 @@ from pathlib import Path
 from typing import Callable, Tuple
 
 from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN, Transition
-from hrl_termination.agents.shaping import compute_reward_shaping_distance
+from hrl_termination.agents.shaping import (
+    ActionDistanceOracle,
+    STEP_PENALTY,
+    compute_reward_shaping_distance,
+    invalid_action_penalty,
+    progress_reward,
+    reward_shaping_description,
+)
 from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
 from hrl_termination.envs.goal_change_generator import (
     ChangeFrequency,
@@ -62,6 +69,10 @@ def train_flat_dqn(
         initial_goal = env.goal_colors[episode % len(env.goal_colors)]
         env.reset(seed=seed + episode, options={"initial_goal": initial_goal})
         state = env.get_grid_state()
+        action_oracle = (
+            ActionDistanceOracle(env.current_goal)
+            if reward_shaping_strategy == "bfs_action_oracle" else None
+        )
         success = False
         loss = None
         episode_environment_return = 0.0
@@ -70,8 +81,14 @@ def train_flat_dqn(
 
         for _ in range(max_steps):
             current_goal = env.current_goal
-            old_distance = compute_reward_shaping_distance(
-                state, current_goal, reward_shaping_strategy, grid_size
+            if action_oracle is not None and action_oracle.target_goal != current_goal:
+                action_oracle = ActionDistanceOracle(current_goal)
+            old_distance = (
+                action_oracle.distance(state)
+                if action_oracle is not None
+                else compute_reward_shaping_distance(
+                    state, current_goal, reward_shaping_strategy, grid_size
+                )
             )
             epsilon = max(0.05, 1.0 - episode / (episodes * decay_fraction))
             action = agent.act(state, current_goal, epsilon=epsilon)
@@ -81,13 +98,22 @@ def train_flat_dqn(
             next_goal = env.current_goal
             success = terminated and reward > 0
 
-            progress_reward = 0.0
+            transition_progress_reward = 0.0
             if next_goal == current_goal:
-                new_distance = compute_reward_shaping_distance(
-                    next_state, next_goal, reward_shaping_strategy, grid_size
+                new_distance = (
+                    action_oracle.distance(next_state)
+                    if action_oracle is not None
+                    else compute_reward_shaping_distance(
+                        next_state, next_goal, reward_shaping_strategy, grid_size
+                    )
                 )
-                progress_reward = 0.15 * (old_distance - new_distance)
-            shaped_reward = float(reward) + progress_reward - 0.01
+                transition_progress_reward = progress_reward(old_distance, new_distance)
+            shaped_reward = (
+                float(reward)
+                + transition_progress_reward
+                - STEP_PENALTY
+                + invalid_action_penalty(action, state, next_state)
+            )
             done = terminated or truncated
             agent.add(Transition(
                 agent.encode(state, current_goal),
@@ -105,6 +131,8 @@ def train_flat_dqn(
             episode_shaped_return += shaped_reward
             episode_steps += 1
             state = next_state
+            if action_oracle is not None and next_goal != current_goal:
+                action_oracle = ActionDistanceOracle(next_goal)
             if done:
                 break
 
@@ -139,6 +167,7 @@ def train_flat_dqn(
         "history": metrics_history,
     }
     metadata = dict(checkpoint_metadata or {})
+    metadata["reward_shaping_description"] = reward_shaping_description(reward_shaping_strategy)
     metadata["metrics"] = agent.training_metrics
     agent.save(checkpoint_path, metadata=metadata)
     return agent
