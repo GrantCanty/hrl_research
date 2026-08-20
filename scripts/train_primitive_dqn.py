@@ -88,13 +88,58 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
             flush=True,
         )
 
-    def evaluation_progress(episode: int, success: float, is_best: bool) -> None:
+    def evaluation_progress(
+        episode: int, evaluation: dict[str, object], is_best: bool
+    ) -> None:
+        def percentage(value: object) -> str:
+            return "N/A" if value is None else f"{float(value):.1%}"
+
+        def steps(value: object) -> str:
+            return "N/A" if value is None else f"{float(value):.1f}"
+
+        success = float(evaluation["success_rate"])
         saved = " | saved new best" if is_best else ""
-        print(
+        lines = [
             f"[{config.name}] greedy evaluation at episode {episode:5d} | "
-            f"epsilon 0.00 | validation success {success:.1%}{saved}",
-            flush=True,
+            f"epsilon 0.00 | validation success {success:.1%} | "
+            f"avg successful steps {steps(evaluation['mean_steps_on_success'])}{saved}"
+        ]
+        by_relation = evaluation["by_target_relation"]
+        for relation in ("same_room", "adjacent_room", "diagonal_room", "doorway_start"):
+            group = by_relation[relation]
+            lines.append(
+                f"    {relation:14s} success {percentage(group['success_rate']):>6s} "
+                f"({group['successes']}/{group['episodes']}) | "
+                f"avg successful steps {steps(group['mean_steps_on_success'])}"
+            )
+        diagnostics = evaluation["diagnostics"]
+        lines.append(
+            "    policy diagnostics | "
+            f"oracle-optimal actions {percentage(diagnostics['oracle_action_agreement_rate'])} | "
+            f"invalid actions {percentage(diagnostics['invalid_action_rate'])} | "
+            f"repeated states {percentage(diagnostics['repeated_state_rate'])}"
         )
+        action_counts = diagnostics["action_counts"]
+        action_total = sum(action_counts.values())
+        lines.append(
+            "    greedy action mix  | "
+            + " | ".join(
+                f"{action}={count / action_total:.1%}"
+                for action, count in action_counts.items()
+            )
+        )
+        for heading, key in (
+            ("start-room success ", "by_start_room"),
+            ("target-room success", "by_target_room"),
+        ):
+            groups = evaluation[key]
+            room_parts = [
+                f"{room}={percentage(group['success_rate'])}({group['successes']}/{group['episodes']})"
+                for room, group in groups.items()
+                if group["episodes"]
+            ]
+            lines.append(f"    {heading} | " + " | ".join(room_parts))
+        print("\n".join(lines), flush=True)
 
     agent = train_navigation_dqn(
         grid_size=config.grid_size,

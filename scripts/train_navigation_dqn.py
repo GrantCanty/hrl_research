@@ -27,6 +27,22 @@ def main() -> None:
     def _format_loss(l: float | None) -> str:
         return f"{l:.6f}" if l is not None else "N/A"
 
+    def evaluation_progress(
+        episode: int, evaluation: dict[str, object], is_best: bool
+    ) -> None:
+        success = float(evaluation["success_rate"])
+        by_relation = evaluation["by_target_relation"]
+        relation_text = ", ".join(
+            f"{name}={metrics['success_rate']:.1%}"
+            if metrics["success_rate"] is not None else f"{name}=N/A"
+            for name, metrics in by_relation.items()
+        )
+        print(
+            f"[Navigation DQN] greedy evaluation at episode {episode:4d} | "
+            f"success {success:.1%}" + (" | saved new best" if is_best else "")
+        )
+        print(f"    {relation_text}")
+
     train_navigation_dqn(
         episodes=args.episodes, grid_size=args.grid_size, num_keys=args.num_keys,
         layout=args.layout,
@@ -39,10 +55,7 @@ def main() -> None:
             f"[Navigation DQN] episode {ep:4d} | recent success {success:.1%} | "
             f"mean loss {_format_loss(loss)}"
         ),
-        evaluation_progress=lambda ep, success, is_best: print(
-            f"[Navigation DQN] greedy evaluation at episode {ep:4d} | "
-            f"success {success:.1%}" + (" | saved new best" if is_best else "")
-        ),
+        evaluation_progress=evaluation_progress,
     )
     print(f"[Navigation DQN] Saved best greedy policy to {args.checkpoint}")
 

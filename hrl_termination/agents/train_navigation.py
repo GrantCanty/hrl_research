@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Callable
 
 from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN, Transition
+from hrl_termination.agents.navigation_evaluation import evaluate_navigation_policy
 from hrl_termination.agents.shaping import (
     ActionDistanceOracle,
     STEP_PENALTY,
@@ -15,58 +16,6 @@ from hrl_termination.agents.shaping import (
     reward_shaping_description,
 )
 from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
-
-
-def evaluate_navigation_policy(
-    agent: GoalConditionedDQN,
-    *,
-    grid_size: int,
-    num_keys: int,
-    layout: str,
-    max_steps: int,
-    episodes: int = 100,
-    seed: int = 100_000,
-) -> dict[str, float | int]:
-    """Evaluate the current policy greedily on a fixed validation seed set."""
-    if episodes <= 0:
-        raise ValueError("evaluation episodes must be positive")
-
-    env = DynamicGoalEnv(
-        grid_size=grid_size,
-        num_keys=num_keys,
-        layout=layout,
-        max_steps=max_steps,
-        goal_change_config={"fixed_change_step": max_steps + 1},
-        seed=seed,
-    )
-    successes = 0
-    total_steps = 0
-    try:
-        for episode in range(episodes):
-            env.reset(seed=seed + episode)
-            target = env.goal_colors[episode % len(env.goal_colors)]
-            env.current_goal = target
-            env.mission = f"pick up the {target} key"
-            state = env.get_grid_state()
-
-            for steps in range(1, max_steps + 1):
-                action = agent.act(state, target, epsilon=0.0)
-                _, reward, terminated, truncated, _ = env.step(action)
-                state = env.get_grid_state()
-                if terminated or truncated:
-                    successes += int(terminated and reward > 0)
-                    total_steps += steps
-                    break
-    finally:
-        env.close()
-
-    return {
-        "episodes": episodes,
-        "successes": successes,
-        "success_rate": successes / episodes,
-        "mean_steps": total_steps / episodes,
-        "seed": seed,
-    }
 
 
 def _last_checkpoint_path(checkpoint_path: str | Path) -> Path:
@@ -84,7 +33,7 @@ def train_navigation_dqn(
     progress: Callable[[int, float, float | None], None] | None = None,
     evaluation_interval: int = 500, evaluation_episodes: int = 100,
     evaluation_seed: int = 100_000,
-    evaluation_progress: Callable[[int, float, bool], None] | None = None,
+    evaluation_progress: Callable[[int, dict[str, object], bool], None] | None = None,
     checkpoint_metadata: dict[str, object] | None = None,
 ) -> GoalConditionedDQN:
     """Train on stationary, randomly sampled subgoals with progress shaping."""
@@ -111,7 +60,7 @@ def train_navigation_dqn(
     total_loss_updates = 0
     reporting_loss = 0.0
     reporting_loss_updates = 0
-    evaluation_history: list[dict[str, float | int | bool]] = []
+    evaluation_history: list[dict[str, object]] = []
     best_evaluation_success = -1.0
     best_evaluation_episode = 0
     base_metadata = dict(checkpoint_metadata or {})
@@ -222,7 +171,7 @@ def train_navigation_dqn(
             if is_best:
                 best_evaluation_success = evaluation_success
                 best_evaluation_episode = episode + 1
-            evaluation_record: dict[str, float | int | bool] = {
+            evaluation_record: dict[str, object] = {
                 "training_episode": episode + 1,
                 **evaluation,
                 "is_best": is_best,
@@ -239,7 +188,7 @@ def train_navigation_dqn(
                     },
                 )
             if evaluation_progress:
-                evaluation_progress(episode + 1, evaluation_success, is_best)
+                evaluation_progress(episode + 1, evaluation, is_best)
     env.close()
     agent.training_metrics = {
         "episodes": episodes,

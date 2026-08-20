@@ -19,29 +19,11 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
 from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
+from hrl_termination.agents.navigation_evaluation import target_relation
 from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
 
 
-ADJACENT_ROOM_PAIRS = {
-    frozenset(("top_left", "top_right")),
-    frozenset(("top_left", "bottom_left")),
-    frozenset(("top_right", "bottom_right")),
-    frozenset(("bottom_left", "bottom_right")),
-}
 ACTION_NAMES = ("left", "right", "forward", "pick_up", "drop")
-
-
-def target_relation(state: dict, target: str) -> str:
-    """Classify the target room relative to the initial agent room."""
-    agent_room = state["agent_room"]
-    target_room = state["goal_rooms"][target]
-    if agent_room is None:
-        return "doorway_start"
-    if agent_room == target_room:
-        return "same_room"
-    if frozenset((agent_room, target_room)) in ADJACENT_ROOM_PAIRS:
-        return "adjacent_room"
-    return "diagonal_room"
 
 
 def evaluate_checkpoint(
