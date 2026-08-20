@@ -199,12 +199,27 @@ class GoalConditionedDQN:
         ]
         if epsilon > 0.0 and self.rng.random() < epsilon:
             return self.rng.choice(valid_actions)
-        encoded = torch.from_numpy(self.encode(state, target_goal)).to(self.device).unsqueeze(0)
+        encoded = torch.from_numpy(self.encode(state, target_goal)).to(
+            self.device
+        ).unsqueeze(0)
         with torch.no_grad():
             q_values = self.online(encoded)
-            mask = torch.as_tensor(valid_mask, dtype=torch.bool, device=self.device)
-            action_index = int(q_values.masked_fill(~mask, float("-inf")).argmax(dim=1).item())
+            mask = torch.as_tensor(
+                valid_mask, dtype=torch.bool, device=self.device
+            )
+            action_index = int(
+                q_values.masked_fill(~mask, float("-inf")).argmax(dim=1).item()
+            )
         return NAVIGATION_ACTIONS[action_index]
+
+    def action_values(self, state: Dict, target_goal: str) -> np.ndarray:
+        """Return unmasked online-network Q-values without advancing RNG state."""
+        encoded = torch.from_numpy(self.encode(state, target_goal)).to(
+            self.device
+        ).unsqueeze(0)
+        with torch.no_grad():
+            q_values = self.online(encoded).squeeze(0)
+        return q_values.detach().cpu().numpy()
 
     def add(self, transition: Transition) -> None:
         self.replay.append(transition)
@@ -303,8 +318,22 @@ class GoalConditionedDQN:
         }
         return float(loss.item())
 
-    def sync_target(self) -> None:
-        self.target.load_state_dict(self.online.state_dict())
+    def sync_target(self, tau: float = 1.0) -> None:
+        """Move target parameters toward online parameters.
+
+        ``tau=1`` retains a hard copy.  Smaller values perform a Polyak
+        update, avoiding abrupt jumps in the bootstrapped learning target.
+        """
+        if not 0.0 < tau <= 1.0:
+            raise ValueError("target update tau must be in (0, 1]")
+        if tau == 1.0:
+            self.target.load_state_dict(self.online.state_dict())
+            return
+        with torch.no_grad():
+            for target_parameter, online_parameter in zip(
+                self.target.parameters(), self.online.parameters()
+            ):
+                target_parameter.lerp_(online_parameter, tau)
 
     def save(self, path: str | Path, *, metadata: Dict[str, Any] | None = None) -> None:
         path = Path(path)
@@ -324,6 +353,7 @@ class GoalConditionedDQN:
             "replay_capacity": self.replay_capacity,
             "replay_warmup": self.replay_warmup,
             "successful_replay_fraction": self.successful_replay_fraction,
+            "gamma": self.gamma,
             "state_encoding_version": STATE_ENCODING_VERSION,
         }
         if metadata is not None:
@@ -368,7 +398,8 @@ class GoalConditionedDQN:
                 feature_strategy = "doors_correct_distance"
         agent = cls(
             checkpoint["goal_names"], checkpoint["grid_size"], hidden_dim=hidden_dim,
-            device=device, feature_strategy=feature_strategy,
+            gamma=checkpoint.get("gamma", 0.99), device=device,
+            feature_strategy=feature_strategy,
             auxiliary_oracle_loss_weight=checkpoint.get(
                 "auxiliary_oracle_loss_weight", 0.0
             ),

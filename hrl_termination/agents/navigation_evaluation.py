@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Dict
 
-from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
+import numpy as np
+
+from hrl_termination.agents.goal_conditioned_dqn import (
+    GoalConditionedDQN,
+    valid_action_mask,
+)
 from hrl_termination.agents.shaping import ActionDistanceOracle, invalid_action_penalty
 from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
 
@@ -104,6 +109,16 @@ def evaluate_navigation_policy(
     invalid_actions = 0
     repeated_states = 0
     action_counts = {name: 0 for name in ACTION_NAMES}
+    valid_q_sum = 0.0
+    valid_q_count = 0
+    q_value_abs_max = 0.0
+    chosen_q_sum = 0.0
+    chosen_q_margin_sum = 0.0
+    forward_turn_margin_sum = 0.0
+    forward_turn_margin_count = 0
+    oracle_q_margin_sum = 0.0
+    oracle_q_margin_count = 0
+    oracle_q_margin_positive = 0
 
     try:
         for episode in range(episodes):
@@ -125,7 +140,40 @@ def evaluate_navigation_policy(
 
             for steps in range(1, max_steps + 1):
                 old_distance = oracle.distance(state)
-                action = agent.act(state, target, epsilon=0.0)
+                q_values = agent.action_values(state, target)
+                valid_mask = valid_action_mask(state)
+                valid_q_values = q_values[valid_mask]
+                masked_q_values = np.where(valid_mask, q_values, -np.inf)
+                action = int(masked_q_values.argmax())
+                sorted_valid_q = np.sort(valid_q_values)
+                chosen_q_sum += float(q_values[action])
+                chosen_q_margin_sum += float(
+                    sorted_valid_q[-1] - sorted_valid_q[-2]
+                )
+                valid_q_sum += float(valid_q_values.sum())
+                valid_q_count += int(valid_q_values.size)
+                q_value_abs_max = max(
+                    q_value_abs_max, float(np.abs(valid_q_values).max())
+                )
+                if valid_mask[2]:
+                    forward_turn_margin_sum += float(
+                        q_values[2] - q_values[:2].max()
+                    )
+                    forward_turn_margin_count += 1
+                optimal_actions = oracle.optimal_actions(state)
+                if optimal_actions:
+                    optimal_mask = np.zeros(len(ACTION_NAMES), dtype=bool)
+                    optimal_mask[list(optimal_actions)] = True
+                    optimal_mask &= valid_mask
+                    non_optimal_mask = valid_mask & ~optimal_mask
+                    if optimal_mask.any() and non_optimal_mask.any():
+                        oracle_margin = float(
+                            q_values[optimal_mask].max()
+                            - q_values[non_optimal_mask].max()
+                        )
+                        oracle_q_margin_sum += oracle_margin
+                        oracle_q_margin_count += 1
+                        oracle_q_margin_positive += int(oracle_margin > 0.0)
                 action_counts[ACTION_NAMES[action]] += 1
                 _, reward, terminated, truncated, _ = env.step(action)
                 next_state = env.get_grid_state()
@@ -187,5 +235,27 @@ def evaluate_navigation_policy(
                 repeated_states / total_steps if total_steps else None
             ),
             "action_counts": action_counts,
+            "valid_q_mean": (
+                valid_q_sum / valid_q_count if valid_q_count else None
+            ),
+            "valid_q_abs_max": q_value_abs_max if valid_q_count else None,
+            "chosen_q_mean": (
+                chosen_q_sum / total_steps if total_steps else None
+            ),
+            "chosen_q_margin_mean": (
+                chosen_q_margin_sum / total_steps if total_steps else None
+            ),
+            "forward_vs_turn_q_margin_mean": (
+                forward_turn_margin_sum / forward_turn_margin_count
+                if forward_turn_margin_count else None
+            ),
+            "oracle_q_margin_mean": (
+                oracle_q_margin_sum / oracle_q_margin_count
+                if oracle_q_margin_count else None
+            ),
+            "oracle_q_margin_positive_rate": (
+                oracle_q_margin_positive / oracle_q_margin_count
+                if oracle_q_margin_count else None
+            ),
         },
     }

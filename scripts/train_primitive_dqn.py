@@ -6,7 +6,8 @@ Each model learns primitive actions conditioned on a fixed target colour:
 all four ``NavigateTo(colour)`` options.  The checkpoints differ in their
 doorway inputs, reward shaping, and optional oracle-action auxiliary loss.
 
-By default this launcher runs two jobs on each of GPUs 0 and 1:
+By default this launcher uses CUDA GPUs 0 and 1 when available, otherwise one
+worker on Apple MPS, and finally CPU as a fallback:
 
     python scripts/train_primitive_dqn.py --gpus 0,1
 """
@@ -54,6 +55,7 @@ class PrimitiveDQNConfig:
     max_steps: int
     seed: int
     learning_rate: float
+    gamma: float
     hidden_dim: int
     decay_fraction: float
     auxiliary_oracle_loss_weight: float
@@ -63,6 +65,7 @@ class PrimitiveDQNConfig:
     successful_replay_fraction: float
     train_frequency: int
     target_update_interval: int
+    target_update_tau: float
     evaluation_interval: int
     evaluation_episodes: int
     evaluation_seed: int
@@ -120,6 +123,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         saved = " | saved new best" if is_best else ""
         lines = [
             f"[{config.name}] greedy evaluation at episode {episode:5d} | "
+            f"updates {int(evaluation['training_updates']):,} | "
             f"epsilon 0.00 | validation success {success:.1%} | "
             f"avg successful steps {steps(evaluation['mean_steps_on_success'])}{saved}"
         ]
@@ -147,6 +151,18 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
                 for action, count in action_counts.items()
             )
         )
+        def number(value: object) -> str:
+            return "N/A" if value is None else f"{float(value):+.3f}"
+
+        lines.append(
+            "    Q diagnostics      | "
+            f"valid mean {number(diagnostics['valid_q_mean'])} | "
+            f"abs max {number(diagnostics['valid_q_abs_max'])} | "
+            f"chosen margin {number(diagnostics['chosen_q_margin_mean'])} | "
+            f"forward-v-turn {number(diagnostics['forward_vs_turn_q_margin_mean'])} | "
+            f"oracle margin {number(diagnostics['oracle_q_margin_mean'])} "
+            f"({percentage(diagnostics['oracle_q_margin_positive_rate'])} positive)"
+        )
         for heading, key in (
             ("start-room success ", "by_start_room"),
             ("target-room success", "by_target_room"),
@@ -172,6 +188,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         decay_fraction=config.decay_fraction,
         hidden_dim=config.hidden_dim,
         learning_rate=config.learning_rate,
+        gamma=config.gamma,
         auxiliary_oracle_loss_weight=config.auxiliary_oracle_loss_weight,
         min_epsilon=config.min_epsilon,
         replay_capacity=config.replay_capacity,
@@ -179,6 +196,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         successful_replay_fraction=config.successful_replay_fraction,
         train_frequency=config.train_frequency,
         target_update_interval=config.target_update_interval,
+        target_update_tau=config.target_update_tau,
         evaluation_interval=config.evaluation_interval,
         evaluation_episodes=config.evaluation_episodes,
         evaluation_seed=config.evaluation_seed,
@@ -220,6 +238,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--gpus", default="0,1", help="Comma-separated GPU IDs, e.g. 0,1")
     parser.add_argument("--workers_per_gpu", type=int, default=2)
+    parser.add_argument(
+        "--mps_workers",
+        type=int,
+        default=1,
+        help="Parallel workers sharing the Apple MPS device (default: 1).",
+    )
     parser.add_argument("--episodes", type=int, default=5_000)
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--num_keys", type=int, default=4)
@@ -227,6 +251,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max_steps", type=int, default=150)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--learning_rate", type=float, default=1e-4)
+    parser.add_argument("--gamma", type=float, default=0.95)
     parser.add_argument("--hidden_dim", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--decay_fraction", type=float, default=0.7)
     parser.add_argument("--min_epsilon", type=float, default=0.30)
@@ -235,6 +260,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--successful_replay_fraction", type=float, default=0.0)
     parser.add_argument("--train_frequency", type=int, default=4)
     parser.add_argument("--target_update_interval", type=int, default=2_000)
+    parser.add_argument(
+        "--target_update_tau",
+        type=float,
+        default=0.005,
+        help=(
+            "Polyak target coefficient applied after every optimizer update. "
+            "Set to 0 to use --target_update_interval hard copies."
+        ),
+    )
     parser.add_argument("--evaluation_interval", type=int, default=500)
     parser.add_argument("--evaluation_episodes", type=int, default=100)
     parser.add_argument(
@@ -272,6 +306,7 @@ def main() -> None:
             max_steps=args.max_steps,
             seed=args.seed,
             learning_rate=args.learning_rate,
+            gamma=args.gamma,
             hidden_dim=args.hidden_dim,
             decay_fraction=args.decay_fraction,
             auxiliary_oracle_loss_weight=auxiliary_oracle_loss_weight,
@@ -281,6 +316,7 @@ def main() -> None:
             successful_replay_fraction=args.successful_replay_fraction,
             train_frequency=args.train_frequency,
             target_update_interval=args.target_update_interval,
+            target_update_tau=args.target_update_tau,
             evaluation_interval=args.evaluation_interval,
             evaluation_episodes=args.evaluation_episodes,
             evaluation_seed=args.evaluation_seed,
@@ -289,7 +325,8 @@ def main() -> None:
                 / (
                     f"primitive_{feature_strategy}_reward_{reward_shaping_strategy}"
                     f"{'_auxoracle' + format(auxiliary_oracle_loss_weight, 'g') if auxiliary_oracle_loss_weight else ''}_"
-                    f"lr{lr_label}_h{args.hidden_dim}_{decay_label}.pt"
+                    f"lr{lr_label}_h{args.hidden_dim}_{decay_label}_"
+                    f"g{args.gamma:g}_tau{args.target_update_tau:g}.pt"
                 )
             ),
         )
@@ -319,14 +356,24 @@ def main() -> None:
 
     gpu_ids = [gpu.strip() for gpu in args.gpus.split(",") if gpu.strip()]
     cuda_available = torch.cuda.is_available()
+    mps_available = (
+        hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+    )
     if cuda_available and gpu_ids:
         devices = [f"cuda:{gpu}" for gpu in gpu_ids]
         workers = min(len(configs), len(gpu_ids) * args.workers_per_gpu)
+        accelerator = "CUDA"
+    elif mps_available:
+        if args.mps_workers <= 0:
+            raise SystemExit("--mps_workers must be positive")
+        devices = ["mps"]
+        workers = min(len(configs), args.mps_workers)
+        accelerator = "Apple MPS"
     else:
-        if not cuda_available:
-            print("[INFO] CUDA is unavailable; running the primitive DQNs on CPU.")
+        print("[INFO] CUDA and Apple MPS are unavailable; running on CPU.")
         devices = ["cpu"]
         workers = min(len(configs), 4)
+        accelerator = "CPU"
 
     Path(args.checkpoint_dir).mkdir(parents=True, exist_ok=True)
     Path(args.output_results).parent.mkdir(parents=True, exist_ok=True)
@@ -345,20 +392,28 @@ def main() -> None:
             f"aux_oracle_weight={auxiliary_oracle_loss_weight:g}{selected}"
         )
     print(f"Episodes per model: {episodes}")
-    print(f"Network: h{args.hidden_dim}, lr={args.learning_rate:g}, decay={args.decay_fraction:g}")
+    print(
+        f"Network: h{args.hidden_dim}, lr={args.learning_rate:g}, "
+        f"gamma={args.gamma:g}, decay={args.decay_fraction:g}"
+    )
     print(
         f"Stabilization: epsilon floor={args.min_epsilon:g}, "
         f"replay={args.replay_capacity:,}, warmup={args.replay_warmup:,}, "
         f"successful replay={args.successful_replay_fraction:.0%}, "
         f"train every {args.train_frequency} accepted transitions, "
-        f"target every {args.target_update_interval} updates"
+        + (
+            f"Polyak target tau={args.target_update_tau:g} every update"
+            if args.target_update_tau > 0.0
+            else f"hard target every {args.target_update_interval} updates"
+        )
     )
     print(
         f"Greedy evaluation: {args.evaluation_episodes} validation episodes every "
         f"{args.evaluation_interval} training episodes"
     )
-    print(f"Parallel workers: {workers} ({args.workers_per_gpu} per requested GPU)")
-    print(f"Requested GPUs: {', '.join(devices)}")
+    print(f"Accelerator: {accelerator}")
+    print(f"Parallel workers: {workers}")
+    print(f"Training devices: {', '.join(devices)}")
     print(f"Checkpoint directory: {args.checkpoint_dir}")
     print("=" * 80)
 

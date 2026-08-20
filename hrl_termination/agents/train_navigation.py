@@ -35,12 +35,13 @@ def train_navigation_dqn(
     layout: str = "open", max_steps: int = 100, seed: int = 42,
     feature_strategy: str = "none", reward_shaping_strategy: str = "manhattan",
     decay_fraction: float = 0.7,
-    hidden_dim: int = 128, learning_rate: float = 1e-4,
+    hidden_dim: int = 128, learning_rate: float = 1e-4, gamma: float = 0.95,
     auxiliary_oracle_loss_weight: float = 0.0,
     min_epsilon: float = 0.30,
     replay_capacity: int = 250_000, replay_warmup: int = 5_000,
     successful_replay_fraction: float = 0.0,
     train_frequency: int = 4, target_update_interval: int = 2_000,
+    target_update_tau: float = 0.005,
     checkpoint_path: str | Path, device: str | None = None,
     progress: Callable[[int, float, dict[str, float | int | None]], None] | None = None,
     evaluation_interval: int = 500, evaluation_episodes: int = 100,
@@ -55,6 +56,8 @@ def train_navigation_dqn(
         raise ValueError("min_epsilon must be in [0, 1]")
     if train_frequency <= 0 or target_update_interval <= 0:
         raise ValueError("training and target-update intervals must be positive")
+    if not 0.0 <= target_update_tau <= 1.0:
+        raise ValueError("target_update_tau must be in [0, 1]")
     if (
         auxiliary_oracle_loss_weight > 0.0
         and reward_shaping_strategy != "bfs_action_oracle"
@@ -69,7 +72,7 @@ def train_navigation_dqn(
     )
     agent = GoalConditionedDQN(
         env.goal_colors, grid_size, hidden_dim=hidden_dim,
-        learning_rate=learning_rate, seed=seed, device=device,
+        learning_rate=learning_rate, gamma=gamma, seed=seed, device=device,
         feature_strategy=feature_strategy,
         auxiliary_oracle_loss_weight=auxiliary_oracle_loss_weight,
         replay_capacity=replay_capacity,
@@ -202,8 +205,11 @@ def train_navigation_dqn(
                     total_auxiliary_updates += 1
                     reporting_auxiliary_loss += float(auxiliary_loss)
                     reporting_auxiliary_updates += 1
-            if loss is not None and agent.updates % target_update_interval == 0:
-                agent.sync_target()
+            if loss is not None:
+                if target_update_tau > 0.0:
+                    agent.sync_target(target_update_tau)
+                elif agent.updates % target_update_interval == 0:
+                    agent.sync_target()
             episode_return += shaped_reward
             episode_environment_return += float(reward)
             episode_steps += 1
@@ -272,6 +278,7 @@ def train_navigation_dqn(
                 episodes=evaluation_episodes,
                 seed=evaluation_seed,
             )
+            evaluation["training_updates"] = agent.updates
             evaluation_success = float(evaluation["success_rate"])
             is_best = evaluation_success > best_evaluation_success
             if is_best:
@@ -321,12 +328,14 @@ def train_navigation_dqn(
         "loss_updates": total_loss_updates,
         "auxiliary_updates": total_auxiliary_updates,
         "auxiliary_oracle_loss_weight": auxiliary_oracle_loss_weight,
+        "gamma": gamma,
         "min_epsilon": min_epsilon,
         "replay_capacity": replay_capacity,
         "replay_warmup": replay_warmup,
         "successful_replay_fraction": successful_replay_fraction,
         "train_frequency": train_frequency,
         "target_update_interval": target_update_interval,
+        "target_update_tau": target_update_tau,
         "accepted_transitions": accepted_transitions,
         "duplicate_transitions_skipped": duplicate_transitions_skipped,
         "final_replay_size": len(agent.replay),
