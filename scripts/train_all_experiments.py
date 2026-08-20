@@ -131,7 +131,11 @@ def _run_single_job(config_dict: Dict[str, Any], device: str) -> Dict[str, Any]:
     ) -> None:
         mean_loss = loss["mean_total_loss"] if isinstance(loss, dict) else loss
         loss_str = f"{mean_loss:.6f}" if mean_loss is not None else "N/A"
-        eps = max(0.05, 1.0 - (ep - 1) / (config.episodes * config.decay_fraction))
+        epsilon_floor = 0.30 if config.agent_type == "nav" else 0.05
+        eps = max(
+            epsilon_floor,
+            1.0 - (ep - 1) / (config.episodes * config.decay_fraction),
+        )
         print(
             f"[{config.name}] episode {ep:5d}/{config.episodes} | "
             f"recent success {recent_success:.1%} | eps {eps:.2f} | loss {loss_str}",

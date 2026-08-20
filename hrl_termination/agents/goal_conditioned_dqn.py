@@ -16,7 +16,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 import random
-from typing import Any, Deque, Dict, Iterable, Tuple
+from typing import Any, Deque, Dict, Iterable, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -30,7 +30,8 @@ from hrl_termination.agents.shaping import FEATURE_STRATEGIES, compute_navigatio
 # wrong-key pickup.  Leaving it out makes such states irrecoverable.
 NAVIGATION_ACTIONS = (0, 1, 2, 3, 4)  # left, right, forward, pick_up, drop
 LAYOUT_NAMES = ("open", "four_rooms")
-STATE_ENCODING_VERSION = "v4_walkability_layout_door_coordinates"
+STATE_ENCODING_VERSION = "v5_live_key_positions"
+PREVIOUS_STATE_ENCODING_VERSION = "v4_walkability_layout_door_coordinates"
 LEGACY_STATE_ENCODING_VERSION = "v3_walkability_layout_aux_features"
 
 
@@ -65,13 +66,24 @@ class GoalConditionedDQN:
         learning_rate: float = 1e-3, gamma: float = 0.99, seed: int = 0,
         device: str | None = None, feature_strategy: str = "none",
         auxiliary_oracle_loss_weight: float = 0.0,
+        replay_capacity: int = 50_000, replay_warmup: int = 64,
+        successful_replay_fraction: float = 0.0,
     ):
         self.goal_names = list(goal_names)
         self.grid_size = grid_size
         self.gamma = gamma
         if auxiliary_oracle_loss_weight < 0.0:
             raise ValueError("auxiliary_oracle_loss_weight must be non-negative")
+        if replay_capacity <= 0:
+            raise ValueError("replay_capacity must be positive")
+        if replay_warmup < 0 or replay_warmup > replay_capacity:
+            raise ValueError("replay_warmup must be between 0 and replay_capacity")
+        if not 0.0 <= successful_replay_fraction < 1.0:
+            raise ValueError("successful_replay_fraction must be in [0, 1)")
         self.auxiliary_oracle_loss_weight = auxiliary_oracle_loss_weight
+        self.replay_capacity = replay_capacity
+        self.replay_warmup = replay_warmup
+        self.successful_replay_fraction = successful_replay_fraction
         if feature_strategy not in FEATURE_STRATEGIES:
             raise ValueError(
                 f"Unknown feature strategy: {feature_strategy}. "
@@ -106,8 +118,18 @@ class GoalConditionedDQN:
         self.online = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
         self.target = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
         self.target.load_state_dict(self.online.state_dict())
-        self.optimizer = torch.optim.Adam(self.online.parameters(), lr=learning_rate)
-        self.replay: Deque[Transition] = deque(maxlen=50_000)
+        self.auxiliary_head: nn.Linear | None = None
+        optimizer_parameters: list[nn.Parameter] = list(self.online.parameters())
+        if auxiliary_oracle_loss_weight > 0.0:
+            self.auxiliary_head = nn.Linear(hidden_dim, len(NAVIGATION_ACTIONS)).to(
+                self.device
+            )
+            optimizer_parameters.extend(self.auxiliary_head.parameters())
+        self._optimizer_parameters = optimizer_parameters
+        self.optimizer = torch.optim.Adam(optimizer_parameters, lr=learning_rate)
+        self.replay: Deque[Transition] = deque(maxlen=replay_capacity)
+        successful_capacity = max(1, int(replay_capacity * successful_replay_fraction))
+        self.successful_replay: Deque[Transition] = deque(maxlen=successful_capacity)
         self.updates = 0
         self.last_update_metrics: Dict[str, float | int | None] = {}
         # Populated by the training helpers.  Keeping this on the agent makes
@@ -131,7 +153,9 @@ class GoalConditionedDQN:
         if layout not in LAYOUT_NAMES:
             raise ValueError(f"Unsupported layout for DQN encoding: {layout}")
         features.extend(float(layout == name) for name in LAYOUT_NAMES)
-        positions = state["key_positions"]
+        # Use live cells rather than original placements so pickup/drop
+        # recovery states remain Markov and replay deduplication is sound.
+        positions = state.get("key_cells", state["key_positions"])
         for colour in self.goal_names:
             pos = positions.get(colour)
             if pos is None:
@@ -163,10 +187,27 @@ class GoalConditionedDQN:
     def add(self, transition: Transition) -> None:
         self.replay.append(transition)
 
+    def retain_successful_episode(self, transitions: Sequence[Transition]) -> None:
+        """Retain a protected copy of a successful trajectory for sampling."""
+        if self.successful_replay_fraction > 0.0:
+            self.successful_replay.extend(transitions)
+
+    def _sample_batch(self, batch_size: int) -> list[Transition]:
+        successful_count = min(
+            int(round(batch_size * self.successful_replay_fraction)),
+            len(self.successful_replay),
+        )
+        general_count = batch_size - successful_count
+        batch = self.rng.sample(self.replay, general_count)
+        if successful_count:
+            batch.extend(self.rng.sample(self.successful_replay, successful_count))
+            self.rng.shuffle(batch)
+        return batch
+
     def update(self, batch_size: int = 64) -> float | None:
-        if len(self.replay) < batch_size:
+        if len(self.replay) < max(batch_size, self.replay_warmup):
             return None
-        batch = self.rng.sample(self.replay, batch_size)
+        batch = self._sample_batch(batch_size)
         states = torch.as_tensor(np.stack([item.state for item in batch]), device=self.device)
         actions = torch.as_tensor([item.action for item in batch], device=self.device).unsqueeze(1)
         rewards = torch.as_tensor([item.reward for item in batch], dtype=torch.float32, device=self.device)
@@ -181,7 +222,7 @@ class GoalConditionedDQN:
         td_loss = F.smooth_l1_loss(q_values, target)
         auxiliary_loss: torch.Tensor | None = None
         auxiliary_examples = 0
-        if self.auxiliary_oracle_loss_weight > 0.0:
+        if self.auxiliary_oracle_loss_weight > 0.0 and self.auxiliary_head is not None:
             masks = torch.as_tensor(
                 np.stack([
                     item.optimal_action_mask
@@ -198,7 +239,9 @@ class GoalConditionedDQN:
                 # Negative log probability assigned to the complete set of
                 # optimal actions.  This does not arbitrarily penalise one of
                 # two equally short turns.
-                log_probabilities = F.log_softmax(all_q_values[labelled], dim=1)
+                shared_features = self.online.net[:4](states[labelled])
+                auxiliary_logits = self.auxiliary_head(shared_features)
+                log_probabilities = F.log_softmax(auxiliary_logits, dim=1)
                 optimal_log_mass = torch.logsumexp(
                     log_probabilities.masked_fill(~masks[labelled], float("-inf")),
                     dim=1,
@@ -209,7 +252,7 @@ class GoalConditionedDQN:
             loss = loss + self.auxiliary_oracle_loss_weight * auxiliary_loss
         self.optimizer.zero_grad()
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.online.parameters(), 10.0)
+        torch.nn.utils.clip_grad_norm_(self._optimizer_parameters, 10.0)
         self.optimizer.step()
         self.updates += 1
         self.last_update_metrics = {
@@ -238,6 +281,13 @@ class GoalConditionedDQN:
             "action_count": len(NAVIGATION_ACTIONS),
             "feature_strategy": self.feature_strategy,
             "auxiliary_oracle_loss_weight": self.auxiliary_oracle_loss_weight,
+            "auxiliary_head": (
+                self.auxiliary_head.state_dict()
+                if self.auxiliary_head is not None else None
+            ),
+            "replay_capacity": self.replay_capacity,
+            "replay_warmup": self.replay_warmup,
+            "successful_replay_fraction": self.successful_replay_fraction,
             "state_encoding_version": STATE_ENCODING_VERSION,
         }
         if metadata is not None:
@@ -248,7 +298,11 @@ class GoalConditionedDQN:
     def load(cls, path: str | Path, *, device: str | None = None) -> "GoalConditionedDQN":
         checkpoint = torch.load(Path(path), map_location=device or "cpu", weights_only=True)
         encoding_version = checkpoint.get("state_encoding_version")
-        if encoding_version not in {STATE_ENCODING_VERSION, LEGACY_STATE_ENCODING_VERSION}:
+        if encoding_version not in {
+            STATE_ENCODING_VERSION,
+            PREVIOUS_STATE_ENCODING_VERSION,
+            LEGACY_STATE_ENCODING_VERSION,
+        }:
             raise ValueError(
                 "Checkpoint uses an incompatible state/feature encoding. "
                 "Retrain the navigation DQN."
@@ -282,9 +336,16 @@ class GoalConditionedDQN:
             auxiliary_oracle_loss_weight=checkpoint.get(
                 "auxiliary_oracle_loss_weight", 0.0
             ),
+            replay_capacity=checkpoint.get("replay_capacity", 50_000),
+            replay_warmup=checkpoint.get("replay_warmup", 64),
+            successful_replay_fraction=checkpoint.get(
+                "successful_replay_fraction", 0.0
+            ),
         )
         agent.online.load_state_dict(checkpoint["online"])
         agent.target.load_state_dict(checkpoint.get("target", checkpoint["online"]))
+        if agent.auxiliary_head is not None and checkpoint.get("auxiliary_head") is not None:
+            agent.auxiliary_head.load_state_dict(checkpoint["auxiliary_head"])
         agent.updates = checkpoint.get("updates", 0)
         agent.online.eval()
         return agent

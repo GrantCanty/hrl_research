@@ -309,7 +309,9 @@ def compute_navigation_features(
         ], dtype=np.float32)
 
     if strategy == "doors_correct":
-        key_pos: Optional[Tuple[int, int]] = state["key_positions"].get(target_goal)
+        key_pos: Optional[Tuple[int, int]] = state.get(
+            "key_cells", state["key_positions"]
+        ).get(target_goal)
         if key_pos is None:
             return np.zeros(2, dtype=np.float32)
         agent_room = get_room_for_pos(agent_pos, grid_size)
@@ -337,7 +339,9 @@ def compute_navigation_features(
         ], dtype=np.float32)
 
     if strategy == "doors_correct_distance":
-        key_pos: Optional[Tuple[int, int]] = state["key_positions"].get(target_goal)
+        key_pos: Optional[Tuple[int, int]] = state.get(
+            "key_cells", state["key_positions"]
+        ).get(target_goal)
         if key_pos is None:
             return np.zeros(1, dtype=np.float32)
         agent_room = get_room_for_pos(agent_pos, grid_size)
@@ -371,7 +375,9 @@ def compute_reward_shaping_distance(
     if strategy not in REWARD_SHAPING_STRATEGIES:
         raise ValueError(f"Unknown reward shaping strategy: {strategy}")
     agent_pos: Tuple[int, int] = state["agent_pos"]
-    key_pos: Optional[Tuple[int, int]] = state["key_positions"].get(target_goal)
+    key_pos: Optional[Tuple[int, int]] = state.get(
+        "key_cells", state["key_positions"]
+    ).get(target_goal)
     if key_pos is None:
         return 0.0
     if strategy == "manhattan":

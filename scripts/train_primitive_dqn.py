@@ -57,6 +57,12 @@ class PrimitiveDQNConfig:
     hidden_dim: int
     decay_fraction: float
     auxiliary_oracle_loss_weight: float
+    min_epsilon: float
+    replay_capacity: int
+    replay_warmup: int
+    successful_replay_fraction: float
+    train_frequency: int
+    target_update_interval: int
     evaluation_interval: int
     evaluation_episodes: int
     evaluation_seed: int
@@ -85,7 +91,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         losses: dict[str, float | int | None],
     ) -> None:
         epsilon = max(
-            0.05,
+            config.min_epsilon,
             1.0 - (episode - 1) / (config.episodes * config.decay_fraction),
         )
         def format_loss(value: float | int | None) -> str:
@@ -167,6 +173,12 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         hidden_dim=config.hidden_dim,
         learning_rate=config.learning_rate,
         auxiliary_oracle_loss_weight=config.auxiliary_oracle_loss_weight,
+        min_epsilon=config.min_epsilon,
+        replay_capacity=config.replay_capacity,
+        replay_warmup=config.replay_warmup,
+        successful_replay_fraction=config.successful_replay_fraction,
+        train_frequency=config.train_frequency,
+        target_update_interval=config.target_update_interval,
         evaluation_interval=config.evaluation_interval,
         evaluation_episodes=config.evaluation_episodes,
         evaluation_seed=config.evaluation_seed,
@@ -217,6 +229,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--learning_rate", type=float, default=5e-4)
     parser.add_argument("--hidden_dim", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--decay_fraction", type=float, default=0.7)
+    parser.add_argument("--min_epsilon", type=float, default=0.30)
+    parser.add_argument("--replay_capacity", type=int, default=250_000)
+    parser.add_argument("--replay_warmup", type=int, default=5_000)
+    parser.add_argument("--successful_replay_fraction", type=float, default=0.25)
+    parser.add_argument("--train_frequency", type=int, default=4)
+    parser.add_argument("--target_update_interval", type=int, default=2_000)
     parser.add_argument("--evaluation_interval", type=int, default=500)
     parser.add_argument("--evaluation_episodes", type=int, default=100)
     parser.add_argument(
@@ -257,6 +275,12 @@ def main() -> None:
             hidden_dim=args.hidden_dim,
             decay_fraction=args.decay_fraction,
             auxiliary_oracle_loss_weight=auxiliary_oracle_loss_weight,
+            min_epsilon=args.min_epsilon,
+            replay_capacity=args.replay_capacity,
+            replay_warmup=args.replay_warmup,
+            successful_replay_fraction=args.successful_replay_fraction,
+            train_frequency=args.train_frequency,
+            target_update_interval=args.target_update_interval,
             evaluation_interval=args.evaluation_interval,
             evaluation_episodes=args.evaluation_episodes,
             evaluation_seed=args.evaluation_seed,
@@ -322,6 +346,13 @@ def main() -> None:
         )
     print(f"Episodes per model: {episodes}")
     print(f"Network: h{args.hidden_dim}, lr={args.learning_rate:g}, decay={args.decay_fraction:g}")
+    print(
+        f"Stabilization: epsilon floor={args.min_epsilon:g}, "
+        f"replay={args.replay_capacity:,}, warmup={args.replay_warmup:,}, "
+        f"successful replay={args.successful_replay_fraction:.0%}, "
+        f"train every {args.train_frequency} accepted transitions, "
+        f"target every {args.target_update_interval} updates"
+    )
     print(
         f"Greedy evaluation: {args.evaluation_episodes} validation episodes every "
         f"{args.evaluation_interval} training episodes"

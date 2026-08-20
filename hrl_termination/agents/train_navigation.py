@@ -36,6 +36,10 @@ def train_navigation_dqn(
     decay_fraction: float = 0.7,
     hidden_dim: int = 128, learning_rate: float = 1e-3,
     auxiliary_oracle_loss_weight: float = 0.0,
+    min_epsilon: float = 0.30,
+    replay_capacity: int = 250_000, replay_warmup: int = 5_000,
+    successful_replay_fraction: float = 0.25,
+    train_frequency: int = 4, target_update_interval: int = 2_000,
     checkpoint_path: str | Path, device: str | None = None,
     progress: Callable[[int, float, dict[str, float | int | None]], None] | None = None,
     evaluation_interval: int = 500, evaluation_episodes: int = 100,
@@ -46,6 +50,10 @@ def train_navigation_dqn(
     """Train on stationary, randomly sampled subgoals with progress shaping."""
     if evaluation_interval <= 0:
         raise ValueError("evaluation_interval must be positive")
+    if not 0.0 <= min_epsilon <= 1.0:
+        raise ValueError("min_epsilon must be in [0, 1]")
+    if train_frequency <= 0 or target_update_interval <= 0:
+        raise ValueError("training and target-update intervals must be positive")
     if (
         auxiliary_oracle_loss_weight > 0.0
         and reward_shaping_strategy != "bfs_action_oracle"
@@ -63,6 +71,9 @@ def train_navigation_dqn(
         learning_rate=learning_rate, seed=seed, device=device,
         feature_strategy=feature_strategy,
         auxiliary_oracle_loss_weight=auxiliary_oracle_loss_weight,
+        replay_capacity=replay_capacity,
+        replay_warmup=replay_warmup,
+        successful_replay_fraction=successful_replay_fraction,
     )
     recent_success: list[float] = []
     metrics_history: list[dict[str, float | int | None]] = []
@@ -81,6 +92,8 @@ def train_navigation_dqn(
     reporting_auxiliary_loss = 0.0
     reporting_loss_updates = 0
     reporting_auxiliary_updates = 0
+    accepted_transitions = 0
+    duplicate_transitions_skipped = 0
     evaluation_history: list[dict[str, object]] = []
     best_evaluation_success = -1.0
     best_evaluation_episode = 0
@@ -104,6 +117,8 @@ def train_navigation_dqn(
         episode_return = 0.0
         episode_environment_return = 0.0
         episode_steps = 0
+        episode_replay_transitions: list[Transition] = []
+        episode_transition_signatures: set[tuple] = set()
         for _ in range(max_steps):
             old_distance = (
                 action_oracle.distance(state)
@@ -112,7 +127,10 @@ def train_navigation_dqn(
                     state, target, reward_shaping_strategy, grid_size
                 )
             )
-            epsilon = max(0.05, 1.0 - episode / (episodes * decay_fraction))
+            epsilon = max(
+                min_epsilon,
+                1.0 - episode / (episodes * decay_fraction),
+            )
             optimal_action_mask = None
             if auxiliary_oracle_loss_weight > 0.0 and action_oracle is not None:
                 optimal_actions = action_oracle.optimal_actions(state)
@@ -137,15 +155,36 @@ def train_navigation_dqn(
                 + invalid_action_penalty(action, state, next_state)
             )
             terminal = success or truncated
-            agent.add(Transition(
-                agent.encode(state, target),
+            encoded_state = agent.encode(state, target)
+            encoded_next_state = agent.encode(next_state, target)
+            transition = Transition(
+                encoded_state,
                 action,
                 shaped_reward,
-                agent.encode(next_state, target),
+                encoded_next_state,
                 terminal,
                 optimal_action_mask,
-            ))
-            loss = agent.update()
+            )
+            transition_signature = (
+                encoded_state.tobytes(),
+                action,
+                encoded_next_state.tobytes(),
+                terminal,
+                round(shaped_reward, 6),
+            )
+            is_new_episode_transition = (
+                transition_signature not in episode_transition_signatures
+            )
+            loss = None
+            if is_new_episode_transition:
+                episode_transition_signatures.add(transition_signature)
+                episode_replay_transitions.append(transition)
+                agent.add(transition)
+                accepted_transitions += 1
+                if accepted_transitions % train_frequency == 0:
+                    loss = agent.update()
+            else:
+                duplicate_transitions_skipped += 1
             if loss is not None:
                 last_update_loss = loss
                 total_loss += loss
@@ -161,7 +200,7 @@ def train_navigation_dqn(
                     total_auxiliary_updates += 1
                     reporting_auxiliary_loss += float(auxiliary_loss)
                     reporting_auxiliary_updates += 1
-            if agent.updates and agent.updates % 250 == 0:
+            if loss is not None and agent.updates % target_update_interval == 0:
                 agent.sync_target()
             episode_return += shaped_reward
             episode_environment_return += float(reward)
@@ -177,6 +216,8 @@ def train_navigation_dqn(
         total_environment_return += episode_environment_return
         total_shaped_return += episode_return
         total_steps += episode_steps
+        if success:
+            agent.retain_successful_episode(episode_replay_transitions)
         if (episode + 1) % 100 == 0 or episode == 0:
             recent_success_rate = sum(recent_success) / len(recent_success)
             mean_reporting_loss = (
@@ -278,6 +319,16 @@ def train_navigation_dqn(
         "loss_updates": total_loss_updates,
         "auxiliary_updates": total_auxiliary_updates,
         "auxiliary_oracle_loss_weight": auxiliary_oracle_loss_weight,
+        "min_epsilon": min_epsilon,
+        "replay_capacity": replay_capacity,
+        "replay_warmup": replay_warmup,
+        "successful_replay_fraction": successful_replay_fraction,
+        "train_frequency": train_frequency,
+        "target_update_interval": target_update_interval,
+        "accepted_transitions": accepted_transitions,
+        "duplicate_transitions_skipped": duplicate_transitions_skipped,
+        "final_replay_size": len(agent.replay),
+        "final_successful_replay_size": len(agent.successful_replay),
         "updates": agent.updates,
         "history": metrics_history,
         "evaluation_history": evaluation_history,

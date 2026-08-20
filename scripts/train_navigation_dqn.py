@@ -21,6 +21,12 @@ def main() -> None:
     parser.add_argument("--device", default="cpu", help="PyTorch device, e.g. cuda:0")
     parser.add_argument("--checkpoint", default="checkpoints/navigation_dqn.pt")
     parser.add_argument("--auxiliary_oracle_loss_weight", type=float, default=0.0)
+    parser.add_argument("--min_epsilon", type=float, default=0.30)
+    parser.add_argument("--replay_capacity", type=int, default=250_000)
+    parser.add_argument("--replay_warmup", type=int, default=5_000)
+    parser.add_argument("--successful_replay_fraction", type=float, default=0.25)
+    parser.add_argument("--train_frequency", type=int, default=4)
+    parser.add_argument("--target_update_interval", type=int, default=2_000)
     parser.add_argument("--evaluation_interval", type=int, default=500)
     parser.add_argument("--evaluation_episodes", type=int, default=100)
     parser.add_argument("--evaluation_seed", type=int, default=100_000)
@@ -63,6 +69,12 @@ def main() -> None:
         max_steps=args.max_steps, seed=args.seed, checkpoint_path=args.checkpoint,
         device=args.device,
         auxiliary_oracle_loss_weight=args.auxiliary_oracle_loss_weight,
+        min_epsilon=args.min_epsilon,
+        replay_capacity=args.replay_capacity,
+        replay_warmup=args.replay_warmup,
+        successful_replay_fraction=args.successful_replay_fraction,
+        train_frequency=args.train_frequency,
+        target_update_interval=args.target_update_interval,
         evaluation_interval=args.evaluation_interval,
         evaluation_episodes=args.evaluation_episodes,
         evaluation_seed=args.evaluation_seed,
