@@ -38,7 +38,7 @@ EXPERIMENTS = (
     ("doors_correct", "manhattan", 0.0),
     # Indices 5 and 6 form the controlled BFS auxiliary-loss comparison.
     ("doors_correct", "bfs_action_oracle", 0.0),
-    ("doors_correct", "bfs_action_oracle", 0.1),
+    ("doors_correct", "bfs_action_oracle", 0.01),
 )
 
 
@@ -220,19 +220,19 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--gpus", default="0,1", help="Comma-separated GPU IDs, e.g. 0,1")
     parser.add_argument("--workers_per_gpu", type=int, default=2)
-    parser.add_argument("--episodes", type=int, default=25_000)
+    parser.add_argument("--episodes", type=int, default=5_000)
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--num_keys", type=int, default=4)
     parser.add_argument("--layout", choices=("open", "four_rooms"), default="four_rooms")
     parser.add_argument("--max_steps", type=int, default=150)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--learning_rate", type=float, default=5e-4)
+    parser.add_argument("--learning_rate", type=float, default=1e-4)
     parser.add_argument("--hidden_dim", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--decay_fraction", type=float, default=0.7)
     parser.add_argument("--min_epsilon", type=float, default=0.30)
     parser.add_argument("--replay_capacity", type=int, default=250_000)
     parser.add_argument("--replay_warmup", type=int, default=5_000)
-    parser.add_argument("--successful_replay_fraction", type=float, default=0.25)
+    parser.add_argument("--successful_replay_fraction", type=float, default=0.0)
     parser.add_argument("--train_frequency", type=int, default=4)
     parser.add_argument("--target_update_interval", type=int, default=2_000)
     parser.add_argument("--evaluation_interval", type=int, default=500)

@@ -29,6 +29,7 @@ from hrl_termination.agents.shaping import FEATURE_STRATEGIES, compute_navigatio
 # MiniGrid's drop action is necessary for recovery after an exploratory
 # wrong-key pickup.  Leaving it out makes such states irrecoverable.
 NAVIGATION_ACTIONS = (0, 1, 2, 3, 4)  # left, right, forward, pick_up, drop
+_DIRECTION_VECTORS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 LAYOUT_NAMES = ("open", "four_rooms")
 STATE_ENCODING_VERSION = "v5_live_key_positions"
 PREVIOUS_STATE_ENCODING_VERSION = "v4_walkability_layout_door_coordinates"
@@ -56,6 +57,26 @@ class Transition:
     next_state: np.ndarray
     done: bool
     optimal_action_mask: np.ndarray | None = None
+    next_valid_action_mask: np.ndarray | None = None
+
+
+def valid_action_mask(state: Dict) -> np.ndarray:
+    """Return legal primitive actions using only observable grid state."""
+    mask = np.zeros(len(NAVIGATION_ACTIONS), dtype=bool)
+    mask[0:2] = True  # Turning is always legal.
+    x, y = state["agent_pos"]
+    dx, dy = _DIRECTION_VECTORS[int(state["agent_dir"])]
+    front = (x + dx, y + dy)
+    walkable = state["walkable"]
+    in_bounds = 0 <= front[0] < walkable.shape[0] and 0 <= front[1] < walkable.shape[1]
+    key_cells = state.get("key_cells", state["key_positions"])
+    front_has_key = front in key_cells.values()
+    front_is_empty = in_bounds and bool(walkable[front]) and not front_has_key
+    carrying = state.get("carrying")
+    mask[2] = front_is_empty
+    mask[3] = carrying is None and front_has_key
+    mask[4] = carrying is not None and front_is_empty
+    return mask
 
 
 class GoalConditionedDQN:
@@ -118,13 +139,7 @@ class GoalConditionedDQN:
         self.online = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
         self.target = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
         self.target.load_state_dict(self.online.state_dict())
-        self.auxiliary_head: nn.Linear | None = None
         optimizer_parameters: list[nn.Parameter] = list(self.online.parameters())
-        if auxiliary_oracle_loss_weight > 0.0:
-            self.auxiliary_head = nn.Linear(hidden_dim, len(NAVIGATION_ACTIONS)).to(
-                self.device
-            )
-            optimizer_parameters.extend(self.auxiliary_head.parameters())
         self._optimizer_parameters = optimizer_parameters
         self.optimizer = torch.optim.Adam(optimizer_parameters, lr=learning_rate)
         self.replay: Deque[Transition] = deque(maxlen=replay_capacity)
@@ -177,11 +192,18 @@ class GoalConditionedDQN:
         # A greedy evaluation must not advance the training RNG.  Otherwise,
         # merely enabling periodic evaluation changes subsequent exploration
         # actions and replay-buffer samples.
+        valid_mask = valid_action_mask(state)
+        valid_actions = [
+            action for action, is_valid in zip(NAVIGATION_ACTIONS, valid_mask)
+            if is_valid
+        ]
         if epsilon > 0.0 and self.rng.random() < epsilon:
-            return self.rng.choice(NAVIGATION_ACTIONS)
+            return self.rng.choice(valid_actions)
         encoded = torch.from_numpy(self.encode(state, target_goal)).to(self.device).unsqueeze(0)
         with torch.no_grad():
-            action_index = int(self.online(encoded).argmax(dim=1).item())
+            q_values = self.online(encoded)
+            mask = torch.as_tensor(valid_mask, dtype=torch.bool, device=self.device)
+            action_index = int(q_values.masked_fill(~mask, float("-inf")).argmax(dim=1).item())
         return NAVIGATION_ACTIONS[action_index]
 
     def add(self, transition: Transition) -> None:
@@ -216,13 +238,26 @@ class GoalConditionedDQN:
         all_q_values = self.online(states)
         q_values = all_q_values.gather(1, actions).squeeze(1)
         with torch.no_grad():
-            next_actions = self.online(next_states).argmax(dim=1, keepdim=True)
+            next_valid_masks = torch.as_tensor(
+                np.stack([
+                    item.next_valid_action_mask
+                    if item.next_valid_action_mask is not None
+                    else np.ones(len(NAVIGATION_ACTIONS), dtype=bool)
+                    for item in batch
+                ]),
+                dtype=torch.bool,
+                device=self.device,
+            )
+            next_online_q = self.online(next_states).masked_fill(
+                ~next_valid_masks, float("-inf")
+            )
+            next_actions = next_online_q.argmax(dim=1, keepdim=True)
             next_q = self.target(next_states).gather(1, next_actions).squeeze(1)
             target = rewards + self.gamma * (1.0 - dones) * next_q
         td_loss = F.smooth_l1_loss(q_values, target)
         auxiliary_loss: torch.Tensor | None = None
         auxiliary_examples = 0
-        if self.auxiliary_oracle_loss_weight > 0.0 and self.auxiliary_head is not None:
+        if self.auxiliary_oracle_loss_weight > 0.0:
             masks = torch.as_tensor(
                 np.stack([
                     item.optimal_action_mask
@@ -236,17 +271,20 @@ class GoalConditionedDQN:
             labelled = masks.any(dim=1)
             auxiliary_examples = int(labelled.sum().item())
             if auxiliary_examples:
-                # Negative log probability assigned to the complete set of
-                # optimal actions.  This does not arbitrarily penalise one of
-                # two equally short turns.
-                shared_features = self.online.net[:4](states[labelled])
-                auxiliary_logits = self.auxiliary_head(shared_features)
-                log_probabilities = F.log_softmax(auxiliary_logits, dim=1)
-                optimal_log_mass = torch.logsumexp(
-                    log_probabilities.masked_fill(~masks[labelled], float("-inf")),
-                    dim=1,
-                )
-                auxiliary_loss = -optimal_log_mass.mean()
+                # Require at least one oracle-optimal action to outrank every
+                # non-optimal action.  Taking a max over the optimal set keeps
+                # equally short left/right choices interchangeable.
+                labelled_q = all_q_values[labelled]
+                labelled_masks = masks[labelled]
+                best_optimal = labelled_q.masked_fill(
+                    ~labelled_masks, float("-inf")
+                ).max(dim=1).values
+                best_non_optimal = labelled_q.masked_fill(
+                    labelled_masks, float("-inf")
+                ).max(dim=1).values
+                auxiliary_loss = F.relu(
+                    best_non_optimal + 0.1 - best_optimal
+                ).mean()
         loss = td_loss
         if auxiliary_loss is not None:
             loss = loss + self.auxiliary_oracle_loss_weight * auxiliary_loss
@@ -281,10 +319,8 @@ class GoalConditionedDQN:
             "action_count": len(NAVIGATION_ACTIONS),
             "feature_strategy": self.feature_strategy,
             "auxiliary_oracle_loss_weight": self.auxiliary_oracle_loss_weight,
-            "auxiliary_head": (
-                self.auxiliary_head.state_dict()
-                if self.auxiliary_head is not None else None
-            ),
+            "auxiliary_loss_type": "tie_aware_q_margin",
+            "auxiliary_margin": 0.1,
             "replay_capacity": self.replay_capacity,
             "replay_warmup": self.replay_warmup,
             "successful_replay_fraction": self.successful_replay_fraction,
@@ -344,8 +380,6 @@ class GoalConditionedDQN:
         )
         agent.online.load_state_dict(checkpoint["online"])
         agent.target.load_state_dict(checkpoint.get("target", checkpoint["online"]))
-        if agent.auxiliary_head is not None and checkpoint.get("auxiliary_head") is not None:
-            agent.auxiliary_head.load_state_dict(checkpoint["auxiliary_head"])
         agent.updates = checkpoint.get("updates", 0)
         agent.online.eval()
         return agent

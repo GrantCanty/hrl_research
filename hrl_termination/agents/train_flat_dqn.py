@@ -5,7 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Tuple
 
-from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN, Transition
+from hrl_termination.agents.goal_conditioned_dqn import (
+    GoalConditionedDQN,
+    Transition,
+    valid_action_mask,
+)
 from hrl_termination.agents.shaping import (
     ActionDistanceOracle,
     STEP_PENALTY,
@@ -116,11 +120,12 @@ def train_flat_dqn(
             )
             done = terminated or truncated
             agent.add(Transition(
-                agent.encode(state, current_goal),
-                action,
-                shaped_reward,
-                agent.encode(next_state, next_goal),
-                done,
+                state=agent.encode(state, current_goal),
+                action=action,
+                reward=shaped_reward,
+                next_state=agent.encode(next_state, next_goal),
+                done=done,
+                next_valid_action_mask=valid_action_mask(next_state),
             ))
             loss = agent.update()
             if loss is not None:

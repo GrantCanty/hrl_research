@@ -18,13 +18,14 @@ def main() -> None:
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="open")
     parser.add_argument("--max_steps", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--learning_rate", type=float, default=1e-4)
     parser.add_argument("--device", default="cpu", help="PyTorch device, e.g. cuda:0")
     parser.add_argument("--checkpoint", default="checkpoints/navigation_dqn.pt")
     parser.add_argument("--auxiliary_oracle_loss_weight", type=float, default=0.0)
     parser.add_argument("--min_epsilon", type=float, default=0.30)
     parser.add_argument("--replay_capacity", type=int, default=250_000)
     parser.add_argument("--replay_warmup", type=int, default=5_000)
-    parser.add_argument("--successful_replay_fraction", type=float, default=0.25)
+    parser.add_argument("--successful_replay_fraction", type=float, default=0.0)
     parser.add_argument("--train_frequency", type=int, default=4)
     parser.add_argument("--target_update_interval", type=int, default=2_000)
     parser.add_argument("--evaluation_interval", type=int, default=500)
@@ -68,6 +69,7 @@ def main() -> None:
         layout=args.layout,
         max_steps=args.max_steps, seed=args.seed, checkpoint_path=args.checkpoint,
         device=args.device,
+        learning_rate=args.learning_rate,
         auxiliary_oracle_loss_weight=args.auxiliary_oracle_loss_weight,
         min_epsilon=args.min_epsilon,
         replay_capacity=args.replay_capacity,

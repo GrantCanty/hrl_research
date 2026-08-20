@@ -11,6 +11,7 @@ from hrl_termination.agents.goal_conditioned_dqn import (
     NAVIGATION_ACTIONS,
     GoalConditionedDQN,
     Transition,
+    valid_action_mask,
 )
 from hrl_termination.agents.navigation_evaluation import evaluate_navigation_policy
 from hrl_termination.agents.shaping import (
@@ -34,11 +35,11 @@ def train_navigation_dqn(
     layout: str = "open", max_steps: int = 100, seed: int = 42,
     feature_strategy: str = "none", reward_shaping_strategy: str = "manhattan",
     decay_fraction: float = 0.7,
-    hidden_dim: int = 128, learning_rate: float = 1e-3,
+    hidden_dim: int = 128, learning_rate: float = 1e-4,
     auxiliary_oracle_loss_weight: float = 0.0,
     min_epsilon: float = 0.30,
     replay_capacity: int = 250_000, replay_warmup: int = 5_000,
-    successful_replay_fraction: float = 0.25,
+    successful_replay_fraction: float = 0.0,
     train_frequency: int = 4, target_update_interval: int = 2_000,
     checkpoint_path: str | Path, device: str | None = None,
     progress: Callable[[int, float, dict[str, float | int | None]], None] | None = None,
@@ -158,12 +159,13 @@ def train_navigation_dqn(
             encoded_state = agent.encode(state, target)
             encoded_next_state = agent.encode(next_state, target)
             transition = Transition(
-                encoded_state,
-                action,
-                shaped_reward,
-                encoded_next_state,
-                terminal,
-                optimal_action_mask,
+                state=encoded_state,
+                action=action,
+                reward=shaped_reward,
+                next_state=encoded_next_state,
+                done=terminal,
+                optimal_action_mask=optimal_action_mask,
+                next_valid_action_mask=valid_action_mask(next_state),
             )
             transition_signature = (
                 encoded_state.tobytes(),
