@@ -54,6 +54,9 @@ class PrimitiveDQNConfig:
     learning_rate: float
     hidden_dim: int
     decay_fraction: float
+    evaluation_interval: int
+    evaluation_episodes: int
+    evaluation_seed: int
     checkpoint_path: str
 
     @property
@@ -80,7 +83,16 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         loss_text = f"{loss:.6f}" if loss is not None else "N/A"
         print(
             f"[{config.name}] episode {episode:5d}/{config.episodes} | "
-            f"recent success {success:.1%} | epsilon {epsilon:.2f} | loss {loss_text}",
+            f"recent success {success:.1%} | epsilon {epsilon:.2f} | "
+            f"mean loss {loss_text}",
+            flush=True,
+        )
+
+    def evaluation_progress(episode: int, success: float, is_best: bool) -> None:
+        saved = " | saved new best" if is_best else ""
+        print(
+            f"[{config.name}] greedy evaluation at episode {episode:5d} | "
+            f"epsilon 0.00 | validation success {success:.1%}{saved}",
             flush=True,
         )
 
@@ -96,9 +108,13 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         decay_fraction=config.decay_fraction,
         hidden_dim=config.hidden_dim,
         learning_rate=config.learning_rate,
+        evaluation_interval=config.evaluation_interval,
+        evaluation_episodes=config.evaluation_episodes,
+        evaluation_seed=config.evaluation_seed,
         checkpoint_path=config.checkpoint_path,
         device=device,
         progress=progress,
+        evaluation_progress=evaluation_progress,
         checkpoint_metadata={
             "training_role": "static_goal_conditioned_primitive_navigation",
             "primitive_dqn_config": config_dict,
@@ -140,6 +156,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--learning_rate", type=float, default=5e-4)
     parser.add_argument("--hidden_dim", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--decay_fraction", type=float, default=0.7)
+    parser.add_argument("--evaluation_interval", type=int, default=500)
+    parser.add_argument("--evaluation_episodes", type=int, default=100)
+    parser.add_argument(
+        "--evaluation_seed", type=int, default=100_000,
+        help="First fixed validation seed used by every greedy evaluation.",
+    )
     parser.add_argument("--checkpoint_dir", default="checkpoints/primitive_dqns")
     parser.add_argument("--output_results", default="results/primitive_dqn_results.json")
     parser.add_argument(
@@ -173,6 +195,9 @@ def main() -> None:
             learning_rate=args.learning_rate,
             hidden_dim=args.hidden_dim,
             decay_fraction=args.decay_fraction,
+            evaluation_interval=args.evaluation_interval,
+            evaluation_episodes=args.evaluation_episodes,
+            evaluation_seed=args.evaluation_seed,
             checkpoint_path=str(
                 Path(args.checkpoint_dir)
                 / (
@@ -223,6 +248,10 @@ def main() -> None:
         print(f"  {index}: features={feature_strategy}, reward={reward_shaping_strategy}{selected}")
     print(f"Episodes per model: {episodes}")
     print(f"Network: h{args.hidden_dim}, lr={args.learning_rate:g}, decay={args.decay_fraction:g}")
+    print(
+        f"Greedy evaluation: {args.evaluation_episodes} validation episodes every "
+        f"{args.evaluation_interval} training episodes"
+    )
     print(f"Parallel workers: {workers} ({args.workers_per_gpu} per requested GPU)")
     print(f"Requested GPUs: {', '.join(devices)}")
     print(f"Checkpoint directory: {args.checkpoint_dir}")

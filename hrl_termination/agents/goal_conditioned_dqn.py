@@ -144,7 +144,10 @@ class GoalConditionedDQN:
         return np.asarray(features, dtype=np.float32)
 
     def act(self, state: Dict, target_goal: str, epsilon: float = 0.0) -> int:
-        if self.rng.random() < epsilon:
+        # A greedy evaluation must not advance the training RNG.  Otherwise,
+        # merely enabling periodic evaluation changes subsequent exploration
+        # actions and replay-buffer samples.
+        if epsilon > 0.0 and self.rng.random() < epsilon:
             return self.rng.choice(NAVIGATION_ACTIONS)
         encoded = torch.from_numpy(self.encode(state, target_goal)).to(self.device).unsqueeze(0)
         with torch.no_grad():

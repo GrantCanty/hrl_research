@@ -20,6 +20,9 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cpu", help="PyTorch device, e.g. cuda:0")
     parser.add_argument("--checkpoint", default="checkpoints/navigation_dqn.pt")
+    parser.add_argument("--evaluation_interval", type=int, default=500)
+    parser.add_argument("--evaluation_episodes", type=int, default=100)
+    parser.add_argument("--evaluation_seed", type=int, default=100_000)
     args = parser.parse_args()
     def _format_loss(l: float | None) -> str:
         return f"{l:.6f}" if l is not None else "N/A"
@@ -29,11 +32,19 @@ def main() -> None:
         layout=args.layout,
         max_steps=args.max_steps, seed=args.seed, checkpoint_path=args.checkpoint,
         device=args.device,
+        evaluation_interval=args.evaluation_interval,
+        evaluation_episodes=args.evaluation_episodes,
+        evaluation_seed=args.evaluation_seed,
         progress=lambda ep, success, loss: print(
-            f"[Navigation DQN] episode {ep:4d} | recent success {success:.1%} | loss {_format_loss(loss)}"
+            f"[Navigation DQN] episode {ep:4d} | recent success {success:.1%} | "
+            f"mean loss {_format_loss(loss)}"
+        ),
+        evaluation_progress=lambda ep, success, is_best: print(
+            f"[Navigation DQN] greedy evaluation at episode {ep:4d} | "
+            f"success {success:.1%}" + (" | saved new best" if is_best else "")
         ),
     )
-    print(f"[Navigation DQN] Saved learned policy to {args.checkpoint}")
+    print(f"[Navigation DQN] Saved best greedy policy to {args.checkpoint}")
 
 
 if __name__ == "__main__":

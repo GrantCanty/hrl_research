@@ -180,8 +180,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoints", nargs="+", required=True)
     parser.add_argument("--episodes", type=int, default=1_000)
     parser.add_argument(
-        "--seed", type=int, default=100_000,
-        help="First held-out episode seed; default avoids the 42+ training sequence.",
+        "--seed", type=int, default=200_000,
+        help=(
+            "First held-out test seed; the default differs from both the 42+ "
+            "training sequence and the 100000+ checkpoint-selection sequence."
+        ),
     )
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--num_keys", type=int, default=4)
