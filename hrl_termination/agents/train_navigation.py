@@ -5,7 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
-from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN, Transition
+import numpy as np
+
+from hrl_termination.agents.goal_conditioned_dqn import (
+    NAVIGATION_ACTIONS,
+    GoalConditionedDQN,
+    Transition,
+)
 from hrl_termination.agents.navigation_evaluation import evaluate_navigation_policy
 from hrl_termination.agents.shaping import (
     ActionDistanceOracle,
@@ -29,8 +35,9 @@ def train_navigation_dqn(
     feature_strategy: str = "none", reward_shaping_strategy: str = "manhattan",
     decay_fraction: float = 0.7,
     hidden_dim: int = 128, learning_rate: float = 1e-3,
+    auxiliary_oracle_loss_weight: float = 0.0,
     checkpoint_path: str | Path, device: str | None = None,
-    progress: Callable[[int, float, float | None], None] | None = None,
+    progress: Callable[[int, float, dict[str, float | int | None]], None] | None = None,
     evaluation_interval: int = 500, evaluation_episodes: int = 100,
     evaluation_seed: int = 100_000,
     evaluation_progress: Callable[[int, dict[str, object], bool], None] | None = None,
@@ -39,6 +46,13 @@ def train_navigation_dqn(
     """Train on stationary, randomly sampled subgoals with progress shaping."""
     if evaluation_interval <= 0:
         raise ValueError("evaluation_interval must be positive")
+    if (
+        auxiliary_oracle_loss_weight > 0.0
+        and reward_shaping_strategy != "bfs_action_oracle"
+    ):
+        raise ValueError(
+            "The auxiliary oracle-action loss requires bfs_action_oracle shaping."
+        )
     env = DynamicGoalEnv(
         grid_size=grid_size, num_keys=num_keys, layout=layout,
         max_steps=max_steps,
@@ -48,6 +62,7 @@ def train_navigation_dqn(
         env.goal_colors, grid_size, hidden_dim=hidden_dim,
         learning_rate=learning_rate, seed=seed, device=device,
         feature_strategy=feature_strategy,
+        auxiliary_oracle_loss_weight=auxiliary_oracle_loss_weight,
     )
     recent_success: list[float] = []
     metrics_history: list[dict[str, float | int | None]] = []
@@ -57,9 +72,15 @@ def train_navigation_dqn(
     total_steps = 0
     last_update_loss: float | None = None
     total_loss = 0.0
+    total_td_loss = 0.0
+    total_auxiliary_loss = 0.0
     total_loss_updates = 0
+    total_auxiliary_updates = 0
     reporting_loss = 0.0
+    reporting_td_loss = 0.0
+    reporting_auxiliary_loss = 0.0
     reporting_loss_updates = 0
+    reporting_auxiliary_updates = 0
     evaluation_history: list[dict[str, object]] = []
     best_evaluation_success = -1.0
     best_evaluation_episode = 0
@@ -92,6 +113,12 @@ def train_navigation_dqn(
                 )
             )
             epsilon = max(0.05, 1.0 - episode / (episodes * decay_fraction))
+            optimal_action_mask = None
+            if auxiliary_oracle_loss_weight > 0.0 and action_oracle is not None:
+                optimal_actions = action_oracle.optimal_actions(state)
+                if optimal_actions:
+                    optimal_action_mask = np.zeros(len(NAVIGATION_ACTIONS), dtype=bool)
+                    optimal_action_mask[list(optimal_actions)] = True
             action = agent.act(state, target, epsilon=epsilon)
             _, reward, terminated, truncated, _ = env.step(action)
             next_state = env.get_grid_state()
@@ -110,7 +137,14 @@ def train_navigation_dqn(
                 + invalid_action_penalty(action, state, next_state)
             )
             terminal = success or truncated
-            agent.add(Transition(agent.encode(state, target), action, shaped_reward, agent.encode(next_state, target), terminal))
+            agent.add(Transition(
+                agent.encode(state, target),
+                action,
+                shaped_reward,
+                agent.encode(next_state, target),
+                terminal,
+                optimal_action_mask,
+            ))
             loss = agent.update()
             if loss is not None:
                 last_update_loss = loss
@@ -118,6 +152,15 @@ def train_navigation_dqn(
                 total_loss_updates += 1
                 reporting_loss += loss
                 reporting_loss_updates += 1
+                td_loss = float(agent.last_update_metrics["td_loss"])
+                total_td_loss += td_loss
+                reporting_td_loss += td_loss
+                auxiliary_loss = agent.last_update_metrics["auxiliary_loss"]
+                if auxiliary_loss is not None:
+                    total_auxiliary_loss += float(auxiliary_loss)
+                    total_auxiliary_updates += 1
+                    reporting_auxiliary_loss += float(auxiliary_loss)
+                    reporting_auxiliary_updates += 1
             if agent.updates and agent.updates % 250 == 0:
                 agent.sync_target()
             episode_return += shaped_reward
@@ -140,17 +183,37 @@ def train_navigation_dqn(
                 reporting_loss / reporting_loss_updates
                 if reporting_loss_updates else None
             )
+            loss_report: dict[str, float | int | None] = {
+                "mean_total_loss": mean_reporting_loss,
+                "mean_td_loss": (
+                    reporting_td_loss / reporting_loss_updates
+                    if reporting_loss_updates else None
+                ),
+                "mean_auxiliary_loss": (
+                    reporting_auxiliary_loss / reporting_auxiliary_updates
+                    if reporting_auxiliary_updates else None
+                ),
+                "mean_weighted_auxiliary_loss": (
+                    auxiliary_oracle_loss_weight
+                    * reporting_auxiliary_loss / reporting_auxiliary_updates
+                    if reporting_auxiliary_updates else None
+                ),
+                "loss_updates": reporting_loss_updates,
+                "auxiliary_updates": reporting_auxiliary_updates,
+            }
             metrics_history.append({
                 "episode": episode + 1,
                 "recent_success_rate": recent_success_rate,
                 "last_loss": last_update_loss,
-                "mean_loss": mean_reporting_loss,
-                "loss_updates": reporting_loss_updates,
+                **loss_report,
             })
             if progress:
-                progress(episode + 1, recent_success_rate, mean_reporting_loss)
+                progress(episode + 1, recent_success_rate, loss_report)
             reporting_loss = 0.0
+            reporting_td_loss = 0.0
+            reporting_auxiliary_loss = 0.0
             reporting_loss_updates = 0
+            reporting_auxiliary_updates = 0
 
         should_evaluate = (
             (episode + 1) % evaluation_interval == 0
@@ -200,7 +263,21 @@ def train_navigation_dqn(
         "final_recent_success_rate": sum(recent_success) / len(recent_success) if recent_success else 0.0,
         "last_loss": last_update_loss,
         "mean_loss": total_loss / total_loss_updates if total_loss_updates else None,
+        "mean_td_loss": (
+            total_td_loss / total_loss_updates if total_loss_updates else None
+        ),
+        "mean_auxiliary_loss": (
+            total_auxiliary_loss / total_auxiliary_updates
+            if total_auxiliary_updates else None
+        ),
+        "mean_weighted_auxiliary_loss": (
+            auxiliary_oracle_loss_weight
+            * total_auxiliary_loss / total_auxiliary_updates
+            if total_auxiliary_updates else None
+        ),
         "loss_updates": total_loss_updates,
+        "auxiliary_updates": total_auxiliary_updates,
+        "auxiliary_oracle_loss_weight": auxiliary_oracle_loss_weight,
         "updates": agent.updates,
         "history": metrics_history,
         "evaluation_history": evaluation_history,

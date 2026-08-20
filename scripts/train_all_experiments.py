@@ -124,8 +124,13 @@ def _run_single_job(config_dict: Dict[str, Any], device: str) -> Dict[str, Any]:
     config = ExperimentConfig(**config_dict)
     start_time = time.time()
 
-    def _progress(ep: int, recent_success: float, loss: float | None) -> None:
-        loss_str = f"{loss:.6f}" if loss is not None else "N/A"
+    def _progress(
+        ep: int,
+        recent_success: float,
+        loss: float | dict[str, float | int | None] | None,
+    ) -> None:
+        mean_loss = loss["mean_total_loss"] if isinstance(loss, dict) else loss
+        loss_str = f"{mean_loss:.6f}" if mean_loss is not None else "N/A"
         eps = max(0.05, 1.0 - (ep - 1) / (config.episodes * config.decay_fraction))
         print(
             f"[{config.name}] episode {ep:5d}/{config.episodes} | "

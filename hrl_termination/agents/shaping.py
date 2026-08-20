@@ -154,6 +154,41 @@ class ActionDistanceOracle:
         x, y = state["agent_pos"]
         return self._distances.get((x, y, int(state["agent_dir"])))
 
+    def optimal_actions(self, state: Dict) -> Optional[Tuple[int, ...]]:
+        """Return every primitive action that reduces exact distance by one.
+
+        Multiple actions can be equally optimal, particularly when either
+        turn begins a shortest route.  ``None`` means the oracle cannot label
+        the state, such as while the agent carries a wrong key.
+        """
+        current_distance = self.distance(state)
+        if current_distance is None:
+            return None
+        if current_distance == 0:
+            return ()
+
+        x, y = state["agent_pos"]
+        direction = int(state["agent_dir"])
+        optimal: list[int] = []
+        candidates = (
+            (0, (x, y, (direction - 1) % 4)),  # left
+            (1, (x, y, (direction + 1) % 4)),  # right
+        )
+        for action, successor in candidates:
+            if self._distances.get(successor) == current_distance - 1:
+                optimal.append(action)
+
+        dx, dy = _DIRECTION_VECTORS[direction]
+        forward = (x + dx, y + dy, direction)
+        if self._distances.get(forward) == current_distance - 1:
+            optimal.append(2)
+
+        # Distance one is precisely an adjacent, target-facing state; pickup
+        # is the final optimal primitive action.
+        if current_distance == 1:
+            optimal.append(3)
+        return tuple(optimal)
+
 
 def invalid_action_penalty(action: int, state: Dict, next_state: Dict) -> float:
     """Return a penalty for a collision or unusable pick-up/drop action.

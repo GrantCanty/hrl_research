@@ -54,6 +54,7 @@ class Transition:
     reward: float
     next_state: np.ndarray
     done: bool
+    optimal_action_mask: np.ndarray | None = None
 
 
 class GoalConditionedDQN:
@@ -63,10 +64,14 @@ class GoalConditionedDQN:
         self, goal_names: Iterable[str], grid_size: int, *, hidden_dim: int = 128,
         learning_rate: float = 1e-3, gamma: float = 0.99, seed: int = 0,
         device: str | None = None, feature_strategy: str = "none",
+        auxiliary_oracle_loss_weight: float = 0.0,
     ):
         self.goal_names = list(goal_names)
         self.grid_size = grid_size
         self.gamma = gamma
+        if auxiliary_oracle_loss_weight < 0.0:
+            raise ValueError("auxiliary_oracle_loss_weight must be non-negative")
+        self.auxiliary_oracle_loss_weight = auxiliary_oracle_loss_weight
         if feature_strategy not in FEATURE_STRATEGIES:
             raise ValueError(
                 f"Unknown feature strategy: {feature_strategy}. "
@@ -104,6 +109,7 @@ class GoalConditionedDQN:
         self.optimizer = torch.optim.Adam(self.online.parameters(), lr=learning_rate)
         self.replay: Deque[Transition] = deque(maxlen=50_000)
         self.updates = 0
+        self.last_update_metrics: Dict[str, float | int | None] = {}
         # Populated by the training helpers.  Keeping this on the agent makes
         # the training result available to experiment launchers without
         # changing their established return type.
@@ -166,17 +172,54 @@ class GoalConditionedDQN:
         rewards = torch.as_tensor([item.reward for item in batch], dtype=torch.float32, device=self.device)
         next_states = torch.as_tensor(np.stack([item.next_state for item in batch]), device=self.device)
         dones = torch.as_tensor([item.done for item in batch], dtype=torch.float32, device=self.device)
-        q_values = self.online(states).gather(1, actions).squeeze(1)
+        all_q_values = self.online(states)
+        q_values = all_q_values.gather(1, actions).squeeze(1)
         with torch.no_grad():
             next_actions = self.online(next_states).argmax(dim=1, keepdim=True)
             next_q = self.target(next_states).gather(1, next_actions).squeeze(1)
             target = rewards + self.gamma * (1.0 - dones) * next_q
-        loss = F.smooth_l1_loss(q_values, target)
+        td_loss = F.smooth_l1_loss(q_values, target)
+        auxiliary_loss: torch.Tensor | None = None
+        auxiliary_examples = 0
+        if self.auxiliary_oracle_loss_weight > 0.0:
+            masks = torch.as_tensor(
+                np.stack([
+                    item.optimal_action_mask
+                    if item.optimal_action_mask is not None
+                    else np.zeros(len(NAVIGATION_ACTIONS), dtype=bool)
+                    for item in batch
+                ]),
+                dtype=torch.bool,
+                device=self.device,
+            )
+            labelled = masks.any(dim=1)
+            auxiliary_examples = int(labelled.sum().item())
+            if auxiliary_examples:
+                # Negative log probability assigned to the complete set of
+                # optimal actions.  This does not arbitrarily penalise one of
+                # two equally short turns.
+                log_probabilities = F.log_softmax(all_q_values[labelled], dim=1)
+                optimal_log_mass = torch.logsumexp(
+                    log_probabilities.masked_fill(~masks[labelled], float("-inf")),
+                    dim=1,
+                )
+                auxiliary_loss = -optimal_log_mass.mean()
+        loss = td_loss
+        if auxiliary_loss is not None:
+            loss = loss + self.auxiliary_oracle_loss_weight * auxiliary_loss
         self.optimizer.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.online.parameters(), 10.0)
         self.optimizer.step()
         self.updates += 1
+        self.last_update_metrics = {
+            "total_loss": float(loss.item()),
+            "td_loss": float(td_loss.item()),
+            "auxiliary_loss": (
+                float(auxiliary_loss.item()) if auxiliary_loss is not None else None
+            ),
+            "auxiliary_examples": auxiliary_examples,
+        }
         return float(loss.item())
 
     def sync_target(self) -> None:
@@ -194,6 +237,7 @@ class GoalConditionedDQN:
             "target": self.target.state_dict(), "updates": self.updates,
             "action_count": len(NAVIGATION_ACTIONS),
             "feature_strategy": self.feature_strategy,
+            "auxiliary_oracle_loss_weight": self.auxiliary_oracle_loss_weight,
             "state_encoding_version": STATE_ENCODING_VERSION,
         }
         if metadata is not None:
@@ -235,6 +279,9 @@ class GoalConditionedDQN:
         agent = cls(
             checkpoint["goal_names"], checkpoint["grid_size"], hidden_dim=hidden_dim,
             device=device, feature_strategy=feature_strategy,
+            auxiliary_oracle_loss_weight=checkpoint.get(
+                "auxiliary_oracle_loss_weight", 0.0
+            ),
         )
         agent.online.load_state_dict(checkpoint["online"])
         agent.target.load_state_dict(checkpoint.get("target", checkpoint["online"]))

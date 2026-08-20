@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Train six static primitive DQNs used by learned NavigateTo options.
+"""Train static primitive DQNs used by learned NavigateTo options.
 
 Each model learns primitive actions conditioned on a fixed target colour:
 ``Q(state, target_colour, action)``.  A single checkpoint therefore supports
-all four ``NavigateTo(colour)`` options.  The six checkpoints differ in their
-doorway input features and target-distance reward shaping.
+all four ``NavigateTo(colour)`` options.  The checkpoints differ in their
+doorway inputs, reward shaping, and optional oracle-action auxiliary loss.
 
 By default this launcher runs two jobs on each of GPUs 0 and 1:
 
@@ -31,12 +31,14 @@ from hrl_termination.agents.train_navigation import train_navigation_dqn
 
 
 EXPERIMENTS = (
-    ("none", "manhattan"),
-    ("none", "bfs_action_oracle"),
-    ("doors_all4", "manhattan"),
-    ("doors_all4", "bfs_action_oracle"),
-    ("doors_correct", "manhattan"),
-    ("doors_correct", "bfs_action_oracle"),
+    ("none", "manhattan", 0.0),
+    ("none", "bfs_action_oracle", 0.0),
+    ("doors_all4", "manhattan", 0.0),
+    ("doors_all4", "bfs_action_oracle", 0.0),
+    ("doors_correct", "manhattan", 0.0),
+    # Indices 5 and 6 form the controlled BFS auxiliary-loss comparison.
+    ("doors_correct", "bfs_action_oracle", 0.0),
+    ("doors_correct", "bfs_action_oracle", 0.1),
 )
 
 
@@ -54,6 +56,7 @@ class PrimitiveDQNConfig:
     learning_rate: float
     hidden_dim: int
     decay_fraction: float
+    auxiliary_oracle_loss_weight: float
     evaluation_interval: int
     evaluation_episodes: int
     evaluation_seed: int
@@ -71,20 +74,30 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
 
     print(
         f"--> Starting primitive DQN [index {config.index}] "
-        f"features={config.feature_strategy}, reward={config.reward_shaping_strategy} on {device}",
+        f"features={config.feature_strategy}, reward={config.reward_shaping_strategy}, "
+        f"aux_oracle_weight={config.auxiliary_oracle_loss_weight:g} on {device}",
         flush=True,
     )
 
-    def progress(episode: int, success: float, loss: float | None) -> None:
+    def progress(
+        episode: int,
+        success: float,
+        losses: dict[str, float | int | None],
+    ) -> None:
         epsilon = max(
             0.05,
             1.0 - (episode - 1) / (config.episodes * config.decay_fraction),
         )
-        loss_text = f"{loss:.6f}" if loss is not None else "N/A"
+        def format_loss(value: float | int | None) -> str:
+            return f"{float(value):.6f}" if value is not None else "N/A"
+
         print(
             f"[{config.name}] episode {episode:5d}/{config.episodes} | "
             f"recent success {success:.1%} | epsilon {epsilon:.2f} | "
-            f"mean loss {loss_text}",
+            f"mean total loss {format_loss(losses['mean_total_loss'])} | "
+            f"TD {format_loss(losses['mean_td_loss'])} | "
+            f"aux raw {format_loss(losses['mean_auxiliary_loss'])} | "
+            f"aux weighted {format_loss(losses['mean_weighted_auxiliary_loss'])}",
             flush=True,
         )
 
@@ -153,6 +166,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         decay_fraction=config.decay_fraction,
         hidden_dim=config.hidden_dim,
         learning_rate=config.learning_rate,
+        auxiliary_oracle_loss_weight=config.auxiliary_oracle_loss_weight,
         evaluation_interval=config.evaluation_interval,
         evaluation_episodes=config.evaluation_episodes,
         evaluation_seed=config.evaluation_seed,
@@ -170,7 +184,8 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
     elapsed_seconds = round(time.time() - started_at, 2)
     print(
         f"<-- Completed primitive DQN [index {config.index}] "
-        f"features={config.feature_strategy}, reward={config.reward_shaping_strategy} "
+        f"features={config.feature_strategy}, reward={config.reward_shaping_strategy}, "
+        f"aux_oracle_weight={config.auxiliary_oracle_loss_weight:g} "
         f"in {elapsed_seconds:.1f}s",
         flush=True,
     )
@@ -179,6 +194,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         "name": config.name,
         "feature_strategy": config.feature_strategy,
         "reward_shaping_strategy": config.reward_shaping_strategy,
+        "auxiliary_oracle_loss_weight": config.auxiliary_oracle_loss_weight,
         "device": device,
         "config": config_dict,
         "metrics": agent.training_metrics,
@@ -214,7 +230,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Comma-separated condition index numbers to run, e.g. 1,5. "
-            "Omit to run all six conditions."
+            "Use --indices 5,6 for the controlled BFS auxiliary-loss comparison."
         ),
     )
     parser.add_argument("--dry_run", action="store_true", help="Train each model for 10 episodes.")
@@ -240,18 +256,24 @@ def main() -> None:
             learning_rate=args.learning_rate,
             hidden_dim=args.hidden_dim,
             decay_fraction=args.decay_fraction,
+            auxiliary_oracle_loss_weight=auxiliary_oracle_loss_weight,
             evaluation_interval=args.evaluation_interval,
             evaluation_episodes=args.evaluation_episodes,
             evaluation_seed=args.evaluation_seed,
             checkpoint_path=str(
                 Path(args.checkpoint_dir)
                 / (
-                    f"primitive_{feature_strategy}_reward_{reward_shaping_strategy}_"
+                    f"primitive_{feature_strategy}_reward_{reward_shaping_strategy}"
+                    f"{'_auxoracle' + format(auxiliary_oracle_loss_weight, 'g') if auxiliary_oracle_loss_weight else ''}_"
                     f"lr{lr_label}_h{args.hidden_dim}_{decay_label}.pt"
                 )
             ),
         )
-        for index, (feature_strategy, reward_shaping_strategy) in enumerate(EXPERIMENTS)
+        for index, (
+            feature_strategy,
+            reward_shaping_strategy,
+            auxiliary_oracle_loss_weight,
+        ) in enumerate(EXPERIMENTS)
     ]
     if args.indices is not None:
         try:
@@ -288,9 +310,16 @@ def main() -> None:
     print("=" * 80)
     print("Training static goal-conditioned primitive DQNs")
     print("Feature/reward conditions:")
-    for index, (feature_strategy, reward_shaping_strategy) in enumerate(EXPERIMENTS):
+    for index, (
+        feature_strategy,
+        reward_shaping_strategy,
+        auxiliary_oracle_loss_weight,
+    ) in enumerate(EXPERIMENTS):
         selected = " [selected]" if any(config.index == index for config in configs) else ""
-        print(f"  {index}: features={feature_strategy}, reward={reward_shaping_strategy}{selected}")
+        print(
+            f"  {index}: features={feature_strategy}, reward={reward_shaping_strategy}, "
+            f"aux_oracle_weight={auxiliary_oracle_loss_weight:g}{selected}"
+        )
     print(f"Episodes per model: {episodes}")
     print(f"Network: h{args.hidden_dim}, lr={args.learning_rate:g}, decay={args.decay_fraction:g}")
     print(

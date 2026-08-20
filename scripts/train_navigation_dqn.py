@@ -20,12 +20,26 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cpu", help="PyTorch device, e.g. cuda:0")
     parser.add_argument("--checkpoint", default="checkpoints/navigation_dqn.pt")
+    parser.add_argument("--auxiliary_oracle_loss_weight", type=float, default=0.0)
     parser.add_argument("--evaluation_interval", type=int, default=500)
     parser.add_argument("--evaluation_episodes", type=int, default=100)
     parser.add_argument("--evaluation_seed", type=int, default=100_000)
     args = parser.parse_args()
-    def _format_loss(l: float | None) -> str:
+    def _format_loss(l: float | int | None) -> str:
         return f"{l:.6f}" if l is not None else "N/A"
+
+    def progress(
+        episode: int,
+        success: float,
+        losses: dict[str, float | int | None],
+    ) -> None:
+        print(
+            f"[Navigation DQN] episode {episode:4d} | recent success {success:.1%} | "
+            f"total {_format_loss(losses['mean_total_loss'])} | "
+            f"TD {_format_loss(losses['mean_td_loss'])} | "
+            f"aux raw {_format_loss(losses['mean_auxiliary_loss'])} | "
+            f"aux weighted {_format_loss(losses['mean_weighted_auxiliary_loss'])}"
+        )
 
     def evaluation_progress(
         episode: int, evaluation: dict[str, object], is_best: bool
@@ -48,13 +62,11 @@ def main() -> None:
         layout=args.layout,
         max_steps=args.max_steps, seed=args.seed, checkpoint_path=args.checkpoint,
         device=args.device,
+        auxiliary_oracle_loss_weight=args.auxiliary_oracle_loss_weight,
         evaluation_interval=args.evaluation_interval,
         evaluation_episodes=args.evaluation_episodes,
         evaluation_seed=args.evaluation_seed,
-        progress=lambda ep, success, loss: print(
-            f"[Navigation DQN] episode {ep:4d} | recent success {success:.1%} | "
-            f"mean loss {_format_loss(loss)}"
-        ),
+        progress=progress,
         evaluation_progress=evaluation_progress,
     )
     print(f"[Navigation DQN] Saved best greedy policy to {args.checkpoint}")
