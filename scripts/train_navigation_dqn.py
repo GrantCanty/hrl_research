@@ -58,9 +58,15 @@ def main() -> None:
             if metrics["success_rate"] is not None else f"{name}=N/A"
             for name, metrics in by_relation.items()
         )
+        saved_labels = []
+        if is_best:
+            saved_labels.append("saved best success-ranked")
+        if evaluation.get("is_best_oracle"):
+            saved_labels.append("saved best oracle")
+        saved = f" | {', '.join(saved_labels)}" if saved_labels else ""
         print(
             f"[Navigation DQN] greedy evaluation at episode {episode:4d} | "
-            f"success {success:.1%}" + (" | saved new best" if is_best else "")
+            f"success {success:.1%}{saved}"
         )
         print(f"    {relation_text}")
 

@@ -30,6 +30,36 @@ def _last_checkpoint_path(checkpoint_path: str | Path) -> Path:
     return path.with_name(f"{path.stem}.last{path.suffix}")
 
 
+def _best_oracle_checkpoint_path(checkpoint_path: str | Path) -> Path:
+    path = Path(checkpoint_path)
+    return path.with_name(f"{path.stem}.best_oracle{path.suffix}")
+
+
+def _evaluation_scores(
+    evaluation: dict[str, object],
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Return primary and diagnostic checkpoint-selection scores.
+
+    The deployable checkpoint prioritises task success, then uses oracle
+    agreement and path length only to resolve ties.  A separate diagnostic
+    checkpoint prioritises oracle agreement.
+    """
+    success = float(evaluation["success_rate"])
+    diagnostics = evaluation["diagnostics"]
+    oracle_value = diagnostics["oracle_action_agreement_rate"]
+    oracle_agreement = (
+        float(oracle_value) if oracle_value is not None else float("-inf")
+    )
+    steps_value = evaluation["mean_steps_on_success"]
+    negative_success_steps = (
+        -float(steps_value) if steps_value is not None else float("-inf")
+    )
+    return (
+        (success, oracle_agreement, negative_success_steps),
+        (oracle_agreement, success, negative_success_steps),
+    )
+
+
 def train_navigation_dqn(
     *, grid_size: int = 8, num_keys: int = 4, episodes: int = 2_000,
     layout: str = "open", max_steps: int = 100, seed: int = 42,
@@ -99,8 +129,15 @@ def train_navigation_dqn(
     accepted_transitions = 0
     duplicate_transitions_skipped = 0
     evaluation_history: list[dict[str, object]] = []
+    best_selection_score = (float("-inf"),) * 3
+    best_oracle_selection_score = (float("-inf"),) * 3
     best_evaluation_success = -1.0
+    best_evaluation_oracle_agreement: float | None = None
+    best_evaluation_mean_steps_on_success: float | None = None
     best_evaluation_episode = 0
+    best_oracle_agreement = -1.0
+    best_oracle_evaluation_success = -1.0
+    best_oracle_evaluation_episode = 0
     base_metadata = dict(checkpoint_metadata or {})
     base_metadata["reward_shaping_description"] = reward_shaping_description(
         reward_shaping_strategy
@@ -280,14 +317,33 @@ def train_navigation_dqn(
             )
             evaluation["training_updates"] = agent.updates
             evaluation_success = float(evaluation["success_rate"])
-            is_best = evaluation_success > best_evaluation_success
+            primary_score, oracle_score = _evaluation_scores(evaluation)
+            is_best = primary_score > best_selection_score
+            is_best_oracle = oracle_score > best_oracle_selection_score
             if is_best:
+                best_selection_score = primary_score
                 best_evaluation_success = evaluation_success
+                oracle_value = evaluation["diagnostics"][
+                    "oracle_action_agreement_rate"
+                ]
+                best_evaluation_oracle_agreement = (
+                    float(oracle_value) if oracle_value is not None else None
+                )
+                steps_value = evaluation["mean_steps_on_success"]
+                best_evaluation_mean_steps_on_success = (
+                    float(steps_value) if steps_value is not None else None
+                )
                 best_evaluation_episode = episode + 1
+            if is_best_oracle:
+                best_oracle_selection_score = oracle_score
+                best_oracle_agreement = oracle_score[0]
+                best_oracle_evaluation_success = evaluation_success
+                best_oracle_evaluation_episode = episode + 1
             evaluation_record: dict[str, object] = {
                 "training_episode": episode + 1,
                 **evaluation,
                 "is_best": is_best,
+                "is_best_oracle": is_best_oracle,
             }
             evaluation_history.append(evaluation_record)
             if is_best:
@@ -296,12 +352,30 @@ def train_navigation_dqn(
                     metadata={
                         **base_metadata,
                         "checkpoint_role": "best_greedy_evaluation",
+                        "checkpoint_selection": (
+                            "validation success, then oracle-action agreement, "
+                            "then lower mean successful steps"
+                        ),
+                        "selected_at_training_episode": episode + 1,
+                        "greedy_evaluation": evaluation_record,
+                    },
+                )
+            if is_best_oracle:
+                agent.save(
+                    _best_oracle_checkpoint_path(checkpoint_path),
+                    metadata={
+                        **base_metadata,
+                        "checkpoint_role": "best_oracle_action_agreement",
+                        "checkpoint_selection": (
+                            "oracle-action agreement, then validation success, "
+                            "then lower mean successful steps"
+                        ),
                         "selected_at_training_episode": episode + 1,
                         "greedy_evaluation": evaluation_record,
                     },
                 )
             if evaluation_progress:
-                evaluation_progress(episode + 1, evaluation, is_best)
+                evaluation_progress(episode + 1, evaluation_record, is_best)
     env.close()
     agent.training_metrics = {
         "episodes": episodes,
@@ -344,8 +418,20 @@ def train_navigation_dqn(
         "history": metrics_history,
         "evaluation_history": evaluation_history,
         "best_evaluation_success_rate": best_evaluation_success,
+        "best_evaluation_oracle_action_agreement_rate": (
+            best_evaluation_oracle_agreement
+        ),
+        "best_evaluation_mean_steps_on_success": (
+            best_evaluation_mean_steps_on_success
+        ),
         "best_evaluation_episode": best_evaluation_episode,
+        "best_oracle_action_agreement_rate": best_oracle_agreement,
+        "best_oracle_evaluation_success_rate": best_oracle_evaluation_success,
+        "best_oracle_evaluation_episode": best_oracle_evaluation_episode,
         "best_checkpoint_path": str(checkpoint_path),
+        "best_oracle_checkpoint_path": str(
+            _best_oracle_checkpoint_path(checkpoint_path)
+        ),
         "last_checkpoint_path": str(_last_checkpoint_path(checkpoint_path)),
     }
     last_metadata = {

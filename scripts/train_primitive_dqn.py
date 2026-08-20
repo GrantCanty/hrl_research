@@ -120,7 +120,12 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
             return "N/A" if value is None else f"{float(value):.1f}"
 
         success = float(evaluation["success_rate"])
-        saved = " | saved new best" if is_best else ""
+        saved_labels = []
+        if is_best:
+            saved_labels.append("saved best success-ranked")
+        if evaluation.get("is_best_oracle"):
+            saved_labels.append("saved best oracle")
+        saved = f" | {', '.join(saved_labels)}" if saved_labels else ""
         lines = [
             f"[{config.name}] greedy evaluation at episode {episode:5d} | "
             f"updates {int(evaluation['training_updates']):,} | "
