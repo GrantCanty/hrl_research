@@ -205,15 +205,11 @@ def invalid_action_penalty(action: int, state: Dict, next_state: Dict) -> float:
     return 0.0
 
 
-def progress_reward(
-    old_distance: Optional[float],
-    new_distance: Optional[float],
-    gamma: float = 1.0,
-) -> float:
-    """Turn an oracle/distance improvement into dense reward safely via PBRS."""
+def progress_reward(old_distance: Optional[float], new_distance: Optional[float]) -> float:
+    """Turn an oracle/distance improvement into dense reward safely."""
     if old_distance is None or new_distance is None:
         return 0.0
-    return PROGRESS_REWARD_SCALE * (old_distance - gamma * new_distance)
+    return PROGRESS_REWARD_SCALE * (old_distance - new_distance)
 
 
 def reward_shaping_description(strategy: str) -> str:

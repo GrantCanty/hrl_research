@@ -111,7 +111,7 @@ def train_flat_dqn(
                         next_state, next_goal, reward_shaping_strategy, grid_size
                     )
                 )
-                transition_progress_reward = progress_reward(old_distance, new_distance, gamma=agent.gamma)
+                transition_progress_reward = progress_reward(old_distance, new_distance)
             shaped_reward = (
                 float(reward)
                 + transition_progress_reward
@@ -137,7 +137,7 @@ def train_flat_dqn(
             state = next_state
             if action_oracle is not None and next_goal != current_goal:
                 action_oracle = ActionDistanceOracle(next_goal)
-            if done:
+            if terminated or truncated:
                 break
 
         recent_success.append(float(success))
