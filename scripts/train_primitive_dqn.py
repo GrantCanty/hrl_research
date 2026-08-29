@@ -283,6 +283,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint_dir", default="checkpoints/primitive_dqns")
     parser.add_argument("--output_results", default="results/primitive_dqn_results.json")
     parser.add_argument(
+        "--auxiliary_oracle_loss_weight",
+        type=float,
+        default=None,
+        help=(
+            "Override the auxiliary oracle loss weight for conditions with auxiliary loss (e.g. index 6). "
+            "Defaults to the table value (0.01 for index 6)."
+        ),
+    )
+    parser.add_argument(
         "--indices",
         default=None,
         help=(
@@ -314,7 +323,11 @@ def main() -> None:
             gamma=args.gamma,
             hidden_dim=args.hidden_dim,
             decay_fraction=args.decay_fraction,
-            auxiliary_oracle_loss_weight=auxiliary_oracle_loss_weight,
+            auxiliary_oracle_loss_weight=(
+                args.auxiliary_oracle_loss_weight
+                if (args.auxiliary_oracle_loss_weight is not None and auxiliary_oracle_loss_weight > 0.0)
+                else auxiliary_oracle_loss_weight
+            ),
             min_epsilon=args.min_epsilon,
             replay_capacity=args.replay_capacity,
             replay_warmup=args.replay_warmup,
@@ -329,7 +342,7 @@ def main() -> None:
                 Path(args.checkpoint_dir)
                 / (
                     f"primitive_{feature_strategy}_reward_{reward_shaping_strategy}"
-                    f"{'_auxoracle' + format(auxiliary_oracle_loss_weight, 'g') if auxiliary_oracle_loss_weight else ''}_"
+                    f"{'_auxoracle' + format(args.auxiliary_oracle_loss_weight if (args.auxiliary_oracle_loss_weight is not None and auxiliary_oracle_loss_weight > 0.0) else auxiliary_oracle_loss_weight, 'g') if (args.auxiliary_oracle_loss_weight if (args.auxiliary_oracle_loss_weight is not None and auxiliary_oracle_loss_weight > 0.0) else auxiliary_oracle_loss_weight) else ''}_"
                     f"lr{lr_label}_h{args.hidden_dim}_{decay_label}_"
                     f"g{args.gamma:g}_tau{args.target_update_tau:g}.pt"
                 )
