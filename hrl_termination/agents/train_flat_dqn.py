@@ -111,20 +111,19 @@ def train_flat_dqn(
                         next_state, next_goal, reward_shaping_strategy, grid_size
                     )
                 )
-                transition_progress_reward = progress_reward(old_distance, new_distance)
+                transition_progress_reward = progress_reward(old_distance, new_distance, gamma=agent.gamma)
             shaped_reward = (
                 float(reward)
                 + transition_progress_reward
                 - STEP_PENALTY
                 + invalid_action_penalty(action, state, next_state)
             )
-            done = terminated or truncated
             agent.add(Transition(
                 state=agent.encode(state, current_goal),
                 action=action,
                 reward=shaped_reward,
                 next_state=agent.encode(next_state, next_goal),
-                done=done,
+                done=success,
                 next_valid_action_mask=valid_action_mask(next_state),
             ))
             loss = agent.update()

@@ -191,7 +191,7 @@ def train_navigation_dqn(
             success = next_state.get("carrying") == target or (terminated and reward > 0)
             shaped_reward = (
                 float(reward)
-                + progress_reward(old_distance, new_distance)
+                + progress_reward(old_distance, new_distance, gamma=gamma)
                 - STEP_PENALTY
                 + invalid_action_penalty(action, state, next_state)
             )
@@ -203,7 +203,7 @@ def train_navigation_dqn(
                 action=action,
                 reward=shaped_reward,
                 next_state=encoded_next_state,
-                done=terminal,
+                done=success,
                 optimal_action_mask=optimal_action_mask,
                 next_valid_action_mask=valid_action_mask(next_state),
             )
