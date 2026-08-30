@@ -285,7 +285,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--auxiliary_oracle_loss_weight",
         type=float,
-        default=None,
+        default=0.01,
         help=(
             "Override the auxiliary oracle loss weight for conditions with auxiliary loss (e.g. index 6). "
             "Defaults to the table value (0.01 for index 6)."
