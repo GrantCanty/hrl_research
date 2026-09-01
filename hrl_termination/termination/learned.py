@@ -1,108 +1,144 @@
 """
-Strategy 5: Learned Termination Function (stub for Phase 2).
+Strategy 5: Learned Termination Function β_θ(s, o, g).
 
-β_θ(s, o, g) — a small neural network trained end-to-end via
-goal-conditioned policy gradient. This is a stub that defines the
-interface and network architecture; the training loop is deferred
-to Month 3 of the project.
-
-Reference: hrl_report.tex Section 9.2 — Strategy 5.
+A neural network trained end-to-end to output option termination probability P(terminate | s, o, g)
+balancing task performance against explicit deliberation costs.
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
-
+from typing import Any, List, Optional, Tuple
 import numpy as np
-
-try:
-    import torch
-    import torch.nn as nn
-    TORCH_AVAILABLE = True
-except ImportError:
-    TORCH_AVAILABLE = False
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
 
 from hrl_termination.options.base_option import Option
+from hrl_termination.options.meta_policy import extract_smdp_features
 from hrl_termination.termination.base_termination import TerminationStrategy
 
 
 class TerminationNetwork(nn.Module):
     """
-    Small neural network for β_θ(s, o, g).
-
-    Input: flattened state features + one-hot option encoding + one-hot goal.
-    Output: termination probability ∈ [0, 1].
-
-    Architecture: 2-layer MLP with ReLU activations.
+    Neural network for β_θ(s, o, g).
+    
+    Outputs termination logit and probability ∈ [0, 1].
     """
 
-    def __init__(self, state_dim: int, num_options: int, num_goals: int,
-                 hidden_dim: int = 64):
+    def __init__(self, input_dim: int, hidden_dim: int = 64):
         super().__init__()
-        input_dim = state_dim + num_options + num_goals
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, 1),
-            nn.Sigmoid(),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Return raw logit."""
         return self.net(x).squeeze(-1)
+
+    def probability(self, x: torch.Tensor) -> torch.Tensor:
+        """Return sigmoid probability."""
+        return torch.sigmoid(self.forward(x))
 
 
 class LearnedTermination(TerminationStrategy):
     """
     Learned termination function β_θ(s, o, g).
 
-    Phase 1 (current): Uses a random or threshold-based fallback.
-    Phase 2 (Month 3): Will be trained end-to-end.
-
     Parameters
     ----------
-    num_options : int
-        Number of available options.
-    num_goals : int
-        Number of possible goals.
-    state_dim : int
-        Dimensionality of the flattened state features.
-    option_names : list of str
-        Names of options for one-hot encoding.
-    goal_names : list of str
-        Names of goals for one-hot encoding.
-    threshold : float
-        Mismatch threshold for the fallback strategy.
+    goal_colors : list of str
+        Color names of possible goals.
+    grid_size : int
+        Grid size for feature normalization.
+    hidden_dim : int
+        Hidden dimension of MLP.
+    deliberation_cost : float
+        Switching penalty ζ.
+    lr : float
+        Learning rate.
+    device : str
+        Torch device.
     """
 
     def __init__(
         self,
-        num_options: int = 4,
-        num_goals: int = 4,
-        state_dim: int = 192,  # 8*8*3 for encoded grid
-        option_names: Optional[list] = None,
-        goal_names: Optional[list] = None,
-        threshold: float = 0.5,
+        goal_colors: List[str] = ("red", "blue", "green", "yellow"),
+        grid_size: int = 13,
+        hidden_dim: int = 64,
+        deliberation_cost: float = 2.0,
+        lr: float = 1e-3,
+        device: str = "cpu",
+        checkpoint_path: Optional[str] = None,
     ):
-        self.num_options = num_options
-        self.num_goals = num_goals
-        self.state_dim = state_dim
-        self.option_names = option_names or [f"option_{i}" for i in range(num_options)]
-        self.goal_names = goal_names or [f"goal_{i}" for i in range(num_goals)]
-        self.threshold = threshold
+        self.goal_colors = list(goal_colors)
+        self.grid_size = grid_size
+        self.deliberation_cost = deliberation_cost
+        self.device = torch.device(device)
+
+        dummy_s = extract_smdp_features({"agent_pos": (1, 1)}, self.goal_colors, self.grid_size)
+        # s_feat (len) + option_onehot (4) + in_order (1) + option_age (1) + mismatch (1)
+        self.input_dim = len(dummy_s) + len(self.goal_colors) + 3
+
+        self.network = TerminationNetwork(self.input_dim, hidden_dim).to(self.device)
+        self.optimizer = optim.Adam(self.network.parameters(), lr=lr)
         self._trained = False
 
-        # Initialise network if PyTorch is available
-        if TORCH_AVAILABLE:
-            self.network = TerminationNetwork(state_dim, num_options, num_goals)
-        else:
-            self.network = None
+        if checkpoint_path is not None:
+            self.load(checkpoint_path)
 
     @property
     def name(self) -> str:
-        status = "trained" if self._trained else "untrained"
+        status = f"cost={self.deliberation_cost:g}"
         return f"learned({status})"
+
+    def extract_features(
+        self,
+        state: dict,
+        active_option: Option,
+        current_goal: str,
+        mismatch_signal: float,
+    ) -> np.ndarray:
+        """Construct full state-option feature vector for the termination network."""
+        s_feat = extract_smdp_features(state, self.goal_colors, self.grid_size)
+        
+        # Option one-hot
+        opt_onehot = [0.0] * len(self.goal_colors)
+        target_color = getattr(active_option, "target_goal", current_goal)
+        if target_color in self.goal_colors:
+            opt_onehot[self.goal_colors.index(target_color)] = 1.0
+            
+        unfulfilled = state.get("unfulfilled_order", [current_goal])
+        is_in_order = 1.0 if target_color in unfulfilled else 0.0
+        option_age = min(1.0, float(getattr(active_option, "steps_executed", 0)) / 50.0)
+        
+        all_feats = np.concatenate([
+            s_feat,
+            np.array(opt_onehot, dtype=np.float32),
+            np.array([is_in_order, option_age, float(mismatch_signal)], dtype=np.float32),
+        ])
+        return all_feats
+
+    def termination_probability(
+        self,
+        state: dict,
+        active_option: Option,
+        current_goal: str,
+        mismatch_signal: float,
+    ) -> float:
+        """Compute β_θ(s, o, g) probability."""
+        if active_option.termination(state) >= 1.0:
+            return 1.0
+
+        feat = self.extract_features(state, active_option, current_goal, mismatch_signal)
+        feat_t = torch.tensor(feat, dtype=torch.float32, device=self.device).unsqueeze(0)
+        with torch.no_grad():
+            prob = self.network.probability(feat_t).item()
+        return float(prob)
 
     def should_terminate(
         self,
@@ -114,82 +150,47 @@ class LearnedTermination(TerminationStrategy):
         goal_changed: bool = False,
         **kwargs: Any,
     ) -> bool:
-        """
-        Decide termination using the neural network (if trained)
-        or a mismatch-threshold fallback (if untrained).
-        """
-        # Check natural termination
+        """Decide whether to terminate the active option."""
+        # Natural termination always triggers
         if active_option.termination(state) >= 1.0:
             return True
 
-        if not self._trained or self.network is None:
-            # Fallback: mismatch-threshold termination
-            return mismatch_signal > self.threshold
-
-        # Neural network inference
-        x = self._encode_input(state, active_option, current_goal)
-        with torch.no_grad():
-            prob = self.network(x).item()
+        prob = self.termination_probability(state, active_option, current_goal, mismatch_signal)
         return prob > 0.5
 
-    def _encode_input(
-        self,
-        state: dict,
-        active_option: Option,
-        current_goal: str,
-    ) -> torch.Tensor:
-        """Encode (state, option, goal) into a flat tensor for the network."""
-        # Flatten grid encoding
-        walkable = state["walkable"].flatten().astype(np.float32)
-        # Pad or truncate to state_dim
-        if len(walkable) < self.state_dim:
-            state_vec = np.zeros(self.state_dim, dtype=np.float32)
-            state_vec[:len(walkable)] = walkable
-        else:
-            state_vec = walkable[:self.state_dim]
+    def train_step(self, features_list: List[np.ndarray], actions_list: List[int], advantages_list: List[float]) -> float:
+        """Perform policy-gradient update on collected termination trajectory."""
+        if not features_list:
+            return 0.0
 
-        # One-hot option
-        option_vec = np.zeros(self.num_options, dtype=np.float32)
-        if active_option.target_goal in self.goal_names:
-            idx = self.goal_names.index(active_option.target_goal)
-            if idx < self.num_options:
-                option_vec[idx] = 1.0
+        x_t = torch.tensor(np.array(features_list), dtype=torch.float32, device=self.device)
+        a_t = torch.tensor(np.array(actions_list), dtype=torch.float32, device=self.device)
+        adv_t = torch.tensor(np.array(advantages_list), dtype=torch.float32, device=self.device)
 
-        # One-hot goal
-        goal_vec = np.zeros(self.num_goals, dtype=np.float32)
-        if current_goal in self.goal_names:
-            goal_vec[self.goal_names.index(current_goal)] = 1.0
+        logits = self.network(x_t)
+        # Binary cross entropy with logits against taken action weighted by advantage
+        bce_loss = F.binary_cross_entropy_with_logits(logits, a_t, reduction="none")
+        policy_loss = (bce_loss * adv_t).mean()
 
-        combined = np.concatenate([state_vec, option_vec, goal_vec])
-        return torch.from_numpy(combined).unsqueeze(0)
+        self.optimizer.zero_grad()
+        policy_loss.backward()
+        self.optimizer.step()
+        self._trained = True
 
-    def reset(self) -> None:
-        """Reset episode state."""
-        pass
+        return float(policy_loss.item())
 
-    # ------------------------------------------------------------------
-    # Training interface (Phase 2 — to be implemented in Month 3)
-    # ------------------------------------------------------------------
+    def save(self, path: str) -> None:
+        """Save model weights."""
+        torch.save({
+            "network": self.network.state_dict(),
+            "input_dim": self.input_dim,
+            "goal_colors": self.goal_colors,
+            "grid_size": self.grid_size,
+            "deliberation_cost": self.deliberation_cost,
+        }, path)
 
-    def train_step(self, batch: dict) -> dict:
-        """
-        Perform one training step on a batch of transitions.
-
-        TODO: Implement goal-conditioned policy gradient update
-        analogous to Option-Critic's termination gradient.
-
-        Parameters
-        ----------
-        batch : dict
-            Training batch with keys: states, options, goals,
-            mismatch_signals, rewards, dones.
-
-        Returns
-        -------
-        dict
-            Training metrics (loss, etc.).
-        """
-        raise NotImplementedError(
-            "Training loop not yet implemented. "
-            "This is planned for Month 3 of the project."
-        )
+    def load(self, path: str) -> None:
+        """Load model weights."""
+        data = torch.load(path, map_location=self.device)
+        self.network.load_state_dict(data["network"])
+        self._trained = True
