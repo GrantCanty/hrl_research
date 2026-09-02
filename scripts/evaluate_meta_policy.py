@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -32,21 +33,31 @@ def main() -> None:
     parser.add_argument("--order_length", type=int, default=3)
     parser.add_argument("--max_steps", type=int, default=250)
     parser.add_argument(
+        "--device", default="cpu",
+        help="Torch device for learned policies, e.g. cpu, cuda, cuda:0, or mps.",
+    )
+    parser.add_argument(
         "--option_policy", choices=["rl", "bfs"], default="rl",
         help="Use learned navigation (the trained setting) or BFS for diagnosis.",
     )
     args = parser.parse_args()
     if args.num_episodes < 1:
         parser.error("--num_episodes must be positive")
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        parser.error("CUDA was requested but is not available in this Python environment")
+    if args.device == "mps" and not torch.backends.mps.is_available():
+        parser.error("MPS was requested but is not available in this Python environment")
 
     goal_colors = ["red", "blue", "green", "yellow"][:args.num_keys]
-    meta_policy = SMDPMetaPolicyDQN(goal_colors=goal_colors, grid_size=args.grid_size)
+    meta_policy = SMDPMetaPolicyDQN(
+        goal_colors=goal_colors, grid_size=args.grid_size, device=args.device
+    )
     meta_policy.load(args.meta_checkpoint)
     meta_policy.q_net.eval()
     meta_policy.target_net.eval()
 
     if args.option_policy == "rl":
-        primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device="cpu")
+        primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
         primitive_agent.eval_mode = True
         options = {color: RLNavigateToOption(color, primitive_agent) for color in goal_colors}
     else:
