@@ -27,6 +27,10 @@ def main() -> None:
     parser.add_argument("--dqn_checkpoint", required=True)
     parser.add_argument("--num_episodes", type=int, default=500)
     parser.add_argument("--base_seed", type=int, default=300_000)
+    parser.add_argument(
+        "--progress_interval", type=int, default=100,
+        help="Print running metrics every N episodes (default: 100).",
+    )
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
     parser.add_argument("--num_keys", type=int, default=4)
@@ -43,6 +47,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.num_episodes < 1:
         parser.error("--num_episodes must be positive")
+    if args.progress_interval < 1:
+        parser.error("--progress_interval must be positive")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA was requested but is not available in this Python environment")
     if args.device == "mps" and not torch.backends.mps.is_available():
@@ -91,6 +97,15 @@ def main() -> None:
         steps.append(episode_steps)
         items.append(len(state.get("collected_items", [])))
         decisions.append(episode_decisions)
+        completed = episode + 1
+        if completed % args.progress_interval == 0 or completed == args.num_episodes:
+            print(
+                f"Progress: {completed}/{args.num_episodes} | "
+                f"success {successes / completed:.1%} | "
+                f"steps {np.mean(steps):.1f} ± {np.std(steps):.1f} | "
+                f"items {np.mean(items):.2f}/{args.order_length} | "
+                f"meta decisions {np.mean(decisions):.2f}"
+            )
 
     print(f"Episodes: {args.num_episodes} (held-out seeds {args.base_seed}-{args.base_seed + args.num_episodes - 1})")
     print(f"Option policy: {args.option_policy}")
