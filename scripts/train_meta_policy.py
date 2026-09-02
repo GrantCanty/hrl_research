@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import random
 import sys
 from pathlib import Path
 import numpy as np
@@ -93,11 +94,21 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--hidden_dim", type=int, default=128)
     parser.add_argument("--gamma", type=float, default=0.99)
+    parser.add_argument(
+        "--updates_per_macro", type=int, default=4,
+        help="Number of replay updates after each completed option (default: 4).",
+    )
     parser.add_argument("--eval_interval", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--checkpoint_out", default="checkpoints/meta_policy_dqn.pt")
     args = parser.parse_args()
+    if args.updates_per_macro < 1:
+        parser.error("--updates_per_macro must be at least 1")
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
 
     # Load low-level navigation DQN
     print(f"[1/3] Loading low-level primitive DQN from {args.dqn_checkpoint}...")
@@ -120,6 +131,7 @@ def main() -> None:
         learning_rate=args.lr,
         gamma=args.gamma,
         epsilon=1.0,
+        seed=args.seed,
         device=args.device,
     )
 
@@ -186,9 +198,14 @@ def main() -> None:
             )
 
             # 4. Perform SMDP Bellman update
-            loss = meta_policy.update(batch_size=64)
-            if loss is not None:
-                losses.append(loss)
+            # One environment episode contains only a handful of macro
+            # transitions.  Several replay updates per macro-step make each
+            # of those sparse terminal rewards useful without changing the
+            # data distribution.
+            for _ in range(args.updates_per_macro):
+                loss = meta_policy.update(batch_size=64)
+                if loss is not None:
+                    losses.append(loss)
 
         # Periodic Evaluation
         if episode % args.eval_interval == 0 or episode == args.episodes:

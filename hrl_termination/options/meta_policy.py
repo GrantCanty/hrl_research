@@ -139,6 +139,7 @@ class SMDPMetaPolicyDQN(MetaPolicy):
         gamma: float = 0.99,
         tau: float = 0.01,
         epsilon: float = 0.1,
+        seed: Optional[int] = None,
         device: str = "cpu",
     ):
         self.goal_colors = list(goal_colors)
@@ -148,6 +149,12 @@ class SMDPMetaPolicyDQN(MetaPolicy):
         self.tau = tau
         self.epsilon = epsilon
         self.device = torch.device(device)
+        # Keep exploration and replay sampling local to this policy.  Besides
+        # making runs reproducible, this prevents evaluation or another agent
+        # in the same process from perturbing training exploration.
+        self.rng = random.Random(seed)
+        if seed is not None:
+            torch.manual_seed(seed)
 
         dummy_feat = extract_smdp_features({"agent_pos": (1, 1)}, self.goal_colors, self.grid_size)
         self.input_dim = len(dummy_feat)
@@ -176,8 +183,8 @@ class SMDPMetaPolicyDQN(MetaPolicy):
         mask = self.get_valid_mask(state)
         valid_indices = np.where(mask)[0]
 
-        if not eval_mode and random.random() < self.epsilon:
-            return int(random.choice(valid_indices))
+        if not eval_mode and self.rng.random() < self.epsilon:
+            return int(self.rng.choice(valid_indices.tolist()))
 
         features = extract_smdp_features(state, self.goal_colors, self.grid_size)
         feat_t = torch.tensor(features, dtype=torch.float32, device=self.device).unsqueeze(0)
@@ -223,7 +230,7 @@ class SMDPMetaPolicyDQN(MetaPolicy):
         if len(self.replay_buffer) < batch_size:
             return None
 
-        batch = random.sample(self.replay_buffer, batch_size)
+        batch = self.rng.sample(self.replay_buffer, batch_size)
         s_b, o_b, r_b, s_next_b, done_b, steps_b, next_mask_b = zip(*batch)
 
         s_t = torch.tensor(np.array(s_b), dtype=torch.float32, device=self.device)
@@ -243,14 +250,23 @@ class SMDPMetaPolicyDQN(MetaPolicy):
             for i, mask in enumerate(next_mask_b):
                 inv_mask = torch.tensor(~mask, dtype=torch.bool, device=self.device)
                 q_next_all[i, inv_mask] = -1e9
-            max_q_next = q_next_all.max(dim=1, keepdim=True)[0]
+            # Double DQN: select the next option with the online network and
+            # evaluate it with the target network.  This materially reduces
+            # over-estimation when the reward is sparse (as it is here).
+            q_next_online = self.q_net(s_next_t)
+            for i, mask in enumerate(next_mask_b):
+                inv_mask = torch.tensor(~mask, dtype=torch.bool, device=self.device)
+                q_next_online[i, inv_mask] = -1e9
+            next_option = q_next_online.argmax(dim=1, keepdim=True)
+            max_q_next = q_next_all.gather(1, next_option)
             discount = torch.pow(self.gamma, steps_t)
             target = r_t + (1.0 - done_t) * discount * max_q_next
 
-        loss = F.mse_loss(q_current, target)
+        loss = F.smooth_l1_loss(q_current, target)
 
         self.optimizer.zero_grad()
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.q_net.parameters(), max_norm=10.0)
         self.optimizer.step()
 
         # Polyak soft update
