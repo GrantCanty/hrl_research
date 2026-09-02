@@ -164,6 +164,13 @@ class MultiItemEnv(DynamicGoalEnv):
                     # Completed entire order!
                     step_reward += 5.0
                     terminated = True
+                else:
+                    # ``DynamicGoalEnv.step`` terminates after collecting its
+                    # single current goal (red by default).  A multi-item
+                    # episode must instead continue until every ordered item
+                    # has been collected; otherwise any early red pickup
+                    # silently truncates the high-level trajectory.
+                    terminated = False
             elif key_color is not None:
                 # Collected an item not in order
                 step_reward -= 0.1
