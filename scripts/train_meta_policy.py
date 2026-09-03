@@ -82,6 +82,18 @@ def evaluate_meta_policy(
     return success_rate, mean_steps, mean_items
 
 
+def _last_checkpoint_path(checkpoint_path: str | Path) -> Path:
+    path = Path(checkpoint_path)
+    return path.with_name(f"{path.stem}.last{path.suffix}")
+
+
+def _best_checkpoint_path(checkpoint_path: str | Path) -> Path:
+    path = Path(checkpoint_path)
+    if path.stem.endswith(".best"):
+        return path
+    return path.with_name(f"{path.stem}.best{path.suffix}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train high-level SMDP Meta-Policy.")
     parser.add_argument("--dqn_checkpoint", required=True, help="Path to low-level primitive DQN.")
@@ -226,6 +238,7 @@ def main() -> None:
                 best_success = eval_succ
                 best_steps = eval_steps
                 meta_policy.save(args.checkpoint_out)
+                meta_policy.save(str(_best_checkpoint_path(args.checkpoint_out)))
                 saved_str = f"| SAVED BEST ({eval_succ:.1%}, {eval_steps:.1f} steps)"
             else:
                 saved_str = ""
@@ -236,8 +249,15 @@ def main() -> None:
                 f"avg steps {eval_steps:.1f} | items {eval_items:.2f}/3 {saved_str}"
             )
 
+    # Export final (last) training checkpoint
+    last_checkpoint_path = _last_checkpoint_path(args.checkpoint_out)
+    meta_policy.save(str(last_checkpoint_path))
+
     print("=" * 80)
-    print(f"Training Complete! Best Meta-Policy saved to {args.checkpoint_out} with {best_success:.1%} success.")
+    print("Training Complete!")
+    print(f"  Best Meta-Policy saved to: {args.checkpoint_out} (and {_best_checkpoint_path(args.checkpoint_out)})")
+    print(f"  Validation: {best_success:.1%} success, {best_steps:.1f} avg steps")
+    print(f"  Last Meta-Policy saved to: {last_checkpoint_path}")
 
 
 if __name__ == "__main__":
