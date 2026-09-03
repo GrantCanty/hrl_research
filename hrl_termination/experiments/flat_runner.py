@@ -105,12 +105,15 @@ class FlatExperimentRunner:
         first_goal_change_step = None
         agent_pos_at_change = None
         last_reward = 0.0
+        prev_action: int | None = None
 
         while not done:
             state = env.get_grid_state()
+            state["prev_action"] = prev_action
             current_goal = env.current_goal
             action = self.agent.act(state, current_goal)
             _, reward, terminated, truncated, info = env.step(action)
+            prev_action = action
             total_reward += reward
             last_reward = reward
             done = terminated or truncated

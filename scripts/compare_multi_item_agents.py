@@ -44,6 +44,7 @@ def run_flat_rl_episode(
     state = env.get_grid_state()
     ep_steps = 0
     done = False
+    prev_action: int | None = None
 
     while not done and ep_steps < max_steps:
         unfulfilled = state.get("unfulfilled_order", [])
@@ -51,8 +52,10 @@ def run_flat_rl_episode(
             break
         # Flat reactive choice: directly act toward the current leading target
         current_target = unfulfilled[0]
+        state["prev_action"] = prev_action
         action = primitive_agent.act(state, current_target)
         obs, reward, terminated, truncated, info = env.step(action)
+        prev_action = action
         ep_steps += 1
         state = env.get_grid_state()
         done = terminated or truncated
