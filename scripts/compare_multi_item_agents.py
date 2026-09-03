@@ -137,11 +137,12 @@ def main() -> None:
     parser.add_argument("--decoy_duration", type=int, default=10)
     parser.add_argument("--num_episodes", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", default="cpu")
     parser.add_argument("--output_dir", default="results/multi_item_benchmark")
     args = parser.parse_args()
 
     # Load primitive DQN
-    primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device="cpu")
+    primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
     primitive_agent.eval_mode = True
 
     goal_colors = ["red", "blue", "green", "yellow"][:args.num_keys]
@@ -151,7 +152,7 @@ def main() -> None:
     }
 
     # Load / initialize Master Meta-Policy
-    meta_policy = SMDPMetaPolicyDQN(goal_colors=goal_colors, grid_size=args.grid_size, device="cpu")
+    meta_policy = SMDPMetaPolicyDQN(goal_colors=goal_colors, grid_size=args.grid_size, device=args.device)
     if args.meta_checkpoint and Path(args.meta_checkpoint).exists():
         meta_policy.load(args.meta_checkpoint)
 
@@ -171,6 +172,7 @@ def main() -> None:
             goal_colors=goal_colors,
             grid_size=args.grid_size,
             checkpoint_path=args.learned_checkpoint,
+            device=args.device,
         )
 
     goal_change_config = {
