@@ -210,7 +210,8 @@ def main() -> None:
 
                 # 2. Natural completion check (reached sub-goal)
                 if active_option.termination(state) >= 1.0 or done:
-                    rewards_history.append(reward)
+                    if rewards_history:
+                        rewards_history[-1] += reward
                     break
 
                 # 3. Post-transition learned termination decision
@@ -244,6 +245,9 @@ def main() -> None:
 
         # Compute discounted returns and policy-gradient update
         if features_history:
+            assert len(features_history) == len(actions_history) == len(rewards_history), (
+                f"Trajectory length mismatch: feat={len(features_history)}, act={len(actions_history)}, rew={len(rewards_history)}"
+            )
             returns = []
             G = 0.0
             for r in reversed(rewards_history):
