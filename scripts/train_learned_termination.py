@@ -277,6 +277,8 @@ def main() -> None:
                 best_success = eval_succ
                 best_steps = eval_steps
                 termination_model.save(args.checkpoint_out)
+                best_path = Path(args.checkpoint_out).with_name(f"{Path(args.checkpoint_out).stem}.best{Path(args.checkpoint_out).suffix}")
+                termination_model.save(str(best_path))
                 saved_str = f"| SAVED BEST ({eval_succ:.1%}, {eval_steps:.1f} steps)"
             else:
                 saved_str = ""
@@ -286,8 +288,15 @@ def main() -> None:
                 f"avg steps {eval_steps:.1f} | switches {eval_switches:.1f} {saved_str}"
             )
 
+    # Save last checkpoint
+    last_path = Path(args.checkpoint_out).with_name(f"{Path(args.checkpoint_out).stem}.last{Path(args.checkpoint_out).suffix}")
+    termination_model.save(str(last_path))
+
     print("=" * 80)
-    print(f"Training Complete! Best Learned Termination model saved to {args.checkpoint_out} with {best_success:.1%} success.")
+    print("Training Complete!")
+    print(f"  Best Learned Termination model saved to: {args.checkpoint_out}")
+    print(f"  Validation: {best_success:.1%} success, {best_steps:.1f} avg steps")
+    print(f"  Last Learned Termination model saved to: {last_path}")
 
 
 if __name__ == "__main__":
