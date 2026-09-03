@@ -43,14 +43,14 @@ class RLNavigateToOption(Option):
         pos = state.get("agent_pos")
         action = self.agent.act(state, self._target_color)
 
-        if self._anti_oscillation and pos is not None:
+        '''if self._anti_oscillation and pos is not None:
             self._recent_positions.append((int(pos[0]), int(pos[1])))
             if len(self._recent_positions) >= 4 and len(set(self._recent_positions[-4:])) == 1:
                 from hrl_termination.agents.goal_conditioned_dqn import valid_action_mask
                 mask = valid_action_mask(state)
                 if mask[2]:  # action 2 is forward
                     action = 2
-                    self._recent_positions.clear()
+                    self._recent_positions.clear()'''
 
         self._prev_action = action
         return action
