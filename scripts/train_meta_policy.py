@@ -114,9 +114,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--checkpoint_out", default="checkpoints/meta_policy_dqn.pt")
+    parser.add_argument("--min_epsilon", type=float, default=0.05)
     args = parser.parse_args()
     if args.updates_per_macro < 1:
         parser.error("--updates_per_macro must be at least 1")
+    if not 0.0 <= args.min_epsilon <= 1.0:
+        parser.error("--min_epsilon must be between 0.0 and 1.0")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -157,7 +160,7 @@ def main() -> None:
     for episode in range(1, args.episodes + 1):
         # Epsilon decay: 1.0 -> 0.05 over 60% of training
         decay_episodes = int(args.episodes * 0.6)
-        meta_policy.epsilon = max(0.05, 1.0 - (episode / max(1, decay_episodes)) * 0.95)
+        meta_policy.epsilon = max(args.min_epsilon, 1.0 - (episode / max(1, decay_episodes)) * (1.0 - args.min_epsilon))
 
         env = MultiItemEnv(
             grid_size=args.grid_size,
