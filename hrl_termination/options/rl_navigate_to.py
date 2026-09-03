@@ -9,10 +9,12 @@ from hrl_termination.options.base_option import Option
 class RLNavigateToOption(Option):
     """``NavigateTo(target)`` whose intra-option policy is a trained DQN."""
 
-    def __init__(self, target_color: str, agent: GoalConditionedDQN):
+    def __init__(self, target_color: str, agent: GoalConditionedDQN, anti_oscillation: bool = True):
         self._target_color = target_color
         self.agent = agent
         self._steps_executed: int = 0
+        self._anti_oscillation: bool = anti_oscillation
+        self._recent_positions: list[tuple[int, int]] = []
 
     @property
     def target_goal(self) -> str:
@@ -28,13 +30,26 @@ class RLNavigateToOption(Option):
 
     def reset(self) -> None:
         self._steps_executed = 0
+        self._recent_positions.clear()
 
     def initiation_set(self, state: dict) -> bool:
         return True
 
     def policy(self, state: dict) -> int:
         self._steps_executed += 1
-        return self.agent.act(state, self._target_color)
+        pos = state.get("agent_pos")
+        action = self.agent.act(state, self._target_color)
+
+        if self._anti_oscillation and pos is not None:
+            self._recent_positions.append((int(pos[0]), int(pos[1])))
+            if len(self._recent_positions) >= 4 and len(set(self._recent_positions[-4:])) == 1:
+                from hrl_termination.agents.goal_conditioned_dqn import valid_action_mask
+                mask = valid_action_mask(state)
+                if mask[2]:  # action 2 is forward
+                    action = 2
+                    self._recent_positions.clear()
+
+        return action
 
     def termination(self, state: dict) -> float:
         if state.get("carrying") == self._target_color:
