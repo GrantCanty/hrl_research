@@ -14,6 +14,7 @@ Usage:
 import argparse
 import sys
 from pathlib import Path
+from collections import deque
 import random
 import numpy as np
 import torch
@@ -22,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
 from hrl_termination.envs.multi_item_env import MultiItemEnv
-from hrl_termination.options.meta_policy import SMDPMetaPolicyDQN
+from hrl_termination.options.meta_policy import SMDPMetaPolicyDQN, extract_smdp_features
 from hrl_termination.options.rl_navigate_to import RLNavigateToOption
 from hrl_termination.termination.learned import LearnedTermination
 
@@ -170,6 +171,9 @@ def main() -> None:
     print(f"[3/3] Training Learned Termination (zeta={args.deliberation_cost:g}) for {args.episodes} episodes...")
     print("=" * 80)
 
+    buffer_mismatch = deque(maxlen=2000)
+    buffer_nomismatch = deque(maxlen=2000)
+
     for episode in range(1, args.episodes + 1):
         goal_change_config = {
             "fixed_change_step": random.randint(25, 45),
@@ -192,7 +196,7 @@ def main() -> None:
 
         features_history = []
         actions_history = []
-        rewards_history = []
+        advantages_history = []
 
         while not done and ep_steps < args.max_steps:
             opt_idx = meta_policy.select_option_index(state, eval_mode=True)
@@ -210,8 +214,6 @@ def main() -> None:
 
                 # 2. Natural completion check (reached sub-goal)
                 if active_option.termination(state) >= 1.0 or done:
-                    if rewards_history:
-                        rewards_history[-1] += reward
                     break
 
                 # 3. Post-transition learned termination decision
@@ -227,39 +229,54 @@ def main() -> None:
                 with torch.no_grad():
                     prob = termination_model.network.probability(feat_t).item()
 
-                # Exploration: epsilon-soft sampling
-                eps = max(0.05, 1.0 - (episode / (args.episodes * 0.7)))
+                # Exploration: explore termination on mismatch; maintain option persistence otherwise
+                eps = max(0.05, 0.4 * (1.0 - (episode / (args.episodes * 0.7))))
                 if random.random() < eps:
-                    term_action = 1 if random.random() < 0.5 else 0
+                    if mismatch == 1.0:
+                        term_action = 1 if random.random() < 0.7 else 0
+                    else:
+                        term_action = 1 if random.random() < 0.02 else 0
                 else:
                     term_action = 1 if random.random() < prob else 0
 
+                # Compute Option-Critic SMDP advantage: A_switch = V(s) - zeta - Q(s, o)
+                mask = meta_policy.get_valid_mask(state)
+                feat_meta = extract_smdp_features(state, meta_policy.goal_colors, meta_policy.grid_size)
+                with torch.no_grad():
+                    feat_m_t = torch.tensor(feat_meta, dtype=torch.float32, device=args.device).unsqueeze(0)
+                    q_vals = meta_policy.q_net(feat_m_t).squeeze(0)
+                    valid_q = q_vals[mask]
+                    v_s = valid_q.max().item() if len(valid_q) > 0 else 0.0
+                    if chosen_color in unfulfilled:
+                        q_cur = q_vals[goal_colors.index(chosen_color)].item()
+                    else:
+                        q_cur = -1.0
+                adv_switch = v_s - args.deliberation_cost - q_cur
+                adv = adv_switch if term_action == 1 else -adv_switch
+
                 features_history.append(feat)
                 actions_history.append(term_action)
+                advantages_history.append(adv)
 
-                step_penalty = -args.deliberation_cost if term_action == 1 else 0.0
-                rewards_history.append(reward + step_penalty)
+                if mismatch == 1.0:
+                    buffer_mismatch.append((feat, term_action, adv))
+                else:
+                    buffer_nomismatch.append((feat, term_action, adv))
 
                 if term_action == 1:
                     break
 
-        # Compute discounted returns and policy-gradient update
-        if features_history:
-            assert len(features_history) == len(actions_history) == len(rewards_history), (
-                f"Trajectory length mismatch: feat={len(features_history)}, act={len(actions_history)}, rew={len(rewards_history)}"
-            )
-            returns = []
-            G = 0.0
-            for r in reversed(rewards_history):
-                G = r + 0.99 * G
-                returns.insert(0, G)
-            returns = np.array(returns, dtype=np.float32)
-            if len(returns) > 1 and np.std(returns) > 1e-6:
-                advantages = (returns - np.mean(returns)) / (np.std(returns) + 1e-6)
-            else:
-                advantages = returns - np.mean(returns)
-
-            termination_model.train_step(features_history, actions_history, advantages.tolist())
+        # Policy-gradient update using balanced replay buffer or episode trajectory
+        if len(buffer_mismatch) >= 5 and len(buffer_nomismatch) >= 5:
+            batch_m = random.sample(buffer_mismatch, min(32, len(buffer_mismatch)))
+            batch_nm = random.sample(buffer_nomismatch, min(32, len(buffer_nomismatch)))
+            batch = batch_m + batch_nm
+            b_feat = [b[0] for b in batch]
+            b_act = [b[1] for b in batch]
+            b_adv = [b[2] for b in batch]
+            termination_model.train_step(b_feat, b_act, b_adv)
+        elif features_history:
+            termination_model.train_step(features_history, actions_history, advantages_history)
 
         # Periodic Evaluation
         if episode % args.eval_interval == 0 or episode == args.episodes:

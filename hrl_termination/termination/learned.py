@@ -170,7 +170,14 @@ class LearnedTermination(TerminationStrategy):
         logits = self.network(x_t)
         # Binary cross entropy with logits against taken action weighted by advantage
         bce_loss = F.binary_cross_entropy_with_logits(logits, a_t, reduction="none")
-        policy_loss = (bce_loss * adv_t).mean()
+        weighted_loss = bce_loss * adv_t
+
+        pos_mask = (a_t == 1)
+        neg_mask = (a_t == 0)
+        if pos_mask.any() and neg_mask.any():
+            policy_loss = 0.5 * weighted_loss[pos_mask].mean() + 0.5 * weighted_loss[neg_mask].mean()
+        else:
+            policy_loss = weighted_loss.mean()
 
         self.optimizer.zero_grad()
         policy_loss.backward()

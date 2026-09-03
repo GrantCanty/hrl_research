@@ -127,7 +127,7 @@ class MultiItemEnv(DynamicGoalEnv):
                 severity = self._goal_change_config.get("severity", "conflicting")
                 available_unused = [c for c in self.goal_colors if c not in self.target_order and c in self.key_positions]
                 if available_unused:
-                    old_item = self.unfulfilled_order[-1]
+                    old_item = self.unfulfilled_order[0] if severity in ("conflicting", "decoy") else self.unfulfilled_order[-1]
                     new_item = available_unused[0]
 
                     if severity == "decoy":
