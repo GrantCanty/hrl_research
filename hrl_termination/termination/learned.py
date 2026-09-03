@@ -155,6 +155,10 @@ class LearnedTermination(TerminationStrategy):
         if active_option.termination(state) >= 1.0:
             return True
 
+        # Anti-chattering: do not interrupt a valid goal on its very first steps
+        if mismatch_signal == 0.0 and step_count < 5:
+            return False
+
         prob = self.termination_probability(state, active_option, current_goal, mismatch_signal)
         return prob > 0.5
 

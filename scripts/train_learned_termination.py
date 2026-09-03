@@ -126,7 +126,7 @@ def main() -> None:
     parser.add_argument("--order_length", type=int, default=3)
     parser.add_argument("--max_steps", type=int, default=250)
     parser.add_argument("--eval_interval", type=int, default=200)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--checkpoint_out", default="checkpoints/learned_termination.pt")
@@ -162,6 +162,10 @@ def main() -> None:
         deliberation_cost=args.deliberation_cost,
         lr=args.lr,
         device=args.device,
+    )
+
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        termination_model.optimizer, T_max=args.episodes, eta_min=args.lr * 0.1
     )
 
     Path(args.checkpoint_out).parent.mkdir(parents=True, exist_ok=True)
@@ -268,8 +272,8 @@ def main() -> None:
 
         # Policy-gradient update using balanced replay buffer or episode trajectory
         if len(buffer_mismatch) >= 5 and len(buffer_nomismatch) >= 5:
-            batch_m = random.sample(buffer_mismatch, min(32, len(buffer_mismatch)))
-            batch_nm = random.sample(buffer_nomismatch, min(32, len(buffer_nomismatch)))
+            batch_m = random.sample(buffer_mismatch, min(24, len(buffer_mismatch)))
+            batch_nm = random.sample(buffer_nomismatch, min(24, len(buffer_nomismatch)))
             batch = batch_m + batch_nm
             b_feat = [b[0] for b in batch]
             b_act = [b[1] for b in batch]
@@ -277,6 +281,7 @@ def main() -> None:
             termination_model.train_step(b_feat, b_act, b_adv)
         elif features_history:
             termination_model.train_step(features_history, actions_history, advantages_history)
+        scheduler.step()
 
         # Periodic Evaluation
         if episode % args.eval_interval == 0 or episode == args.episodes:
