@@ -137,8 +137,10 @@ def evaluate_navigation_policy(
             oracle = ActionDistanceOracle(target)
             visited = {_state_signature(state)}
             success = False
+            prev_action: int | None = None
 
             for steps in range(1, max_steps + 1):
+                state["prev_action"] = prev_action
                 old_distance = oracle.distance(state)
                 q_values = agent.action_values(state, target)
                 valid_mask = valid_action_mask(state)
@@ -177,6 +179,7 @@ def evaluate_navigation_policy(
                 action_counts[ACTION_NAMES[action]] += 1
                 _, reward, terminated, truncated, _ = env.step(action)
                 next_state = env.get_grid_state()
+                next_state["prev_action"] = action
                 new_distance = oracle.distance(next_state)
 
                 if old_distance is not None and new_distance is not None:
@@ -189,6 +192,7 @@ def evaluate_navigation_policy(
                 repeated_states += int(signature in visited)
                 visited.add(signature)
                 state = next_state
+                prev_action = action
 
                 if terminated or truncated:
                     success = terminated and reward > 0

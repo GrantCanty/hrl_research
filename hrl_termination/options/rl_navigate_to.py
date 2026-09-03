@@ -31,12 +31,15 @@ class RLNavigateToOption(Option):
     def reset(self) -> None:
         self._steps_executed = 0
         self._recent_positions.clear()
+        self._prev_action: int | None = None
 
     def initiation_set(self, state: dict) -> bool:
         return True
 
     def policy(self, state: dict) -> int:
         self._steps_executed += 1
+        if "prev_action" not in state:
+            state["prev_action"] = self._prev_action
         pos = state.get("agent_pos")
         action = self.agent.act(state, self._target_color)
 
@@ -49,6 +52,7 @@ class RLNavigateToOption(Option):
                     action = 2
                     self._recent_positions.clear()
 
+        self._prev_action = action
         return action
 
     def termination(self, state: dict) -> float:

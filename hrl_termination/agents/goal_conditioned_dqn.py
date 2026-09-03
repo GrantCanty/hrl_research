@@ -31,9 +31,10 @@ from hrl_termination.agents.shaping import FEATURE_STRATEGIES, compute_navigatio
 NAVIGATION_ACTIONS = (0, 1, 2, 3, 4)  # left, right, forward, pick_up, drop
 _DIRECTION_VECTORS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 LAYOUT_NAMES = ("open", "four_rooms")
-STATE_ENCODING_VERSION = "v5_live_key_positions"
-PREVIOUS_STATE_ENCODING_VERSION = "v4_walkability_layout_door_coordinates"
-LEGACY_STATE_ENCODING_VERSION = "v3_walkability_layout_aux_features"
+STATE_ENCODING_VERSION = "v6_action_history_live_keys"
+PREVIOUS_STATE_ENCODING_VERSION = "v5_live_key_positions"
+LEGACY_STATE_ENCODING_VERSION = "v4_walkability_layout_door_coordinates"
+HISTORIC_STATE_ENCODING_VERSION = "v3_walkability_layout_aux_features"
 
 
 class QNetwork(nn.Module):
@@ -89,10 +90,12 @@ class GoalConditionedDQN:
         auxiliary_oracle_loss_weight: float = 0.0,
         replay_capacity: int = 50_000, replay_warmup: int = 64,
         successful_replay_fraction: float = 0.0,
+        include_previous_action: bool = True,
     ):
         self.goal_names = list(goal_names)
         self.grid_size = grid_size
         self.gamma = gamma
+        self.include_previous_action = include_previous_action
         if auxiliary_oracle_loss_weight < 0.0:
             raise ValueError("auxiliary_oracle_loss_weight must be non-negative")
         if replay_capacity <= 0:
@@ -119,10 +122,7 @@ class GoalConditionedDQN:
         self.device = torch.device(device or "cpu")
         # Agent position (2), direction (4), wall/layout map (grid_size²),
         # layout identifier (2), every key position + presence (3K), carrying
-        # (K+1), and requested target (K).
-        #
-        # The walkability map is essential in FourRooms: coordinates alone do
-        # not tell a policy which direct routes are blocked by internal walls.
+        # (K+1), requested target (K), doorway/aux features, and optional action history (5).
         self.feature_dim = {
             "none": 0,
             "doors_all4": 8,
@@ -130,18 +130,18 @@ class GoalConditionedDQN:
             "doors_all4_distances": 4,
             "doors_correct_distance": 1,
         }[feature_strategy]
+        prev_act_dim = len(NAVIGATION_ACTIONS) if include_previous_action else 0
         self.input_dim = (
             2 + 4 + grid_size * grid_size + len(LAYOUT_NAMES)
             + 3 * len(self.goal_names) + len(self.goal_names) + 1
             + len(self.goal_names)
             + self.feature_dim
+            + prev_act_dim
         )
         self.online = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
         self.target = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
-        self.target.load_state_dict(self.online.state_dict())
-        optimizer_parameters: list[nn.Parameter] = list(self.online.parameters())
-        self._optimizer_parameters = optimizer_parameters
-        self.optimizer = torch.optim.Adam(optimizer_parameters, lr=learning_rate)
+        self.sync_target()
+        self.optimizer = torch.optim.Adam(self.online.parameters(), lr=learning_rate)
         self.replay: Deque[Transition] = deque(maxlen=replay_capacity)
         successful_capacity = max(1, int(replay_capacity * successful_replay_fraction))
         self.successful_replay: Deque[Transition] = deque(maxlen=successful_capacity)
@@ -186,6 +186,12 @@ class GoalConditionedDQN:
                 state, target_goal, self.feature_strategy, self.grid_size
             )
         )
+        if self.include_previous_action:
+            prev_act = state.get("prev_action")
+            if prev_act is None:
+                features.extend([0.0] * len(NAVIGATION_ACTIONS))
+            else:
+                features.extend(float(prev_act == a) for a in NAVIGATION_ACTIONS)
         return np.asarray(features, dtype=np.float32)
 
     def act(self, state: Dict, target_goal: str, epsilon: float = 0.0) -> int:
@@ -199,18 +205,11 @@ class GoalConditionedDQN:
         ]
         if epsilon > 0.0 and self.rng.random() < epsilon:
             return self.rng.choice(valid_actions)
-        encoded = torch.from_numpy(self.encode(state, target_goal)).to(
-            self.device
-        ).unsqueeze(0)
+        features = torch.from_numpy(self.encode(state, target_goal)).to(self.device)
         with torch.no_grad():
-            q_values = self.online(encoded)
-            mask = torch.as_tensor(
-                valid_mask, dtype=torch.bool, device=self.device
-            )
-            action_index = int(
-                q_values.masked_fill(~mask, float("-inf")).argmax(dim=1).item()
-            )
-        return NAVIGATION_ACTIONS[action_index]
+            q_values = self.online(features).cpu().numpy()
+        q_values[~valid_mask] = -1e9
+        return int(np.argmax(q_values))
 
     def action_values(self, state: Dict, target_goal: str) -> np.ndarray:
         """Return unmasked online-network Q-values without advancing RNG state."""
@@ -223,123 +222,119 @@ class GoalConditionedDQN:
 
     def add(self, transition: Transition) -> None:
         self.replay.append(transition)
+        if transition.done:
+            self.successful_replay.append(transition)
 
     def retain_successful_episode(self, transitions: Sequence[Transition]) -> None:
         """Retain a protected copy of a successful trajectory for sampling."""
         if self.successful_replay_fraction > 0.0:
             self.successful_replay.extend(transitions)
 
-    def _sample_batch(self, batch_size: int) -> list[Transition]:
-        successful_count = min(
-            int(round(batch_size * self.successful_replay_fraction)),
-            len(self.successful_replay),
+    def sample_batch(self, batch_size: int = 64) -> Transition:
+        if self.successful_replay_fraction > 0.0 and self.successful_replay:
+            successful_count = max(1, int(batch_size * self.successful_replay_fraction))
+            uniform_count = batch_size - successful_count
+            sample = self.rng.sample(
+                self.successful_replay, min(successful_count, len(self.successful_replay))
+            )
+            sample += self.rng.sample(self.replay, min(uniform_count, len(self.replay)))
+            if len(sample) < batch_size:
+                sample += self.rng.choices(self.replay, k=batch_size - len(sample))
+        else:
+            sample = self.rng.sample(self.replay, batch_size)
+        return Transition(
+            state=np.stack([item.state for item in sample]),
+            action=np.array([item.action for item in sample], dtype=np.int64),
+            reward=np.array([item.reward for item in sample], dtype=np.float32),
+            next_state=np.stack([item.next_state for item in sample]),
+            done=np.array([item.done for item in sample], dtype=np.bool_),
+            optimal_action_mask=(
+                np.stack([item.optimal_action_mask for item in sample])
+                if sample[0].optimal_action_mask is not None
+                else None
+            ),
+            next_valid_action_mask=(
+                np.stack([item.next_valid_action_mask for item in sample])
+                if sample[0].next_valid_action_mask is not None
+                else None
+            ),
         )
-        general_count = batch_size - successful_count
-        batch = self.rng.sample(self.replay, general_count)
-        if successful_count:
-            batch.extend(self.rng.sample(self.successful_replay, successful_count))
-            self.rng.shuffle(batch)
-        return batch
 
     def update(self, batch_size: int = 64) -> float | None:
         if len(self.replay) < max(batch_size, self.replay_warmup):
             return None
-        batch = self._sample_batch(batch_size)
-        states = torch.as_tensor(np.stack([item.state for item in batch]), device=self.device)
-        actions = torch.as_tensor([item.action for item in batch], device=self.device).unsqueeze(1)
-        rewards = torch.as_tensor([item.reward for item in batch], dtype=torch.float32, device=self.device)
-        next_states = torch.as_tensor(np.stack([item.next_state for item in batch]), device=self.device)
-        dones = torch.as_tensor([item.done for item in batch], dtype=torch.float32, device=self.device)
-        all_q_values = self.online(states)
-        q_values = all_q_values.gather(1, actions).squeeze(1)
+        batch = self.sample_batch(batch_size)
+        states = torch.from_numpy(batch.state).to(self.device)
+        actions = torch.from_numpy(batch.action).unsqueeze(1).to(self.device)
+        rewards = torch.from_numpy(batch.reward).to(self.device)
+        next_states = torch.from_numpy(batch.next_state).to(self.device)
+        dones = torch.from_numpy(batch.done).to(self.device)
+
+        q_values = self.online(states).gather(1, actions).squeeze(1)
         with torch.no_grad():
-            next_valid_masks = torch.as_tensor(
-                np.stack([
-                    item.next_valid_action_mask
-                    if item.next_valid_action_mask is not None
-                    else np.ones(len(NAVIGATION_ACTIONS), dtype=bool)
-                    for item in batch
-                ]),
-                dtype=torch.bool,
-                device=self.device,
-            )
-            next_online_q = self.online(next_states).masked_fill(
-                ~next_valid_masks, float("-inf")
-            )
-            next_actions = next_online_q.argmax(dim=1, keepdim=True)
-            next_q = self.target(next_states).gather(1, next_actions).squeeze(1)
-            target = rewards + self.gamma * (1.0 - dones) * next_q
-        td_loss = F.smooth_l1_loss(q_values, target)
-        auxiliary_loss: torch.Tensor | None = None
-        auxiliary_examples = 0
-        if self.auxiliary_oracle_loss_weight > 0.0:
-            masks = torch.as_tensor(
-                np.stack([
-                    item.optimal_action_mask
-                    if item.optimal_action_mask is not None
-                    else np.zeros(len(NAVIGATION_ACTIONS), dtype=bool)
-                    for item in batch
-                ]),
-                dtype=torch.bool,
-                device=self.device,
-            )
-            labelled = masks.any(dim=1)
-            auxiliary_examples = int(labelled.sum().item())
-            if auxiliary_examples:
-                # Require at least one oracle-optimal action to outrank every
-                # non-optimal action.  Taking a max over the optimal set keeps
-                # equally short left/right choices interchangeable.
-                labelled_q = all_q_values[labelled]
-                labelled_masks = masks[labelled]
-                best_optimal = labelled_q.masked_fill(
-                    ~labelled_masks, float("-inf")
-                ).max(dim=1).values
-                best_non_optimal = labelled_q.masked_fill(
-                    labelled_masks, float("-inf")
-                ).max(dim=1).values
+            next_online_q = self.online(next_states)
+            if batch.next_valid_action_mask is not None:
+                next_valid_mask = torch.from_numpy(batch.next_valid_action_mask).to(self.device)
+                next_online_q = next_online_q.masked_fill(~next_valid_mask, -1e9)
+            best_actions = next_online_q.argmax(dim=1, keepdim=True)
+            next_target_q = self.target(next_states).gather(1, best_actions).squeeze(1)
+            target_values = rewards + (1.0 - dones.float()) * self.gamma * next_target_q
+
+        td_loss = F.mse_loss(q_values, target_values)
+        total_loss = td_loss
+        auxiliary_loss = None
+        if (
+            self.auxiliary_oracle_loss_weight > 0.0
+            and batch.optimal_action_mask is not None
+        ):
+            all_q = self.online(states)
+            oracle_mask = torch.from_numpy(batch.optimal_action_mask).to(self.device)
+            # Tie-aware ranking loss: max non-optimal Q must be strictly below
+            # the least-valued optimal action by at least `auxiliary_margin`.
+            optimal_q = all_q.masked_fill(~oracle_mask, float("inf"))
+            non_optimal_q = all_q.masked_fill(oracle_mask, float("-inf"))
+            min_optimal_q = optimal_q.min(dim=1).values
+            max_non_optimal_q = non_optimal_q.max(dim=1).values
+            has_non_optimal = oracle_mask.sum(dim=1) < len(NAVIGATION_ACTIONS)
+            margin = 0.1
+            if has_non_optimal.any():
                 auxiliary_loss = F.relu(
-                    best_non_optimal + 0.1 - best_optimal
+                    margin + max_non_optimal_q[has_non_optimal] - min_optimal_q[has_non_optimal]
                 ).mean()
-        loss = td_loss
-        if auxiliary_loss is not None:
-            loss = loss + self.auxiliary_oracle_loss_weight * auxiliary_loss
+                total_loss = total_loss + self.auxiliary_oracle_loss_weight * auxiliary_loss
+
         self.optimizer.zero_grad()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(self._optimizer_parameters, 10.0)
+        total_loss.backward()
         self.optimizer.step()
         self.updates += 1
         self.last_update_metrics = {
-            "total_loss": float(loss.item()),
+            "total_loss": float(total_loss.item()),
             "td_loss": float(td_loss.item()),
-            "auxiliary_loss": (
-                float(auxiliary_loss.item()) if auxiliary_loss is not None else None
-            ),
-            "auxiliary_examples": auxiliary_examples,
+            "auxiliary_loss": float(auxiliary_loss.item()) if auxiliary_loss is not None else None,
         }
-        return float(loss.item())
+        return float(total_loss.item())
 
-    def sync_target(self, tau: float = 1.0) -> None:
-        """Move target parameters toward online parameters.
-
-        ``tau=1`` retains a hard copy.  Smaller values perform a Polyak
-        update, avoiding abrupt jumps in the bootstrapped learning target.
-        """
-        if not 0.0 < tau <= 1.0:
-            raise ValueError("target update tau must be in (0, 1]")
-        if tau == 1.0:
+    def sync_target(self, tau: float | None = None) -> None:
+        if tau is None:
             self.target.load_state_dict(self.online.state_dict())
             return
+        if not 0.0 < tau <= 1.0:
+            raise ValueError("Target update tau must be in (0, 1]")
         with torch.no_grad():
-            for target_parameter, online_parameter in zip(
+            for target_param, online_param in zip(
                 self.target.parameters(), self.online.parameters()
             ):
-                target_parameter.lerp_(online_parameter, tau)
+                target_param.data.copy_(
+                    tau * online_param.data + (1.0 - tau) * target_param.data
+                )
 
-    def save(self, path: str | Path, *, metadata: Dict[str, Any] | None = None) -> None:
+    def save(self, path: str | Path, metadata: Dict[str, Any] | None = None) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Infer hidden_dim from linear weight shape
         hidden_dim = self.online.net[0].out_features
+        encoding_version = (
+            STATE_ENCODING_VERSION if self.include_previous_action else PREVIOUS_STATE_ENCODING_VERSION
+        )
         checkpoint = {
             "goal_names": self.goal_names, "grid_size": self.grid_size,
             "input_dim": self.input_dim, "hidden_dim": hidden_dim,
@@ -354,7 +349,8 @@ class GoalConditionedDQN:
             "replay_warmup": self.replay_warmup,
             "successful_replay_fraction": self.successful_replay_fraction,
             "gamma": self.gamma,
-            "state_encoding_version": STATE_ENCODING_VERSION,
+            "include_previous_action": self.include_previous_action,
+            "state_encoding_version": encoding_version,
         }
         if metadata is not None:
             checkpoint["training_metadata"] = metadata
@@ -368,6 +364,7 @@ class GoalConditionedDQN:
             STATE_ENCODING_VERSION,
             PREVIOUS_STATE_ENCODING_VERSION,
             LEGACY_STATE_ENCODING_VERSION,
+            HISTORIC_STATE_ENCODING_VERSION,
         }:
             raise ValueError(
                 "Checkpoint uses an incompatible state/feature encoding. "
@@ -381,11 +378,7 @@ class GoalConditionedDQN:
             )
         hidden_dim = checkpoint.get("hidden_dim", checkpoint["online"]["net.0.weight"].shape[0])
         feature_strategy = checkpoint.get("feature_strategy", "none")
-        if encoding_version == LEGACY_STATE_ENCODING_VERSION:
-            # Version 3 was used briefly for both scalar doorway distances
-            # and the later coordinate encoding.  Infer the representation
-            # from the saved input width so both completed checkpoint types
-            # remain evaluable.
+        if encoding_version == HISTORIC_STATE_ENCODING_VERSION:
             base_input_dim = (
                 2 + 4 + checkpoint["grid_size"] ** 2 + len(LAYOUT_NAMES)
                 + 3 * len(checkpoint["goal_names"]) + len(checkpoint["goal_names"])
@@ -396,6 +389,10 @@ class GoalConditionedDQN:
                 feature_strategy = "doors_all4_distances"
             elif feature_strategy == "doors_correct" and saved_input_dim == base_input_dim + 1:
                 feature_strategy = "doors_correct_distance"
+        include_previous_action = checkpoint.get(
+            "include_previous_action",
+            encoding_version == STATE_ENCODING_VERSION,
+        )
         agent = cls(
             checkpoint["goal_names"], checkpoint["grid_size"], hidden_dim=hidden_dim,
             gamma=checkpoint.get("gamma", 0.99), device=device,
@@ -408,6 +405,7 @@ class GoalConditionedDQN:
             successful_replay_fraction=checkpoint.get(
                 "successful_replay_fraction", 0.0
             ),
+            include_previous_action=include_previous_action,
         )
         agent.online.load_state_dict(checkpoint["online"])
         agent.target.load_state_dict(checkpoint.get("target", checkpoint["online"]))

@@ -69,7 +69,9 @@ class PrimitiveDQNConfig:
     evaluation_interval: int
     evaluation_episodes: int
     evaluation_seed: int
-    checkpoint_path: str
+    consecutive_turn_penalty: float = 0.03
+    include_previous_action: bool = True
+    checkpoint_path: str = ""
 
     @property
     def name(self) -> str:
@@ -79,14 +81,15 @@ class PrimitiveDQNConfig:
 def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any]:
     """Spawn-safe worker that trains one static primitive DQN."""
     config = PrimitiveDQNConfig(**config_dict)
-    started_at = time.time()
-
     print(
-        f"--> Starting primitive DQN [index {config.index}] "
+        f"[worker on {device}] Starting condition {config.index}: "
         f"features={config.feature_strategy}, reward={config.reward_shaping_strategy}, "
-        f"aux_oracle_weight={config.auxiliary_oracle_loss_weight:g} on {device}",
+        f"aux_weight={config.auxiliary_oracle_loss_weight}, "
+        f"turn_penalty={config.consecutive_turn_penalty}, "
+        f"prev_action={config.include_previous_action} -> {config.checkpoint_path}",
         flush=True,
     )
+    started_at = time.time()
 
     def progress(
         episode: int,
@@ -214,6 +217,8 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
             "primitive_dqn_config": config_dict,
             "device": device,
         },
+        consecutive_turn_penalty=config.consecutive_turn_penalty,
+        include_previous_action=config.include_previous_action,
     )
 
     elapsed_seconds = round(time.time() - started_at, 2)
@@ -292,6 +297,17 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--consecutive_turn_penalty",
+        type=float,
+        default=0.03,
+        help="Penalty applied when two turns are taken consecutively (default: 0.03).",
+    )
+    parser.add_argument(
+        "--no_previous_action",
+        action="store_true",
+        help="Disable previous action history in state representation.",
+    )
+    parser.add_argument(
         "--indices",
         default=None,
         help=(
@@ -338,6 +354,8 @@ def main() -> None:
             evaluation_interval=args.evaluation_interval,
             evaluation_episodes=args.evaluation_episodes,
             evaluation_seed=args.evaluation_seed,
+            consecutive_turn_penalty=args.consecutive_turn_penalty,
+            include_previous_action=not args.no_previous_action,
             checkpoint_path=str(
                 Path(args.checkpoint_dir)
                 / (

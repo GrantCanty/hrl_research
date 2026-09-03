@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Deque
 
 import numpy as np
 
@@ -72,14 +73,17 @@ def train_navigation_dqn(
     successful_replay_fraction: float = 0.0,
     train_frequency: int = 4, target_update_interval: int = 2_000,
     target_update_tau: float = 0.005,
-    checkpoint_path: str | Path, device: str | None = None,
-    progress: Callable[[int, float, dict[str, float | int | None]], None] | None = None,
     evaluation_interval: int = 500, evaluation_episodes: int = 100,
     evaluation_seed: int = 100_000,
+    checkpoint_path: str | Path = "checkpoints/primitive_navigation_dqn.pt",
+    device: str | None = None,
+    progress: Callable[[int, float, dict[str, float | int | None]], None] | None = None,
     evaluation_progress: Callable[[int, dict[str, object], bool], None] | None = None,
-    checkpoint_metadata: dict[str, object] | None = None,
+    checkpoint_metadata: dict[str, Any] | None = None,
+    consecutive_turn_penalty: float = 0.03,
+    include_previous_action: bool = True,
 ) -> GoalConditionedDQN:
-    """Train on stationary, randomly sampled subgoals with progress shaping."""
+    """Train a goal-conditioned Double DQN on one fixed navigation condition."""
     if evaluation_interval <= 0:
         raise ValueError("evaluation_interval must be positive")
     if not 0.0 <= min_epsilon <= 1.0:
@@ -95,55 +99,70 @@ def train_navigation_dqn(
         raise ValueError(
             "The auxiliary oracle-action loss requires bfs_action_oracle shaping."
         )
+    checkpoint_path = Path(checkpoint_path)
     env = DynamicGoalEnv(
-        grid_size=grid_size, num_keys=num_keys, layout=layout,
+        grid_size=grid_size,
+        num_keys=num_keys,
+        layout=layout,
         max_steps=max_steps,
-        goal_change_config={"fixed_change_step": max_steps + 1}, seed=seed,
+        goal_change_config={"fixed_change_step": max_steps + 1},
+        seed=seed,
     )
+    goal_names = list(env.goal_colors)
     agent = GoalConditionedDQN(
-        env.goal_colors, grid_size, hidden_dim=hidden_dim,
-        learning_rate=learning_rate, gamma=gamma, seed=seed, device=device,
+        goal_names,
+        grid_size,
+        hidden_dim=hidden_dim,
+        learning_rate=learning_rate,
+        gamma=gamma,
+        seed=seed,
+        device=device,
         feature_strategy=feature_strategy,
         auxiliary_oracle_loss_weight=auxiliary_oracle_loss_weight,
         replay_capacity=replay_capacity,
         replay_warmup=replay_warmup,
         successful_replay_fraction=successful_replay_fraction,
+        include_previous_action=include_previous_action,
     )
-    recent_success: list[float] = []
-    metrics_history: list[dict[str, float | int | None]] = []
-    total_successes = 0
-    total_environment_return = 0.0
-    total_shaped_return = 0.0
-    total_steps = 0
-    last_update_loss: float | None = None
-    total_loss = 0.0
-    total_td_loss = 0.0
-    total_auxiliary_loss = 0.0
-    total_loss_updates = 0
-    total_auxiliary_updates = 0
-    reporting_loss = 0.0
-    reporting_td_loss = 0.0
-    reporting_auxiliary_loss = 0.0
-    reporting_loss_updates = 0
-    reporting_auxiliary_updates = 0
-    accepted_transitions = 0
-    duplicate_transitions_skipped = 0
+    metrics_history: list[dict[str, object]] = []
     evaluation_history: list[dict[str, object]] = []
-    best_selection_score = (float("-inf"),) * 3
-    best_oracle_selection_score = (float("-inf"),) * 3
-    best_evaluation_success = -1.0
+    recent_success: Deque[int] = deque(maxlen=100)
+    best_selection_score: tuple[float, float, float] = (
+        float("-inf"), float("-inf"), float("-inf")
+    )
+    best_oracle_selection_score: tuple[float, float, float] = (
+        float("-inf"), float("-inf"), float("-inf")
+    )
+    best_evaluation_success = 0.0
+    best_evaluation_episode = 0
     best_evaluation_oracle_agreement: float | None = None
     best_evaluation_mean_steps_on_success: float | None = None
-    best_evaluation_episode = 0
-    best_oracle_agreement = -1.0
-    best_oracle_evaluation_success = -1.0
+    best_oracle_agreement = float("-inf")
+    best_oracle_evaluation_success = 0.0
     best_oracle_evaluation_episode = 0
+    accepted_transitions = 0
+    duplicate_transitions_skipped = 0
+    total_loss = 0.0
+    total_loss_updates = 0
+    reporting_loss = 0.0
+    reporting_loss_updates = 0
+    total_td_loss = 0.0
+    reporting_td_loss = 0.0
+    total_auxiliary_loss = 0.0
+    total_auxiliary_updates = 0
+    reporting_auxiliary_loss = 0.0
+    reporting_auxiliary_updates = 0
+    last_update_loss: float | None = None
+    total_successes = 0
+    total_steps = 0
+    total_environment_return = 0.0
+    total_shaped_return = 0.0
     base_metadata = dict(checkpoint_metadata or {})
     base_metadata["reward_shaping_description"] = reward_shaping_description(
         reward_shaping_strategy
     )
     for episode in range(episodes):
-        _, _ = env.reset(seed=seed + episode)
+        env.reset(seed=seed + episode)
         target = env.goal_colors[episode % len(env.goal_colors)]
         env.current_goal = target
         env.mission = f"pick up the {target} key"
@@ -160,7 +179,9 @@ def train_navigation_dqn(
         episode_steps = 0
         episode_replay_transitions: list[Transition] = []
         episode_transition_signatures: set[tuple] = set()
+        prev_action: int | None = None
         for _ in range(max_steps):
+            state["prev_action"] = prev_action
             old_distance = (
                 action_oracle.distance(state)
                 if action_oracle is not None
@@ -181,6 +202,7 @@ def train_navigation_dqn(
             action = agent.act(state, target, epsilon=epsilon)
             _, reward, terminated, truncated, _ = env.step(action)
             next_state = env.get_grid_state()
+            next_state["prev_action"] = action
             new_distance = (
                 action_oracle.distance(next_state)
                 if action_oracle is not None
@@ -189,11 +211,18 @@ def train_navigation_dqn(
                 )
             )
             success = next_state.get("carrying") == target or (terminated and reward > 0)
+            consecutive_turn = (
+                consecutive_turn_penalty > 0.0
+                and action in (0, 1)
+                and prev_action in (0, 1)
+            )
+            turn_penalty = -consecutive_turn_penalty if consecutive_turn else 0.0
             shaped_reward = (
                 float(reward)
                 + progress_reward(old_distance, new_distance)
                 - STEP_PENALTY
                 + invalid_action_penalty(action, state, next_state)
+                + turn_penalty
             )
             terminal = success or truncated
             encoded_state = agent.encode(state, target)
@@ -251,6 +280,7 @@ def train_navigation_dqn(
             episode_environment_return += float(reward)
             episode_steps += 1
             state = next_state
+            prev_action = action
             done = terminal
             if done:
                 break
