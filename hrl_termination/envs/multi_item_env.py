@@ -64,11 +64,12 @@ class MultiItemEnv(DynamicGoalEnv):
             num_keys=num_keys,
             layout=layout,
             max_steps=max_steps,
-            goal_change_config=goal_change_config,
+            goal_change_config=None,  # Decouple: parent DynamicGoalEnv must not run single-goal changes
             render_mode=render_mode,
             seed=seed,
             **kwargs,
         )
+        self._goal_change_config = goal_change_config
         self.order_length = min(order_length, num_keys)
         self.target_order: List[str] = []
         self.collected_items: List[str] = []
@@ -104,7 +105,8 @@ class MultiItemEnv(DynamicGoalEnv):
 
     def step(self, action: int) -> Tuple[dict, float, bool, bool, dict]:
         """Execute primitive action and handle multi-item collection and order changes."""
-        obs, reward, terminated, truncated, info = super().step(action)
+        obs, _, _, truncated, info = super().step(action)
+        terminated = False
 
         self.order_changed_this_step = False
         self.order_change_event = None

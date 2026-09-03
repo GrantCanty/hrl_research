@@ -58,7 +58,7 @@ class ValueBasedMismatch(MismatchDetector):
         option_target_pos = key_positions.get(active_option.target_goal)
 
         if goal_pos is None or option_target_pos is None:
-            return float("inf")
+            return 1.0
 
         # V_g(s): best possible — go directly to the goal
         dist_to_goal = NavigateToOption.bfs_distance(agent_pos, goal_pos, walkable)
@@ -76,7 +76,11 @@ class ValueBasedMismatch(MismatchDetector):
             )
             dist_via_option = dist_to_option_target + dist_option_target_to_goal
 
+        if dist_to_goal == float("inf") or dist_via_option == float("inf"):
+            return 1.0
+
         # M = V_g - Q_g; since V = -dist, M = (-dist_to_goal) - (-dist_via_option)
         #                                    = dist_via_option - dist_to_goal
         mismatch = dist_via_option - dist_to_goal
-        return max(0.0, float(mismatch))
+        max_dist = max(1.0, float((state.get("width", 13) - 2) + (state.get("height", 13) - 2)))
+        return min(1.0, max(0.0, float(mismatch)) / max_dist)

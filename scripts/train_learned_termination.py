@@ -80,16 +80,21 @@ def evaluate_learned_termination(
                 state = env.get_grid_state()
                 done = terminated or truncated
 
-                # Check mismatch signal
+                # 1. Natural option completion (collected the key / reached goal)
+                if active_option.termination(state) >= 1.0:
+                    break
+
+                # 2. Check mismatch signal and learned termination
                 unfulfilled = state.get("unfulfilled_order", [])
+                current_external_goal = unfulfilled[0] if unfulfilled else chosen_color
                 mismatch = 1.0 if chosen_color not in unfulfilled else 0.0
 
                 should_term = termination_model.should_terminate(
                     state=state,
                     active_option=active_option,
-                    current_goal=chosen_color,
+                    current_goal=current_external_goal,
                     mismatch_signal=mismatch,
-                    step_count=ep_steps,
+                    step_count=active_option.steps_executed,
                 )
 
                 if should_term:
@@ -196,11 +201,26 @@ def main() -> None:
             active_option.reset()
 
             while not done and ep_steps < args.max_steps:
+                # 1. Step low-level option
+                action = active_option.policy(state)
+                obs, reward, terminated, truncated, info = env.step(action)
+                ep_steps += 1
+                state = env.get_grid_state()
+                done = terminated or truncated
+
+                # 2. Natural completion check (reached sub-goal)
+                if active_option.termination(state) >= 1.0 or done:
+                    rewards_history.append(reward)
+                    break
+
+                # 3. Post-transition learned termination decision
                 unfulfilled = state.get("unfulfilled_order", [])
+                current_external_goal = unfulfilled[0] if unfulfilled else chosen_color
                 mismatch = 1.0 if chosen_color not in unfulfilled else 0.0
 
-                # Extract features for termination decision
-                feat = termination_model.extract_features(state, active_option, chosen_color, mismatch)
+                feat = termination_model.extract_features(
+                    state, active_option, current_external_goal, mismatch
+                )
                 feat_t = torch.tensor(feat, dtype=torch.float32, device=args.device).unsqueeze(0)
 
                 with torch.no_grad():
@@ -213,21 +233,10 @@ def main() -> None:
                 else:
                     term_action = 1 if random.random() < prob else 0
 
-                # Natural termination must terminate
-                if active_option.termination(state) >= 1.0:
-                    term_action = 1
-
                 features_history.append(feat)
                 actions_history.append(term_action)
 
-                # Step low level
-                action = active_option.policy(state)
-                obs, reward, terminated, truncated, info = env.step(action)
-                ep_steps += 1
-                state = env.get_grid_state()
-                done = terminated or truncated
-
-                step_penalty = -args.deliberation_cost if (term_action == 1 and active_option.termination(state) < 1.0) else 0.0
+                step_penalty = -args.deliberation_cost if term_action == 1 else 0.0
                 rewards_history.append(reward + step_penalty)
 
                 if term_action == 1:

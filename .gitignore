@@ -28,7 +28,16 @@ MANIFEST
 htmlcov/
 
 # Experiment outputs & results
-results/
+results/*
+!results/big_sweep/
+!results/big_sweep/results/
+!results/big_sweep/results/*/
+results/big_sweep/results/*/*
+!results/big_sweep/results/*/comparison_metrics.json
+!results/big_sweep/results/*.json
+# Model checkpoints
+*.pt
+!checkpoints/primitive_dqns/*.pt
 
 # IDE & OS files
 .DS_Store

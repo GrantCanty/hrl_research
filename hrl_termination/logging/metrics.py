@@ -116,7 +116,7 @@ class MetricsComputer:
         delay_std = float(np.std(delays)) if delays else 0.0
 
         # False positive rate: fraction of decoy/compatible episodes where
-        # option was switched (indicating a false detection)
+        # a termination strategy triggered an early switch (unnecessary interruption)
         decoy_compatible = [
             ep for ep in episodes
             if any(gc.severity in ("decoy", "compatible")
@@ -125,7 +125,10 @@ class MetricsComputer:
         if decoy_compatible:
             false_positives = sum(
                 1 for ep in decoy_compatible
-                if len(ep.option_switches) > 0
+                if any(
+                    (sw.get("reason") if isinstance(sw, dict) else getattr(sw, "reason", "")) == "termination_strategy"
+                    for sw in ep.option_switches
+                )
             )
             fp_rate = false_positives / len(decoy_compatible)
         else:

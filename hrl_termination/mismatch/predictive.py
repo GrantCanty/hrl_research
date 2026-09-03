@@ -53,7 +53,7 @@ class PredictiveMismatch(MismatchDetector):
         goal_pos = key_positions.get(current_goal)
 
         if option_target_pos is None or goal_pos is None:
-            return float("inf")
+            return 1.0
 
         if option_target_pos == goal_pos:
             # Completing this option puts us right at the goal
@@ -61,4 +61,8 @@ class PredictiveMismatch(MismatchDetector):
 
         # BFS distance from option's terminal state to the goal
         dist = NavigateToOption.bfs_distance(option_target_pos, goal_pos, walkable)
-        return float(dist)
+        if dist == float("inf"):
+            return 1.0
+
+        max_dist = max(1.0, float((state.get("width", 13) - 2) + (state.get("height", 13) - 2)))
+        return min(1.0, float(dist) / max_dist)

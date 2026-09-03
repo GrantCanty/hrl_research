@@ -94,10 +94,11 @@ def create_termination_strategy(
         return ValueBasedTermination(deliberation_cost=config.deliberation_cost)
     elif name == "learned":
         return LearnedTermination(
-            num_options=config.num_keys,
-            num_goals=config.num_keys,
-            goal_names=GOAL_COLORS[:config.num_keys],
-            threshold=config.mismatch_threshold,
+            goal_colors=list(GOAL_COLORS[:config.num_keys]),
+            grid_size=config.grid_size,
+            hidden_dim=64,
+            deliberation_cost=config.deliberation_cost,
+            checkpoint_path=getattr(config, "learned_checkpoint", None),
         )
     elif name == "deliberation_cost":
         return DeliberationCostTermination(
@@ -225,6 +226,7 @@ class ExperimentRunner:
         # Reset
         obs, info = env.reset(seed=episode_seed)
         initial_goal = info["current_goal"]
+        initial_agent_pos = tuple(env.agent_pos)
         grid_state = env.get_grid_state()
 
         # Create options library
@@ -256,6 +258,7 @@ class ExperimentRunner:
         option_step_count = 0
         first_goal_change_step = None
         agent_pos_at_change = None
+        deliberation_cost_paid = 0.0
 
         while not done:
             grid_state = env.get_grid_state()
@@ -300,6 +303,9 @@ class ExperimentRunner:
                 switch_reason = "termination_strategy"
 
             if should_switch:
+                if switch_reason == "termination_strategy":
+                    deliberation_cost_paid += config.deliberation_cost
+
                 old_option_name = active_option.name
                 active_option = self.meta_policy.select_option(
                     grid_state, current_goal, options
@@ -357,9 +363,7 @@ class ExperimentRunner:
         final_goal = env.current_goal
         oracle_result = BFSOracle.compute_optimal(
             walkable=grid_state["walkable"],
-            agent_start_pos=tuple(env.agent_pos)
-                if agent_pos_at_change is None
-                else info.get("agent_pos", tuple(env.agent_pos)),
+            agent_start_pos=initial_agent_pos,
             key_positions=grid_state["key_positions"],
             initial_goal=initial_goal,
             goal_change_step=first_goal_change_step,
@@ -372,6 +376,7 @@ class ExperimentRunner:
             success=terminated and reward > 0,
             total_reward=total_reward,
             oracle_steps=oracle_result.total_steps,
+            deliberation_cost_paid=deliberation_cost_paid,
         )
 
         env.close()

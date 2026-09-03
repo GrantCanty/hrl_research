@@ -184,18 +184,21 @@ class DynamicGoalEnv(MiniGridEnv):
             self.mission = f"pick up the {self.current_goal} key"
 
         # Create / reset the goal-change generator now that key_positions are set
-        rng = np.random.default_rng(use_seed)
-        self._goal_generator = GoalChangeGenerator(
-            available_goals=self.goal_colors,
-            key_positions=self.key_positions,
-            rng=rng,
-            **self._goal_change_config,
-        )
-        self._goal_generator.reset(
-            initial_goal=self.current_goal,
-            max_steps=self.max_steps,
-            initial_agent_pos=tuple(self.agent_pos),
-        )
+        if self._goal_change_config:
+            rng = np.random.default_rng(use_seed)
+            self._goal_generator = GoalChangeGenerator(
+                available_goals=self.goal_colors,
+                key_positions=self.key_positions,
+                rng=rng,
+                **self._goal_change_config,
+            )
+            self._goal_generator.reset(
+                initial_goal=self.current_goal,
+                max_steps=self.max_steps,
+                initial_agent_pos=tuple(self.agent_pos),
+            )
+        else:
+            self._goal_generator = None
 
         # Reset tracking
         self.goal_changed_this_step = False

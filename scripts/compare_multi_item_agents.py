@@ -79,6 +79,7 @@ def run_hrl_episode(
     ep_steps = 0
     switches = 0
     done = False
+    termination_strategy.reset()
 
     while not done and ep_steps < max_steps:
         # High-level Master Policy selects next sub-goal option
@@ -94,15 +95,21 @@ def run_hrl_episode(
             state = env.get_grid_state()
             done = terminated or truncated
 
+            # 1. Check natural option completion (key collected / target reached)
+            if active_option.termination(state) >= 1.0:
+                break
+
+            # 2. Objective-aware strategy termination check
             unfulfilled = state.get("unfulfilled_order", [])
+            current_external_goal = unfulfilled[0] if unfulfilled else chosen_color
             mismatch = 1.0 if chosen_color not in unfulfilled else 0.0
 
             should_term = termination_strategy.should_terminate(
                 state=state,
                 active_option=active_option,
-                current_goal=chosen_color,
+                current_goal=current_external_goal,
                 mismatch_signal=mismatch,
-                step_count=ep_steps,
+                step_count=active_option.steps_executed,
                 goal_changed=info.get("order_changed", False),
             )
 

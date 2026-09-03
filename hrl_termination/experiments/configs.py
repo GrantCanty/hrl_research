@@ -44,6 +44,7 @@ class ExperimentConfig:
     # Intra-option policy. ``dqn`` requires a compatible checkpoint.
     intra_option_policy: str = "dqn"  # "dqn" | "bfs" (debug baseline only)
     dqn_checkpoint: Optional[str] = "checkpoints/navigation_dqn.pt"
+    learned_checkpoint: Optional[str] = None
 
     # Experiment
     num_episodes: int = 500
@@ -78,6 +79,7 @@ class ExperimentConfig:
             "deliberation_switch_penalty": self.deliberation_switch_penalty,
             "intra_option_policy": self.intra_option_policy,
             "dqn_checkpoint": self.dqn_checkpoint,
+            "learned_checkpoint": self.learned_checkpoint,
             "num_episodes": self.num_episodes,
             "seed": self.seed,
             "output_dir": self.output_dir,
