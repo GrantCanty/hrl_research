@@ -69,7 +69,8 @@ class MultiItemEnv(DynamicGoalEnv):
             seed=seed,
             **kwargs,
         )
-        self._goal_change_config = goal_change_config
+        self._goal_change_config = None  # Ensure parent generator is never invoked
+        self._multi_goal_change_config = goal_change_config
         self.order_length = min(order_length, num_keys)
         self.target_order: List[str] = []
         self.collected_items: List[str] = []
@@ -79,6 +80,8 @@ class MultiItemEnv(DynamicGoalEnv):
         self.order_change_event: Optional[GoalChangeEvent] = None
         self._decoy_revert_step: Optional[int] = None
         self._decoy_original_order: Optional[List[str]] = None
+        self._goal_change_triggered: bool = False
+        self._scheduled_change_step: Optional[int] = None
 
     def reset(self, *, seed: Optional[int] = None, options: Optional[dict] = None) -> Tuple[dict, dict]:
         obs, info = super().reset(seed=seed, options=options)
@@ -97,10 +100,30 @@ class MultiItemEnv(DynamicGoalEnv):
         self.order_change_event = None
         self._decoy_revert_step = None
         self._decoy_original_order = None
+        self._goal_change_triggered = False
+
+        # Determine scheduled goal change step if configured
+        if self._multi_goal_change_config:
+            mode = self._multi_goal_change_config.get("change_step_mode", "fixed")
+            if mode == "fixed":
+                self._scheduled_change_step = self._multi_goal_change_config.get("fixed_change_step", 35)
+            elif mode == "random":
+                low, high = self._multi_goal_change_config.get("change_step_range", (10, 60))
+                if hasattr(self, "np_random") and self.np_random is not None:
+                    self._scheduled_change_step = int(self.np_random.integers(low, high + 1))
+                else:
+                    self._scheduled_change_step = random.randint(low, high)
+            elif mode == "progress_conditioned":
+                self._scheduled_change_step = None
+            else:
+                self._scheduled_change_step = self._multi_goal_change_config.get("fixed_change_step", 35)
+        else:
+            self._scheduled_change_step = None
 
         info["target_order"] = list(self.target_order)
         info["unfulfilled_order"] = list(self.unfulfilled_order)
         info["collected_items"] = list(self.collected_items)
+        info["scheduled_change_step"] = self._scheduled_change_step
         return obs, info
 
     def step(self, action: int) -> Tuple[dict, float, bool, bool, dict]:
@@ -121,10 +144,23 @@ class MultiItemEnv(DynamicGoalEnv):
             self._decoy_original_order = None
 
         # Check for dynamic order change trigger
-        if self._goal_change_config and not terminated:
-            change_step = self._goal_change_config.get("fixed_change_step", 35)
-            if self.step_count == change_step and len(self.unfulfilled_order) > 0:
-                severity = self._goal_change_config.get("severity", "conflicting")
+        if self._multi_goal_change_config and not terminated and not self._goal_change_triggered:
+            mode = self._multi_goal_change_config.get("change_step_mode", "fixed")
+            should_trigger = False
+            if mode in ("fixed", "random"):
+                if self._scheduled_change_step is not None and self.step_count == self._scheduled_change_step:
+                    should_trigger = True
+            elif mode == "progress_conditioned":
+                if len(self.collected_items) >= 1 and len(self.unfulfilled_order) > 0:
+                    should_trigger = True
+            else:
+                change_step = self._multi_goal_change_config.get("fixed_change_step", 35)
+                if self.step_count == change_step:
+                    should_trigger = True
+
+            if should_trigger and len(self.unfulfilled_order) > 0:
+                self._goal_change_triggered = True
+                severity = self._multi_goal_change_config.get("severity", "conflicting")
                 available_unused = [c for c in self.goal_colors if c not in self.target_order and c in self.key_positions]
                 if available_unused:
                     old_item = self.unfulfilled_order[0] if severity in ("conflicting", "decoy") else self.unfulfilled_order[-1]
@@ -132,7 +168,7 @@ class MultiItemEnv(DynamicGoalEnv):
 
                     if severity == "decoy":
                         self._decoy_original_order = list(self.target_order)
-                        self._decoy_revert_step = self.step_count + self._goal_change_config.get("decoy_duration", 10)
+                        self._decoy_revert_step = self.step_count + self._multi_goal_change_config.get("decoy_duration", 10)
 
                     idx = self.target_order.index(old_item)
                     self.target_order[idx] = new_item

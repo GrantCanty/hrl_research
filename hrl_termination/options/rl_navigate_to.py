@@ -15,6 +15,7 @@ class RLNavigateToOption(Option):
         self._steps_executed: int = 0
         self._anti_oscillation: bool = anti_oscillation
         self._recent_positions: list[tuple[int, int]] = []
+        self._prev_action: int | None = None
 
     @property
     def target_goal(self) -> str:
