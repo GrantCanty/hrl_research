@@ -153,7 +153,10 @@ def main() -> None:
 
     # Load / initialize Master Meta-Policy
     meta_policy = SMDPMetaPolicyDQN(goal_colors=goal_colors, grid_size=args.grid_size, device=args.device)
-    if args.meta_checkpoint and Path(args.meta_checkpoint).exists():
+    if args.meta_checkpoint:
+        if not Path(args.meta_checkpoint).exists():
+            raise FileNotFoundError(f"Meta-policy checkpoint not found: {args.meta_checkpoint}")
+        print(f"Loading Master Meta-Policy from {args.meta_checkpoint}...")
         meta_policy.load(args.meta_checkpoint)
 
     # Initialize strategies
@@ -167,7 +170,10 @@ def main() -> None:
         "delib_cost_5": DeliberationCostTermination(base_cost=5.0),
     }
 
-    if args.learned_checkpoint and Path(args.learned_checkpoint).exists():
+    if args.learned_checkpoint:
+        if not Path(args.learned_checkpoint).exists():
+            raise FileNotFoundError(f"Learned termination checkpoint not found: {args.learned_checkpoint}")
+        print(f"Loading Learned Termination controller from {args.learned_checkpoint}...")
         strategies["learned"] = LearnedTermination(
             goal_colors=goal_colors,
             grid_size=args.grid_size,
