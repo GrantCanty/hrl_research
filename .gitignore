@@ -37,7 +37,7 @@ results/big_sweep/results/*/*
 !results/big_sweep/results/*.json
 # Model checkpoints
 *.pt
-!checkpoints/primitive_dqns/*.pt
+!checkpoints/*/*.pt
 
 # IDE & OS files
 .DS_Store
