@@ -37,7 +37,11 @@ Known limitation
 Under ``progress_conditioned`` trigger timing the generator fires as a function
 of the acting agent's own trajectory, so the oracle's rollout determines *when*
 its own goal change happens; its change step need not equal the evaluated
-agent's.  Regret is then measured against "the best an instantly-replanning
+agent's.  Because compatible/conflicting severity is now chosen by the detour a
+candidate key imposes from the position the change fires at, a different firing
+step can also mean a different new goal colour unless
+``selection_reference="initial_agent"`` pins the reference to the reset
+position.  Regret is then measured against "the best an instantly-replanning
 agent could have done in its own episode", not against a step-for-step matched
 schedule.  Fixed-step and uniform-random timing are matched exactly.
 """

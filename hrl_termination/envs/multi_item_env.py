@@ -19,9 +19,12 @@ from minigrid.minigrid_env import MiniGridEnv
 
 from hrl_termination.envs.dynamic_goal_env import GOAL_COLORS, DynamicGoalEnv
 from hrl_termination.envs.goal_change_generator import (
+    UNREACHABLE,
     ChangeSeverity,
     GoalChangeEvent,
     TriggerMode,
+    grid_distance,
+    select_by_detour,
 )
 
 
@@ -42,7 +45,14 @@ class MultiItemEnv(DynamicGoalEnv):
     max_steps : int
         Maximum steps before timeout (default 250).
     goal_change_config : dict, optional
-        Configuration for mid-episode order change events.
+        Configuration for mid-episode order change events. Recognised keys:
+        ``change_step_mode`` ("fixed" | "random" | "progress_conditioned"),
+        ``fixed_change_step``, ``change_step_range``, ``severity``,
+        ``decoy_duration``, ``progress_threshold`` (fraction of the BFS
+        distance to the nearest outstanding item the agent must cover before a
+        progress-conditioned change fires, default 0.5),
+        ``compatible_max_detour`` (default 2) and ``conflicting_min_detour``
+        (default 4), the detour tolerances used to pick the replacement item.
     seed : int, optional
         Random seed.
     """
@@ -82,6 +92,13 @@ class MultiItemEnv(DynamicGoalEnv):
         self._decoy_original_order: Optional[List[str]] = None
         self._goal_change_triggered: bool = False
         self._scheduled_change_step: Optional[int] = None
+        # Progress-conditioned triggering state: the item the agent is assumed
+        # to pursue (nearest outstanding one at reset) and the BFS distance to
+        # it from the reset position.
+        self._progress_target: Optional[str] = None
+        self._progress_baseline: Optional[int] = None
+        self._walkable = None
+        self.order_change_skip_reason: Optional[str] = None
 
     def reset(self, *, seed: Optional[int] = None, options: Optional[dict] = None) -> Tuple[dict, dict]:
         obs, info = super().reset(seed=seed, options=options)
@@ -101,6 +118,14 @@ class MultiItemEnv(DynamicGoalEnv):
         self._decoy_revert_step = None
         self._decoy_original_order = None
         self._goal_change_triggered = False
+        self.order_change_skip_reason = None
+
+        # Walls are static for the episode, so one snapshot serves every BFS
+        # query made by the trigger and the severity selection.
+        self._walkable = super().get_grid_state()["walkable"]
+        self._progress_target, self._progress_baseline = self._nearest_outstanding(
+            tuple(self.agent_pos)
+        )
 
         # Determine scheduled goal change step if configured
         if self._multi_goal_change_config:
@@ -124,7 +149,76 @@ class MultiItemEnv(DynamicGoalEnv):
         info["unfulfilled_order"] = list(self.unfulfilled_order)
         info["collected_items"] = list(self.collected_items)
         info["scheduled_change_step"] = self._scheduled_change_step
+        info["progress_target"] = self._progress_target
+        info["progress_baseline"] = self._progress_baseline
         return obs, info
+
+    # ------------------------------------------------------------------
+    # Progress-conditioned triggering
+    # ------------------------------------------------------------------
+
+    def _nearest_outstanding(
+        self, from_pos: Tuple[int, int]
+    ) -> Tuple[Optional[str], Optional[int]]:
+        """Closest still-required item by BFS, and its distance from ``from_pos``."""
+        best_color: Optional[str] = None
+        best_dist: Optional[int] = None
+        for color in self.unfulfilled_order:
+            pos = self.key_positions.get(color)
+            if pos is None:
+                continue
+            dist = grid_distance(from_pos, pos, self._walkable)
+            if dist >= UNREACHABLE:
+                continue
+            if best_dist is None or dist < best_dist:
+                best_color, best_dist = color, dist
+        return best_color, best_dist
+
+    def _progress_condition_met(self) -> bool:
+        """True once the agent has covered enough of the way to its item.
+
+        The environment does not know which item the agent is pursuing, so
+        progress is measured against the item that was nearest at reset:
+        the change fires when the BFS distance to that item has shrunk by
+        ``progress_threshold`` of the reset distance, or when the item is
+        collected, whichever comes first.
+        """
+        if not self.unfulfilled_order:
+            return False
+        color = self._progress_target
+        if color is None:
+            # Nothing measurable to make progress on: fire straight away.
+            return True
+        if color in self.collected_items:
+            return True
+        baseline = self._progress_baseline
+        if baseline is None or baseline <= 0 or baseline >= UNREACHABLE:
+            return True
+        pos = self.key_positions.get(color)
+        if pos is None:
+            # The key left the floor (collected), which counts as arrival.
+            return True
+        remaining = grid_distance(tuple(self.agent_pos), pos, self._walkable)
+        if remaining >= UNREACHABLE:
+            return False
+        threshold = float(
+            (self._multi_goal_change_config or {}).get("progress_threshold", 0.5)
+        )
+        return (1.0 - remaining / baseline) >= threshold
+
+    def progress_fraction(self) -> Optional[float]:
+        """Fraction of the reset-time distance to the tracked item covered so far."""
+        color = self._progress_target
+        baseline = self._progress_baseline
+        if color is None or not baseline or baseline >= UNREACHABLE:
+            return None
+        pos = self.key_positions.get(color)
+        if pos is None or color in self.collected_items:
+            return 1.0
+        remaining = grid_distance(tuple(self.agent_pos), pos, self._walkable)
+        if remaining >= UNREACHABLE:
+            return None
+        return 1.0 - remaining / baseline
 
     def step(self, action: int) -> Tuple[dict, float, bool, bool, dict]:
         """Execute primitive action and handle multi-item collection and order changes."""
@@ -151,20 +245,45 @@ class MultiItemEnv(DynamicGoalEnv):
                 if self._scheduled_change_step is not None and self.step_count == self._scheduled_change_step:
                     should_trigger = True
             elif mode == "progress_conditioned":
-                if len(self.collected_items) >= 1 and len(self.unfulfilled_order) > 0:
-                    should_trigger = True
+                should_trigger = self._progress_condition_met()
             else:
                 change_step = self._multi_goal_change_config.get("fixed_change_step", 35)
                 if self.step_count == change_step:
                     should_trigger = True
 
             if should_trigger and len(self.unfulfilled_order) > 0:
-                self._goal_change_triggered = True
                 severity = self._multi_goal_change_config.get("severity", "conflicting")
-                available_unused = [c for c in self.goal_colors if c not in self.target_order and c in self.key_positions]
-                if available_unused:
-                    old_item = self.unfulfilled_order[0] if severity in ("conflicting", "decoy") else self.unfulfilled_order[-1]
-                    new_item = available_unused[0]
+                available_unused = {
+                    c: self.key_positions[c]
+                    for c in self.goal_colors
+                    if c not in self.target_order and c in self.key_positions
+                }
+                old_item = self.unfulfilled_order[0] if severity in ("conflicting", "decoy") else self.unfulfilled_order[-1]
+                # The replacement is chosen by how far it pulls the agent off
+                # its shortest path to the item being replaced: compatible
+                # items sit on that path, conflicting ones far from it.
+                new_item, detour, skip_reason = select_by_detour(
+                    candidates=available_unused,
+                    agent_pos=tuple(self.agent_pos),
+                    target_pos=self.key_positions.get(old_item),
+                    walkable=self._walkable,
+                    severity=ChangeSeverity(severity),
+                    compatible_max_detour=self._multi_goal_change_config.get(
+                        "compatible_max_detour", 2
+                    ),
+                    conflicting_min_detour=self._multi_goal_change_config.get(
+                        "conflicting_min_detour", 4
+                    ),
+                    rng=self.np_random,
+                )
+                if new_item is None:
+                    # No unused item matched the requested severity, so the
+                    # order stays as it is; the reason is reported in info so
+                    # experiments can count episodes without a valid change.
+                    self.order_change_skip_reason = skip_reason
+                else:
+                    self._goal_change_triggered = True
+                    self.order_change_skip_reason = None
 
                     if severity == "decoy":
                         self._decoy_original_order = list(self.target_order)
@@ -181,6 +300,7 @@ class MultiItemEnv(DynamicGoalEnv):
                         severity=ChangeSeverity(severity),
                         is_decoy=(severity == "decoy"),
                         decoy_revert_step=self._decoy_revert_step,
+                        detour=detour,
                     )
                     self.order_change_event = event
                     self.order_change_history.append(event)
@@ -223,6 +343,10 @@ class MultiItemEnv(DynamicGoalEnv):
         info["collected_items"] = list(self.collected_items)
         info["order_changed"] = self.order_changed_this_step
         info["order_change_event"] = self.order_change_event
+        # Set when the trigger fired but no unused item matched the requested
+        # severity (e.g. "no_compatible_candidate"), so the order did not change.
+        info["goal_change_skipped"] = self.order_change_skip_reason
+        info["progress_fraction"] = self.progress_fraction()
 
         return obs, step_reward, terminated, truncated, info
 

@@ -101,6 +101,7 @@ class DynamicGoalEnv(MiniGridEnv):
         self.goal_changed_this_step: bool = False
         self.goal_change_event: Optional[GoalChangeEvent] = None
         self.goal_change_history: List[GoalChangeEvent] = []
+        self.goal_change_skip_reason: Optional[str] = None
 
         # Goal-change generator (created in reset, once key positions are known)
         self._goal_generator: Optional[GoalChangeGenerator] = None
@@ -196,6 +197,7 @@ class DynamicGoalEnv(MiniGridEnv):
                 initial_goal=self.current_goal,
                 max_steps=self.max_steps,
                 initial_agent_pos=tuple(self.agent_pos),
+                walkable=self.get_grid_state()["walkable"],
             )
         else:
             self._goal_generator = None
@@ -204,6 +206,7 @@ class DynamicGoalEnv(MiniGridEnv):
         self.goal_changed_this_step = False
         self.goal_change_event = None
         self.goal_change_history = []
+        self.goal_change_skip_reason = None
         self.step_count_internal = 0
 
         # Build extended observation
@@ -225,8 +228,17 @@ class DynamicGoalEnv(MiniGridEnv):
         # Check for goal change
         self.goal_changed_this_step = False
         self.goal_change_event = None
+        self.goal_change_skip_reason = None
 
-        if self._goal_generator is not None and not terminated:
+        # A change (or a decoy revert) landing on the very step the agent picks
+        # up the goal key would retroactively invalidate a completed objective,
+        # so the generator is not consulted once the goal has been reached.
+        goal_reached = (
+            self.carrying is not None
+            and getattr(self.carrying, "color", None) == self.current_goal
+        )
+
+        if self._goal_generator is not None and not terminated and not goal_reached:
             event = self._goal_generator.step(
                 current_step=self.step_count,
                 agent_pos=tuple(self.agent_pos),
@@ -238,6 +250,7 @@ class DynamicGoalEnv(MiniGridEnv):
                 self.goal_change_event = event
                 self.goal_change_history.append(event)
                 self.mission = f"pick up the {self.current_goal} key"
+            self.goal_change_skip_reason = self._goal_generator.last_skip_reason
 
         # Reward: +1 only when agent picks up the key matching current goal.
         # MiniGrid's default step() handles pick_up action and sets
@@ -256,6 +269,10 @@ class DynamicGoalEnv(MiniGridEnv):
         info["current_goal"] = self.current_goal
         info["goal_changed"] = self.goal_changed_this_step
         info["goal_change_event"] = self.goal_change_event
+        # Reason the most recent trigger attempt produced no change (e.g.
+        # "no_compatible_candidate"), or None if the last attempt succeeded or
+        # the trigger has not fired yet.
+        info["goal_change_skipped"] = self.goal_change_skip_reason
         info["key_positions"] = dict(self.key_positions)
         info["goal_rooms"] = dict(self.goal_rooms)
         info["agent_room"] = self.room_for_position(tuple(self.agent_pos))

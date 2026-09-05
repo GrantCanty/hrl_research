@@ -15,16 +15,19 @@ class ExperimentConfig:
     """Configuration for a single experiment run."""
 
     # Environment
-    grid_size: int = 8
+    grid_size: int = 13
     num_keys: int = 4
     key_positions: str = "random"       # or list of (x,y) tuples
-    layout: str = "open"                # "open" | "four_rooms"
-    max_steps: int = 100
+    layout: str = "four_rooms"          # "open" | "four_rooms"
+    max_steps: int = 150
 
     # Goal change
-    goal_change_mode: str = "fixed_step"  # "uniform_random" | "progress_conditioned"
+    goal_change_mode: str = "progress_conditioned"  # "fixed_step" | "uniform_random"
     goal_change_step: int = 25
     goal_change_window: Tuple[int, int] = (10, 50)
+    # Fraction of the BFS distance to the original goal the agent must cover
+    # before a progress-conditioned change fires.
+    progress_threshold: float = 0.5
     goal_selection_reference: str = "current_agent"  # "initial_agent" enables matched comparisons
     change_severity: str = "conflicting"  # "compatible" | "decoy"
     num_switches: int = 1
@@ -66,6 +69,7 @@ class ExperimentConfig:
             "goal_change_mode": self.goal_change_mode,
             "goal_change_step": self.goal_change_step,
             "goal_change_window": self.goal_change_window,
+            "progress_threshold": self.progress_threshold,
             "goal_selection_reference": self.goal_selection_reference,
             "change_severity": self.change_severity,
             "num_switches": self.num_switches,
@@ -110,12 +114,13 @@ class SweepConfig:
     ])
 
     # Fixed parameters (not swept)
-    grid_size: int = 8
+    grid_size: int = 13
     num_keys: int = 4
-    layout: str = "open"
-    max_steps: int = 100
-    goal_change_mode: str = "fixed_step"
+    layout: str = "four_rooms"
+    max_steps: int = 150
+    goal_change_mode: str = "progress_conditioned"
     goal_change_step: int = 25
+    progress_threshold: float = 0.5
     goal_selection_reference: str = "current_agent"
     num_episodes: int = 500
     base_seed: int = 42
@@ -173,6 +178,7 @@ class SweepConfig:
                                 max_steps=self.max_steps,
                                 goal_change_mode=self.goal_change_mode,
                                 goal_change_step=self.goal_change_step,
+                                progress_threshold=self.progress_threshold,
                                 goal_selection_reference=self.goal_selection_reference,
                                 change_severity=severity,
                                 mismatch_type=mismatch_type,

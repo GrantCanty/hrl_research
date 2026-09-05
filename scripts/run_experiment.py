@@ -37,14 +37,26 @@ def parse_args() -> argparse.Namespace:
     )
 
     # Environment
-    parser.add_argument("--grid_size", type=int, default=8)
+    parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--num_keys", type=int, default=4)
-    parser.add_argument("--layout", choices=["open", "four_rooms"], default="open")
-    parser.add_argument("--max_steps", type=int, default=100)
+    parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
+    parser.add_argument("--max_steps", type=int, default=150)
 
     # Goal change
-    parser.add_argument("--goal_change_mode", type=str, default="fixed_step")
-    parser.add_argument("--goal_change_step", type=int, default=25)
+    parser.add_argument(
+        "--goal_change_mode", type=str, default="progress_conditioned",
+        choices=["fixed_step", "uniform_random", "progress_conditioned"],
+    )
+    parser.add_argument("--goal_change_step", type=int, default=25,
+                        help="Change step for --goal_change_mode fixed_step.")
+    parser.add_argument(
+        "--progress_threshold", type=float, default=0.5,
+        help=(
+            "Fraction of the BFS distance from the agent's reset position to "
+            "the original goal key that must be covered before a "
+            "progress_conditioned change fires."
+        ),
+    )
     parser.add_argument("--goal_selection_reference", choices=["current_agent", "initial_agent"], default="current_agent")
     parser.add_argument("--change_severity", type=str, default="conflicting")
     parser.add_argument("--num_switches", type=int, default=1,
@@ -126,6 +138,7 @@ def main():
                 max_steps=args.max_steps,
                 goal_change_mode=args.goal_change_mode,
                 goal_change_step=args.goal_change_step,
+                progress_threshold=args.progress_threshold,
                 goal_selection_reference=args.goal_selection_reference,
                 change_severity=args.change_severity,
                 num_switches=args.num_switches,
@@ -170,6 +183,7 @@ def main():
             max_steps=args.max_steps,
             goal_change_mode=args.goal_change_mode,
             goal_change_step=args.goal_change_step,
+            progress_threshold=args.progress_threshold,
             goal_selection_reference=args.goal_selection_reference,
             change_severity=args.change_severity,
             num_switches=args.num_switches,
