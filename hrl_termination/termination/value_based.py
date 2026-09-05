@@ -12,11 +12,78 @@ Reference: hrl_report.tex Section 9.2 — Strategy 4.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
+from hrl_termination.mismatch.multi_item import (
+    UNREACHABLE,
+    bfs_distance,
+    nearest_item,
+    unfulfilled_objective,
+)
 from hrl_termination.options.base_option import Option
 from hrl_termination.options.navigate_to import NavigateToOption
 from hrl_termination.termination.base_termination import TerminationStrategy
+
+
+def multi_item_switch_gain(
+    state: dict,
+    option_target_color: str,
+    unfulfilled: list,
+) -> Optional[float]:
+    """Return ``q_switch − q_continue`` for a set-valued objective.
+
+    Two regimes, matching the fact that the multi-item order is an *unordered*
+    set (collecting any outstanding item makes progress):
+
+    * the option's target is still required — continuing means walking to it,
+      switching means walking to the closest *other* outstanding item, so
+      ``q_continue = −d(agent→target)`` and
+      ``q_switch = −min_{u ≠ target} d(agent→u)``;
+    * the option's target is no longer required — continuing means finishing an
+      obsolete option and only then heading for an outstanding item, so
+      ``q_continue = −[d(agent→target) + d(target→nearest)]`` and
+      ``q_switch = −d(agent→nearest)`` (the detour formulation).
+
+    Returns ``None`` when the comparison is undefined (order complete, no
+    alternative, or unreachable geometry), meaning "do not terminate".
+    """
+    if not unfulfilled:
+        return None
+
+    agent_pos = state["agent_pos"]
+    key_positions = state["key_positions"]
+    walkable = state["walkable"]
+
+    if option_target_color in unfulfilled:
+        target_pos = key_positions.get(option_target_color)
+        if target_pos is None:
+            return None
+        dist_continue = bfs_distance(agent_pos, target_pos, walkable)
+        others = [c for c in unfulfilled if c != option_target_color]
+        if not others:
+            return None
+        _, dist_switch = nearest_item(agent_pos, others, key_positions, walkable)
+        if dist_continue >= UNREACHABLE or dist_switch >= UNREACHABLE:
+            return None
+        return float(dist_continue - dist_switch)
+
+    # Option target is off-objective: compare against the nearest required item.
+    best_color, dist_switch = nearest_item(
+        agent_pos, unfulfilled, key_positions, walkable
+    )
+    if best_color is None or dist_switch >= UNREACHABLE:
+        return None
+    target_pos = key_positions.get(option_target_color)
+    if target_pos is None:
+        # Obsolete option whose key is gone: switching is unambiguously better.
+        return float("inf")
+    best_pos = key_positions[best_color]
+    dist_to_target = bfs_distance(agent_pos, target_pos, walkable)
+    dist_target_to_best = bfs_distance(target_pos, best_pos, walkable)
+    if dist_to_target >= UNREACHABLE or dist_target_to_best >= UNREACHABLE:
+        return float("inf")
+    dist_continue = dist_to_target + dist_target_to_best
+    return float(dist_continue - dist_switch)
 
 
 class ValueBasedTermination(TerminationStrategy):
@@ -59,6 +126,17 @@ class ValueBasedTermination(TerminationStrategy):
         # Check natural termination
         if active_option.termination(state) >= 1.0:
             return True
+
+        # Set-valued objective (multi-item track): compare against the whole
+        # outstanding order rather than a single colour.
+        unfulfilled = unfulfilled_objective(state)
+        if unfulfilled is not None:
+            gain = multi_item_switch_gain(
+                state, active_option.target_goal, unfulfilled
+            )
+            if gain is None:
+                return False
+            return gain > self.deliberation_cost
 
         # If option already targets the right goal, no need to switch
         if active_option.target_goal == current_goal:

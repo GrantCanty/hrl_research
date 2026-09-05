@@ -14,9 +14,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from hrl_termination.mismatch.multi_item import unfulfilled_objective
 from hrl_termination.options.base_option import Option
 from hrl_termination.options.navigate_to import NavigateToOption
 from hrl_termination.termination.base_termination import TerminationStrategy
+from hrl_termination.termination.value_based import multi_item_switch_gain
 
 
 class DeliberationCostTermination(TerminationStrategy):
@@ -80,6 +82,28 @@ class DeliberationCostTermination(TerminationStrategy):
             self._num_switches += 1
             return True
 
+        # Compute adaptive deliberation cost
+        zeta_adaptive = (
+            self.base_cost
+            + self.step_penalty * step_count
+            + self.switch_penalty * self._num_switches
+        )
+
+        # Set-valued objective (multi-item track): compare against the whole
+        # outstanding order rather than a single colour.  See
+        # ``multi_item_switch_gain`` for the two regimes.
+        unfulfilled = unfulfilled_objective(state)
+        if unfulfilled is not None:
+            gain = multi_item_switch_gain(
+                state, active_option.target_goal, unfulfilled
+            )
+            if gain is None:
+                return False
+            should_switch = gain > zeta_adaptive
+            if should_switch:
+                self._num_switches += 1
+            return should_switch
+
         # If option already targets the right goal, no need to switch
         if active_option.target_goal == current_goal:
             return False
@@ -93,13 +117,6 @@ class DeliberationCostTermination(TerminationStrategy):
 
         if goal_pos is None:
             return False
-
-        # Compute adaptive deliberation cost
-        zeta_adaptive = (
-            self.base_cost
-            + self.step_penalty * step_count
-            + self.switch_penalty * self._num_switches
-        )
 
         # Q_g(s, o_new): value of switching
         q_switch = -NavigateToOption.bfs_distance(agent_pos, goal_pos, walkable)
