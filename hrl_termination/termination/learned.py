@@ -80,12 +80,17 @@ class LearnedTermination(TerminationStrategy):
         lr: float = 1e-3,
         device: str = "cpu",
         checkpoint_path: Optional[str] = None,
+        seed: Optional[int] = None,
+        tie_margin: Optional[float] = None,
         advantage_type: Optional[str] = None,
     ):
         self.goal_colors = list(goal_colors)
         self.grid_size = grid_size
         self.deliberation_cost = deliberation_cost
         self.advantage_type = advantage_type
+        # Training provenance, written into the checkpoint by save().
+        self.train_seed = seed
+        self.train_tie_margin = tie_margin
         self.device = torch.device(device)
 
         dummy_s = extract_smdp_features({"agent_pos": (1, 1)}, self.goal_colors, self.grid_size)
@@ -209,17 +214,34 @@ class LearnedTermination(TerminationStrategy):
             "grid_size": self.grid_size,
             "deliberation_cost": self.deliberation_cost,
             "advantage_type": self.advantage_type,
+            "seed": self.train_seed,
+            "tie_margin": self.train_tie_margin,
         }, path)
 
     def load(self, path: str) -> None:
-        """Load model weights.
+        """Load model weights and restore the metadata that defines the model.
 
-        ``advantage_type`` is absent from checkpoints saved before it was
-        recorded; those load unchanged and keep whatever value the instance was
-        constructed with.
+        ``deliberation_cost`` and ``advantage_type`` are properties of the
+        trained network, not of the caller, so they are restored from the
+        checkpoint; a mismatch with the constructor arguments is reported
+        because it usually means a checkpoint is being displayed under the
+        wrong label.  Fields absent from older checkpoints keep the constructor
+        values.
         """
         data = torch.load(path, map_location=self.device)
         self.network.load_state_dict(data["network"])
+        saved_cost = data.get("deliberation_cost")
+        if saved_cost is not None and abs(float(saved_cost) - float(self.deliberation_cost)) > 1e-9:
+            print(
+                f"[LearnedTermination] checkpoint {path} was trained with "
+                f"deliberation_cost={saved_cost:g}; overriding the requested "
+                f"{self.deliberation_cost:g} so the label matches the model."
+            )
+            self.deliberation_cost = float(saved_cost)
         if data.get("advantage_type") is not None:
             self.advantage_type = data["advantage_type"]
+        if data.get("seed") is not None:
+            self.train_seed = data["seed"]
+        if data.get("tie_margin") is not None:
+            self.train_tie_margin = data["tie_margin"]
         self._trained = True

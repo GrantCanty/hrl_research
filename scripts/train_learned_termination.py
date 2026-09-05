@@ -207,15 +207,32 @@ def main() -> None:
     parser.add_argument("--max_steps", type=int, default=250)
     parser.add_argument("--eval_interval", type=int, default=200)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Seeds every RNG this script uses; same arguments => identical checkpoint.")
+    parser.add_argument("--tie_margin", type=float, default=0.05,
+                        help="Primitive DQN near-tie margin (Q units), as in the benchmarks; 0 = argmax.")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--checkpoint_out", default="checkpoints/learned_termination.pt")
     args = parser.parse_args()
+
+    # Every source of randomness in this script derives from --seed: the
+    # per-episode change schedule and severity, the exploration coin flips and
+    # the Bernoulli termination sample, replay-batch sampling, and the
+    # termination network's initial weights.  Environments and the primitive's
+    # tie-breaking are seeded separately below.  Two runs with the same
+    # arguments therefore produce identical checkpoints.
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
 
     # 1. Load low-level navigation DQN
     print(f"[1/3] Loading low-level primitive DQN from {args.dqn_checkpoint}...")
     primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
     primitive_agent.eval_mode = True
+    # Same near-tie handling as evaluation, so the option behaviour the
+    # termination model learns against is the one it will be evaluated with.
+    primitive_agent.set_tie_breaking(args.tie_margin, seed=args.seed)
 
     goal_colors = ["red", "blue", "green", "yellow"][:args.num_keys]
     options_dict = {
@@ -235,7 +252,10 @@ def main() -> None:
     else:
         print("[2/3] Using initialized Meta-Policy...")
 
-    # 3. Initialize Learned Termination model
+    # 3. Initialize Learned Termination model.  Loading the primitive DQN
+    # reseeds torch's global generator with its own seed, so reseed here to put
+    # the termination network's initial weights under --seed.
+    torch.manual_seed(args.seed)
     termination_model = LearnedTermination(
         goal_colors=goal_colors,
         grid_size=args.grid_size,
@@ -243,6 +263,8 @@ def main() -> None:
         lr=args.lr,
         device=args.device,
         advantage_type=args.advantage,
+        seed=args.seed,
+        tie_margin=args.tie_margin,
     )
 
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -265,8 +287,8 @@ def main() -> None:
 
     for episode in range(1, args.episodes + 1):
         goal_change_config = {
-            "fixed_change_step": random.randint(25, 45),
-            "severity": random.choice(["conflicting", "compatible", "decoy"]),
+            "fixed_change_step": rng.randint(25, 45),
+            "severity": rng.choice(["conflicting", "compatible", "decoy"]),
             "decoy_duration": 10,
         }
         env = MultiItemEnv(
@@ -320,13 +342,13 @@ def main() -> None:
 
                 # Exploration: explore termination on mismatch; maintain option persistence otherwise
                 eps = max(0.05, 0.4 * (1.0 - (episode / (args.episodes * 0.7))))
-                if random.random() < eps:
+                if rng.random() < eps:
                     if mismatch == 1.0:
-                        term_action = 1 if random.random() < 0.7 else 0
+                        term_action = 1 if rng.random() < 0.7 else 0
                     else:
-                        term_action = 1 if random.random() < 0.02 else 0
+                        term_action = 1 if rng.random() < 0.02 else 0
                 else:
-                    term_action = 1 if random.random() < prob else 0
+                    term_action = 1 if rng.random() < prob else 0
 
                 # Switching advantage in primitive actions.
                 adv_switch = switching_advantage(
@@ -355,8 +377,8 @@ def main() -> None:
 
         # Policy-gradient update using balanced replay buffer or episode trajectory
         if len(buffer_mismatch) >= 5 and len(buffer_nomismatch) >= 5:
-            batch_m = random.sample(buffer_mismatch, min(24, len(buffer_mismatch)))
-            batch_nm = random.sample(buffer_nomismatch, min(24, len(buffer_nomismatch)))
+            batch_m = rng.sample(buffer_mismatch, min(24, len(buffer_mismatch)))
+            batch_nm = rng.sample(buffer_nomismatch, min(24, len(buffer_nomismatch)))
             batch = batch_m + batch_nm
             b_feat = [b[0] for b in batch]
             b_act = [b[1] for b in batch]
