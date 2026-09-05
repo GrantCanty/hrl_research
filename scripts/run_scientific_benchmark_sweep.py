@@ -386,6 +386,36 @@ def _condition_sections(severity: str, timing: str, payload: Dict[str, Any]) -> 
 
     lines.append(f"### {severity} / {timing}")
     lines.append("")
+    exposure = payload.get("exposure") or {}
+    if exposure:
+        reasons = sorted({r for e in exposure.values() for r in (e.get("skipped") or {})})
+        lines.append(
+            "Exposure: episodes in which the order change actually fired, per controller. "
+            "A skipped episode contains no change; `planned_item_already_collected` means "
+            "this controller collected the planned item before the trigger, `no_*_candidate` "
+            "means no unused item met the detour rule (identical for every controller)."
+        )
+        lines.append("")
+        lines.append("| Controller | Changed / total | " + " | ".join(reasons) + (" |" if reasons else ""))
+        lines.append("|---|---|" + "---|" * len(reasons))
+        for agent, e in exposure.items():
+            if agent == "oracle_bfs" and "oracle_exact" in exposure:
+                continue
+            row = f"| {agent} | {e.get('episodes_with_change', 0)} / {e.get('episodes', 0)} |"
+            row += "".join(f" {(e.get('skipped') or {}).get(r, 0)} |" for r in reasons)
+            lines.append(row)
+        lines.append("")
+        changed_only = payload.get("statistical_tests_changed_only") or {}
+        if changed_only:
+            lines.append(
+                "Paired tests restricted to episodes where both controllers experienced the change: "
+                + "; ".join(
+                    f"{k}: n={v.get('n_episodes')}, mean diff {v.get('mean_diff', 0):.2f}"
+                    + (f", Wilcoxon p={v['wilcoxon_signed_rank']['p_value']:.3f}" if v.get('wilcoxon_signed_rank') else "")
+                    for k, v in changed_only.items()
+                )
+            )
+            lines.append("")
     crosstab = fp.get("severity_validity_crosstab") or {}
     if crosstab:
         lines.append(
@@ -701,6 +731,28 @@ def aggregate_condition(data: Dict[str, Any]) -> Dict[str, Any]:
             raw["learned"]["rewards"], raw["oracle_bfs"]["rewards"]
         )
 
+    # The same paired tests restricted to episodes in which BOTH controllers
+    # actually experienced the change (a skipped intervention is a no-change
+    # episode, so the all-episode tests above compare mixed populations).
+    stat_tests_changed_only: Dict[str, Any] = {}
+
+    def _both_changed(a: str, b: str, field: str):
+        fa = raw[a].get("change_fired"); fb = raw[b].get("change_fired")
+        if fa is None or fb is None:
+            return None, None, 0
+        idx = [i for i, (x, y) in enumerate(zip(fa, fb)) if x and y]
+        return ([raw[a][field][i] for i in idx], [raw[b][field][i] for i in idx], len(idx))
+
+    for key, (a, b, field) in {
+        "learned_vs_fixed_steps": ("learned", "fixed_duration", "steps"),
+        "learned_vs_flat_steps": ("learned", "flat_rl", "steps"),
+        "learned_vs_oracle_steps": ("learned", "oracle_bfs", "steps"),
+    }.items():
+        if a in raw and b in raw:
+            xa, xb, n = _both_changed(a, b, field)
+            if xa is not None and n > 1:
+                stat_tests_changed_only[key] = {**compute_paired_statistics(xa, xb), "n_episodes": n}
+
     ci_data: Dict[str, Any] = {}
     for agent, sdict in raw.items():
         ci_data[agent] = {
@@ -711,9 +763,16 @@ def aggregate_condition(data: Dict[str, Any]) -> Dict[str, Any]:
             ci_data[agent]["regret_ci"] = bootstrap_ci(sdict["regret"])
 
     roc = data.get("detector_roc") or {}
+    exposure = {
+        agent: (data["metrics"].get(agent) or {}).get("exposure")
+        for agent in data["metrics"]
+        if (data["metrics"].get(agent) or {}).get("exposure") is not None
+    }
     return {
         "metrics": data["metrics"],
+        "exposure": exposure,
         "statistical_tests": stat_tests,
+        "statistical_tests_changed_only": stat_tests_changed_only,
         "confidence_intervals": ci_data,
         "false_positive_summary": extract_fp_summary(
             data["metrics"], data.get("roc_strategy", "goal_reached")

@@ -284,6 +284,37 @@ def _true_order(env: MultiItemEnv) -> List[str]:
 _clairvoyant_order = _true_order
 
 
+def _exposure(env: MultiItemEnv) -> Dict[str, object]:
+    """Did this controller actually experience the order change?
+
+    The environment fires the planned intervention at most once per episode and
+    records why it did not when it could not (``order_change_skip_reason``: the
+    planned item was already collected by this controller, or no unused item met
+    the severity's detour rule).  A skipped episode is a no-change episode, so
+    paired comparisons need to know per controller how many there were.
+    """
+    fired = len(getattr(env, "order_change_history", []) or []) > 0
+    return {
+        "change_fired": fired,
+        "skip_reason": None if fired else getattr(env, "order_change_skip_reason", None),
+    }
+
+
+def _exposure_summary(change_fired: List[bool], skip_reasons: List[Optional[str]]) -> Dict[str, object]:
+    """Per-agent exposure counts for the metrics block and the sweep."""
+    skipped: Dict[str, int] = {}
+    for fired, reason in zip(change_fired, skip_reasons):
+        if not fired:
+            skipped[reason or "not_triggered"] = skipped.get(reason or "not_triggered", 0) + 1
+    n = len(change_fired)
+    return {
+        "episodes": n,
+        "episodes_with_change": int(sum(change_fired)),
+        "change_rate": (float(sum(change_fired)) / n) if n else 0.0,
+        "skipped": skipped,
+    }
+
+
 def _greedy_oracle_action(
     state: dict,
     targets: List[str],
@@ -1289,12 +1320,14 @@ def main() -> None:
     }
 
     results = {
-        "flat_rl": {"successes": 0, "steps": [], "items": [], "rewards": []}
+        "flat_rl": {"successes": 0, "steps": [], "items": [], "rewards": [],
+                    "change_fired": [], "skip_reason": []}
     }
     if args.include_bfs:
         results[ORACLE_KEY] = {
             "successes": 0, "steps": [], "items": [], "rewards": [],
             "steps_after_change": [], "stalled": [],
+            "change_fired": [], "skip_reason": [],
         }
         # ``oracle_bfs`` is the historical name and is still what
         # run_scientific_benchmark_sweep.py / plot_scientific_benchmark.py read,
@@ -1302,7 +1335,8 @@ def main() -> None:
         results[ORACLE_ALIAS_KEY] = results[ORACLE_KEY]
 
     for name in strategies:
-        results[name] = {"successes": 0, "steps": [], "items": [], "switches": [], "natural": [], "wasted": [], "chatter": [], "rewards": []}
+        results[name] = {"successes": 0, "steps": [], "items": [], "switches": [], "natural": [], "wasted": [], "chatter": [], "rewards": [],
+                         "change_fired": [], "skip_reason": []}
 
     # Per-strategy episode diagnostics (detection / decision timing) and the
     # step-level detector scores used for the ROC/PR curves.
@@ -1352,6 +1386,9 @@ def main() -> None:
             results[ORACLE_KEY]["rewards"].append(b_rew)
             results[ORACLE_KEY]["steps_after_change"].append(b_after)
             results[ORACLE_KEY]["stalled"].append(b_stalled)
+            b_exp = _exposure(env)
+            results[ORACLE_KEY]["change_fired"].append(b_exp["change_fired"])
+            results[ORACLE_KEY]["skip_reason"].append(b_exp["skip_reason"])
 
         # 1. Evaluate Flat RL on this seed
         env = MultiItemEnv(
@@ -1370,6 +1407,9 @@ def main() -> None:
         results["flat_rl"]["steps"].append(f_steps)
         results["flat_rl"]["items"].append(f_items)
         results["flat_rl"]["rewards"].append(f_rew)
+        f_exp = _exposure(env)
+        results["flat_rl"]["change_fired"].append(f_exp["change_fired"])
+        results["flat_rl"]["skip_reason"].append(f_exp["skip_reason"])
 
         # 2. Evaluate all HRL strategies on the EXACT SAME seed
         for strat_name, strat_obj in strategies.items():
@@ -1405,6 +1445,9 @@ def main() -> None:
             results[strat_name]["wasted"].append(outcome["wasted_steps"])
             results[strat_name]["chatter"].append(outcome["chatter"])
             results[strat_name]["rewards"].append(outcome["reward"])
+            h_exp = _exposure(env)
+            results[strat_name]["change_fired"].append(h_exp["change_fired"])
+            results[strat_name]["skip_reason"].append(h_exp["skip_reason"])
             episode_diagnostics[strat_name].append({
                 "episode": ep,
                 "change_step": outcome["change_step"],
@@ -1757,6 +1800,37 @@ def main() -> None:
                     "mode to get a defined curve."
                 )
 
+    # Exposure: how many episodes actually contained the order change, per
+    # controller.  Skipped episodes are no-change episodes; the paired tests in
+    # the sweep need this to know what they are comparing.
+    for agent_key, series in results.items():
+        if agent_key == ORACLE_ALIAS_KEY or agent_key not in computed_stats:
+            continue
+        computed_stats[agent_key]["exposure"] = _exposure_summary(
+            series["change_fired"], series["skip_reason"]
+        )
+    skip_reasons_seen = sorted({
+        r for series in results.values() for f, r in zip(series["change_fired"], series["skip_reason"]) if not f
+    }, key=lambda r: r or "")
+    print("\nEXPOSURE — episodes in which the order change actually fired, per controller")
+    exposure_columns: List[Column] = [
+        ("Agent / Strategy", 40, str),
+        ("Changed / total", 16, lambda v: f"{v[0]:>4d} / {v[1]:<4d}"),
+    ] + [
+        ((reason or "not_triggered"), max(14, len(reason or "not_triggered")), lambda v: f"{v:>4d}")
+        for reason in skip_reasons_seen
+    ]
+    print(format_row(exposure_columns))
+    exposure_rows = ([ORACLE_KEY] if args.include_bfs else []) + ["flat_rl"] + list(strategies)
+    for name in exposure_rows:
+        exp = computed_stats[name]["exposure"]
+        print(format_row(exposure_columns, [
+            oracle_label if name == ORACLE_KEY else name,
+            (exp["episodes_with_change"], exp["episodes"]),
+        ] + [exp["skipped"].get(reason or "not_triggered", 0) for reason in skip_reasons_seen]))
+    if not skip_reasons_seen:
+        print("  (the change fired in every episode for every controller)")
+
     if args.include_bfs:
         print(
             f"\nSIGNED REGRET vs the paired {oracle_label} "
@@ -1825,6 +1899,13 @@ def main() -> None:
             "option's target was no longer in unfulfilled_order; the ratio "
             "divides by the paired oracle's post-change primitive actions"
         ),
+        "exposure_definition": (
+            "per controller: episodes in which the planned order change fired, "
+            "and counts of skip reasons for the rest (planned_item_already_collected: "
+            "this controller collected the item before the trigger; no_*_candidate: "
+            "no unused item met the severity's detour rule, identical for every "
+            "controller on that seed). Skipped episodes contain no change"
+        ),
         "metrics": computed_stats,
         "detector_roc": roc_payload,
         "raw_series": {
@@ -1832,6 +1913,8 @@ def main() -> None:
                 "steps": results["flat_rl"]["steps"],
                 "items": results["flat_rl"]["items"],
                 "rewards": results["flat_rl"]["rewards"],
+                "change_fired": results["flat_rl"]["change_fired"],
+                "skip_reason": results["flat_rl"]["skip_reason"],
                 **({"regret": results["flat_rl"]["regret"]} if "regret" in results["flat_rl"] else {}),
             },
             **{
@@ -1843,6 +1926,8 @@ def main() -> None:
                     "wasted_steps": results[k]["wasted"],
                     "chatter": results[k]["chatter"],
                     "rewards": results[k]["rewards"],
+                    "change_fired": results[k]["change_fired"],
+                    "skip_reason": results[k]["skip_reason"],
                     **({"regret": results[k]["regret"]} if "regret" in results[k] else {}),
                 }
                 for k in strategies
@@ -1895,6 +1980,8 @@ def main() -> None:
             "rewards": results[ORACLE_KEY]["rewards"],
             "steps_after_change": results[ORACLE_KEY]["steps_after_change"],
             "stalled_steps": results[ORACLE_KEY]["stalled"],
+            "change_fired": results[ORACLE_KEY]["change_fired"],
+            "skip_reason": results[ORACLE_KEY]["skip_reason"],
             "oracle_mode": args.oracle,
             **({"regret": results[ORACLE_KEY]["regret"]} if "regret" in results[ORACLE_KEY] else {}),
         }
