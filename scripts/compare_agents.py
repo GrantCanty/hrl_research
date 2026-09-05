@@ -15,6 +15,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run matched flat-vs-option comparisons.")
     parser.add_argument("--flat_checkpoint", required=True)
     parser.add_argument("--option_checkpoint", required=True)
+    parser.add_argument("--tie_margin", type=float, default=0.05,
+                        help="Random tie-breaking among near-equal DQN Q-values (Q units); 0 = argmax.")
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--num_keys", type=int, default=4)
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
@@ -48,6 +50,7 @@ def main() -> None:
         mismatch_threshold=args.mismatch_threshold,
         deliberation_cost=args.deliberation_cost,
         learned_checkpoint=args.learned_checkpoint,
+        tie_margin=args.tie_margin,
         num_episodes=args.num_episodes,
         seed=args.seed,
     )

@@ -6,6 +6,7 @@ Requires-Python: >=3.10
 Requires-Dist: gymnasium>=0.29
 Requires-Dist: minigrid>=2.3
 Requires-Dist: numpy>=1.24
+Requires-Dist: scipy>=1.10
 Requires-Dist: torch>=2.0
 Requires-Dist: matplotlib>=3.7
 Requires-Dist: seaborn>=0.12

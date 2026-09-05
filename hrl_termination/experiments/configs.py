@@ -48,6 +48,8 @@ class ExperimentConfig:
     intra_option_policy: str = "dqn"  # "dqn" | "bfs" (debug baseline only)
     dqn_checkpoint: Optional[str] = "checkpoints/navigation_dqn.pt"
     learned_checkpoint: Optional[str] = None
+    # Random tie-breaking margin (Q units) for the DQN policy; 0 = argmax.
+    tie_margin: float = 0.05
 
     # Experiment
     num_episodes: int = 500
@@ -84,6 +86,7 @@ class ExperimentConfig:
             "intra_option_policy": self.intra_option_policy,
             "dqn_checkpoint": self.dqn_checkpoint,
             "learned_checkpoint": self.learned_checkpoint,
+            "tie_margin": self.tie_margin,
             "num_episodes": self.num_episodes,
             "seed": self.seed,
             "output_dir": self.output_dir,
@@ -131,6 +134,7 @@ class SweepConfig:
     dqn_checkpoint: Optional[str] = "checkpoints/navigation_dqn.pt"
     # Required when "learned" is among the swept termination strategies.
     learned_checkpoint: Optional[str] = None
+    tie_margin: float = 0.05
 
     # Parallelism
     max_parallel_configs: int = 8
@@ -188,6 +192,7 @@ class SweepConfig:
                                 intra_option_policy=self.intra_option_policy,
                                 dqn_checkpoint=self.dqn_checkpoint,
                                 learned_checkpoint=self.learned_checkpoint,
+                                tie_margin=self.tie_margin,
                                 num_episodes=self.num_episodes,
                                 seed=self.base_seed + config_index,
                                 output_dir=f"{self.output_dir}/config_{config_index:04d}",

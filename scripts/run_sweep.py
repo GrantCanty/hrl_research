@@ -80,6 +80,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output_dir", type=str, default="results/sweep")
     parser.add_argument("--intra_option_policy", choices=["dqn", "bfs"], default="dqn")
     parser.add_argument("--dqn_checkpoint", default="checkpoints/navigation_dqn.pt")
+    parser.add_argument("--tie_margin", type=float, default=0.05,
+                        help="Random tie-breaking among near-equal DQN Q-values (Q units); 0 = argmax.")
     parser.add_argument("--learned_checkpoint", default=None,
                         help="Required when 'learned' is among --strategies.")
 
@@ -113,6 +115,7 @@ def main():
         intra_option_policy=args.intra_option_policy,
         dqn_checkpoint=args.dqn_checkpoint,
         learned_checkpoint=args.learned_checkpoint,
+        tie_margin=args.tie_margin,
         max_parallel_configs=args.parallel_configs,
         parallel_episodes_per_config=args.parallel_episodes,
     )

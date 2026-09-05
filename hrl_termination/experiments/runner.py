@@ -180,6 +180,7 @@ class ExperimentRunner:
                     "or explicitly use --intra_option_policy bfs for the diagnostic baseline."
                 )
             self.navigation_agent = GoalConditionedDQN.load(config.dqn_checkpoint)
+            self.navigation_agent.set_tie_breaking(config.tie_margin, seed=config.seed)
             if self.navigation_agent.grid_size != config.grid_size or len(self.navigation_agent.goal_names) != config.num_keys:
                 raise ValueError("DQN checkpoint grid_size/num_keys does not match the experiment config.")
         elif config.intra_option_policy != "bfs":

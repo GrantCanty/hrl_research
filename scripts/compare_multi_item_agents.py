@@ -730,6 +730,9 @@ def main() -> None:
     parser.add_argument("--num_episodes", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--tie_margin", type=float, default=0.05,
+                        help="Random tie-breaking among legal actions whose Q-value is within "
+                             "this margin of the best (Q units). 0 = deterministic argmax.")
     parser.add_argument("--include_watchdog", action="store_true", default=True, help="Include learned_watchdog ablation")
     parser.add_argument("--no_watchdog", dest="include_watchdog", action="store_false")
     parser.add_argument("--watchdog_timeout", type=int, default=30)
@@ -773,6 +776,9 @@ def main() -> None:
     # Load primitive DQN
     primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
     primitive_agent.eval_mode = True
+    # Shared by flat RL and every RLNavigateTo option, so all agents are
+    # affected identically and the strategy comparison stays paired.
+    primitive_agent.set_tie_breaking(args.tie_margin, seed=args.seed)
 
     goal_colors = ["red", "blue", "green", "yellow"][:args.num_keys]
     options_dict = {
@@ -1228,6 +1234,7 @@ def main() -> None:
     out_path.mkdir(parents=True, exist_ok=True)
     summary_data = {
         "num_episodes": args.num_episodes,
+        "tie_margin": args.tie_margin,
         "change_severity": args.change_severity,
         "goal_change_mode": args.goal_change_mode,
         "goal_change_step": args.goal_change_step,

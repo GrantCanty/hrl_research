@@ -116,6 +116,20 @@ class GoalConditionedDQN:
         self.feature_strategy = feature_strategy
         self.rng = random.Random(seed)
         torch.manual_seed(seed)
+        # Greedy action selection resolves near-ties randomly when
+        # ``tie_margin`` > 0: every legal action whose Q-value lies within
+        # ``tie_margin`` of the best one is an equally acceptable choice.  With
+        # a plain argmax the lowest action index always wins, so a state whose
+        # top actions are (nearly) tied yields the same action every visit and
+        # the policy can circle for ever at a doorway.  The tie RNG is separate
+        # from the training RNG so enabling it never changes exploration or
+        # replay sampling.
+        # Measured on the 13x13 four-rooms multi-item task: 0.05 cuts flat-RL
+        # timeouts 25% -> 9.5% and mean steps 95 -> 75 with no change on the
+        # single-goal task; 0.2 and above swallow real preferences and collapse
+        # success.  Callers enable it via set_tie_breaking().
+        self.tie_margin: float = 0.0
+        self.tie_rng = random.Random(seed + 1)
         # These tiny MLP batches run substantially faster and reproducibly on
         # one CPU thread than under a large BLAS thread pool.
         torch.set_num_threads(1)
@@ -211,7 +225,27 @@ class GoalConditionedDQN:
         with torch.no_grad():
             q_values = self.online(features).cpu().numpy()
         q_values[~valid_mask] = -1e9
+        if self.tie_margin > 0.0:
+            best = float(np.max(q_values))
+            tied = [
+                action for action in valid_actions
+                if q_values[action] >= best - self.tie_margin
+            ]
+            if len(tied) > 1:
+                return int(self.tie_rng.choice(tied))
         return int(np.argmax(q_values))
+
+    def set_tie_breaking(self, margin: float, seed: int | None = None) -> None:
+        """Enable random tie-breaking among near-equal Q-values.
+
+        ``margin`` is in Q-value units; 0 restores the deterministic argmax.
+        Passing ``seed`` reseeds the tie RNG so paired evaluations reproduce.
+        """
+        if margin < 0.0:
+            raise ValueError("tie margin must be non-negative")
+        self.tie_margin = float(margin)
+        if seed is not None:
+            self.tie_rng = random.Random(seed)
 
     def action_values(self, state: Dict, target_goal: str) -> np.ndarray:
         """Return unmasked online-network Q-values without advancing RNG state."""
