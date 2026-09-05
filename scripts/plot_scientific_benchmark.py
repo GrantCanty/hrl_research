@@ -7,6 +7,8 @@ Generates publication-quality figures:
 2. deliberation_sensitivity.png: Net Return vs deliberation switching penalty zeta in [0, 5].
 3. percentile_latency_bars.png: P50 (median), P95, P99 steps comparison.
 4. timing_sensitivity.png: Success rate and Mean/P95 steps across goal change timing regimes.
+5. responsiveness_stability.png: regret against the clairvoyant oracle versus
+   strategy-triggered switches, one point per HRL termination strategy.
 
 Usage:
     python scripts/plot_scientific_benchmark.py \
@@ -154,6 +156,102 @@ def plot_percentile_latency_bars(metrics: dict, output_path: Path):
     print(f"Saved percentile latency bar plot to: {output_path}")
 
 
+DETECTOR_COLORS = {
+    "goal_identity": "#c0392b",
+    "geometric": "#2980b9",
+    "value_based": "#8e44ad",
+    "predictive": "#d35400",
+}
+
+
+def _strategy_color(agent_key: str) -> str:
+    """Colour for one strategy; threshold strategies are keyed by detector."""
+    if agent_key in AGENT_COLORS:
+        return AGENT_COLORS[agent_key]
+    if agent_key.startswith("mismatch_threshold_"):
+        rest = agent_key[len("mismatch_threshold_"):]
+        for det, color in DETECTOR_COLORS.items():
+            if rest.startswith(det):
+                return color
+    return "#34495e"
+
+
+def _strategy_label(agent_key: str) -> str:
+    """Compact label; the detector x tau grid would otherwise dominate the plot."""
+    if agent_key.startswith("mismatch_threshold_"):
+        rest = agent_key[len("mismatch_threshold_"):]
+        for det in DETECTOR_COLORS:
+            if rest.startswith(det + "_"):
+                return f"M[{det}] τ={rest[len(det) + 1:]}"
+        return f"M τ={rest}"
+    return AGENT_LABELS.get(agent_key, agent_key).replace("HRL [", "").replace("]", "")
+
+
+def plot_responsiveness_stability(metrics: dict, output_path: Path) -> bool:
+    """Scatter regret against strategy-triggered switching, one point per strategy.
+
+    The x axis is how many extra primitive actions a strategy spends relative to
+    the clairvoyant oracle (responsiveness); the y axis is how often beta
+    interrupts an option (stability).  Requires the benchmark to have been run
+    with ``--include_bfs``, which is what puts ``regret_mean`` in the metrics.
+    """
+    points = []
+    for agent_key, mdata in metrics.items():
+        if not isinstance(mdata, dict):
+            continue
+        switches = mdata.get("strategy_switching_frequency_mean")
+        if switches is None:
+            switches = mdata.get("mean_switches")
+        regret = mdata.get("regret_mean")
+        if switches is None or regret is None:
+            continue
+        switch_std = mdata.get("strategy_switching_frequency_std")
+        if switch_std is None:
+            switch_std = mdata.get("std_switches") or 0.0
+        points.append((
+            agent_key, float(regret), float(mdata.get("regret_std") or 0.0),
+            float(switches), float(switch_std),
+        ))
+
+    if not points:
+        print(
+            "Skipping responsiveness/stability scatter: no strategy has both "
+            "regret_mean and a switching frequency (run the benchmark with "
+            "--include_bfs)."
+        )
+        return False
+
+    fig, ax = plt.subplots(figsize=(11, 7))
+    # Many strategies land on top of each other, so labels alternate between
+    # four offsets to stay readable.
+    offsets = [(8, 6), (8, -12), (-8, 6), (-8, -12)]
+    alignments = ["left", "left", "right", "right"]
+    points.sort(key=lambda p: (p[3], p[1]))
+    for idx, (agent_key, regret, regret_std, switches, switch_std) in enumerate(points):
+        color = _strategy_color(agent_key)
+        ax.errorbar(
+            regret, switches, xerr=regret_std, yerr=switch_std,
+            fmt="o", color=color, markersize=9 if "learned" in agent_key else 6,
+            ecolor=color, elinewidth=1.0, capsize=3, alpha=0.55,
+            zorder=3 if "learned" in agent_key else 2,
+        )
+        ax.annotate(
+            _strategy_label(agent_key), (regret, switches),
+            textcoords="offset points", xytext=offsets[idx % len(offsets)],
+            ha=alignments[idx % len(alignments)], fontsize=8, color=color,
+        )
+
+    ax.set_xlabel("Regret (extra primitive actions vs clairvoyant oracle)")
+    ax.set_ylabel("Strategy-triggered switches per episode")
+    ax.set_title("Responsiveness vs Stability")
+    ax.grid(True, linestyle="--")
+    plt.tight_layout()
+    fig.savefig(output_path, dpi=300)
+    plt.close(fig)
+    print(f"Saved responsiveness/stability scatter to: {output_path}")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description="Generate publication-ready benchmark plots.")
     parser.add_argument("--benchmark_json", required=True, help="Path to benchmark results JSON")
@@ -175,6 +273,7 @@ def main():
     if metrics:
         plot_deliberation_sensitivity(metrics, out_dir / "deliberation_sensitivity.png")
         plot_percentile_latency_bars(metrics, out_dir / "percentile_latency_bars.png")
+        plot_responsiveness_stability(metrics, out_dir / "responsiveness_stability.png")
 
     print(f"\nAll publication plots successfully generated in: {out_dir}\n")
 

@@ -13,6 +13,17 @@ Features:
 - Optional BFS Action Oracle ceiling baseline (--include_bfs), with per-episode regret
 - Detection (Student 1) vs decision (Student 2) false-positive accounting, plus
   detector ROC/PR curves over the tau grid
+- Wasted steps: primitive steps spent on an obsolete option after the change
+
+Detectors and strategies
+------------------------
+``--mismatch_type`` takes a *list* of detectors.  The signal-consuming
+strategies (``mismatch_threshold_<detector>_<tau>``) are instantiated once per
+(detector, tau) pair, so one run covers the whole detector x tau grid.  The
+strategies that ignore M (fixed_duration, goal_reached, immediate, value_based,
+delib_cost_*) run once, and ``learned`` / ``learned_watchdog`` are pinned to the
+goal-identity signal they were trained on.  All four detectors are still scored
+at every step for the detection diagnostics regardless of the list.
 
 Objective semantics
 -------------------
@@ -38,7 +49,7 @@ Usage:
       --change_severity conflicting \
       --goal_change_mode random \
       --goal_change_range 10 60 \
-      --mismatch_type goal_identity \
+      --mismatch_type goal_identity geometric value_based predictive \
       --mismatch_thresholds 0.3 0.5 0.7 \
       --include_bfs \
       --output_dir results/multi_item_benchmark/conflicting
@@ -46,9 +57,10 @@ Usage:
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple, Optional
+from typing import Any, Callable, Dict, List, Sequence, Tuple, Optional
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -85,9 +97,49 @@ DETECTOR_CLASSES = {
 }
 
 
+SIGNAL_FREE_STRATEGY_DETECTOR = "goal_identity"
+LEARNED_STRATEGY_DETECTOR = "goal_identity"
+
+
 def make_detectors() -> Dict[str, object]:
     """Instantiate all four mismatch detectors (they are stateless)."""
     return {name: cls() for name, cls in DETECTOR_CLASSES.items()}
+
+
+# A table column is (header, width, formatter).  ``format_row`` renders the
+# header line and every data row through the same list, so widths live in one
+# place and a ``None`` value always prints as 'N/A'.
+Column = Tuple[str, int, Callable[[Any], str]]
+
+
+def format_row(columns: Sequence[Column], values: Optional[Sequence[Any]] = None) -> str:
+    """Render one table line. ``values=None`` renders the header line."""
+    cells: List[str] = []
+    for idx, (header, width, formatter) in enumerate(columns):
+        if values is None:
+            text = header
+        else:
+            value = values[idx]
+            text = "N/A" if value is None else formatter(value)
+        cells.append(f"{text:<{width}}")
+    return " | ".join(cells).rstrip()
+
+
+def normalize_auc(auc_summary: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Blank out AUROC/AUPRC for detectors whose steps carry only one class.
+
+    A condition that runs a single severity has either no positives (compatible,
+    decoy) or no negatives (conflicting); the area under the resulting curve is
+    undefined rather than zero.
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    for name, entry in (auc_summary or {}).items():
+        item = dict(entry)
+        if not entry.get("num_positive") or not entry.get("num_negative"):
+            item["auroc"] = None
+            item["auprc"] = None
+        out[name] = item
+    return out
 
 
 def current_external_goal(state: dict, chosen_color: str) -> str:
@@ -179,19 +231,27 @@ def _clairvoyant_order(env: MultiItemEnv) -> List[str]:
 def run_bfs_oracle_episode(
     env: MultiItemEnv,
     max_steps: int,
-) -> Tuple[bool, int, int, float]:
+) -> Tuple[bool, int, int, float, int]:
     """Run one matched episode for the BFS Action Oracle ceiling baseline.
 
     The oracle plans over primitive actions (position *and* heading, so turns
     are charged) and, because the order is a set, always heads for the *nearest*
     outstanding item rather than ``unfulfilled_order[0]``.  Decoy announcements
     are ignored (see :func:`_clairvoyant_order`).
+
+    Returns ``(success, steps, items, reward, steps_after_change)``; the last
+    element is the number of primitive actions the oracle still needed once the
+    order change had been announced, and is the denominator of
+    ``wasted_steps_ratio``.  As in the single-goal clairvoyant oracle, decoy
+    announcements do not count as a change, and an episode the oracle finishes
+    before any change contributes its whole length.
     """
     obs, info = env.reset()
     state = env.get_grid_state()
     ep_steps = 0
     ep_reward = 0.0
     done = False
+    change_step: Optional[int] = None
     oracles: Dict[str, ActionDistanceOracle] = {}
 
     while not done and ep_steps < max_steps:
@@ -218,10 +278,21 @@ def run_bfs_oracle_episode(
         ep_steps += 1
         state = env.get_grid_state()
         done = terminated or truncated
+        event = info.get("order_change_event")
+        if event is not None and change_step is None:
+            severity = (
+                event.severity.value if hasattr(event.severity, "value")
+                else str(event.severity)
+            )
+            if severity != "decoy":
+                change_step = ep_steps
 
     success = len(state.get("unfulfilled_order", [])) == 0
     items = len(state.get("collected_items", []))
-    return success, ep_steps, items, ep_reward
+    steps_after_change = (
+        ep_steps if change_step is None else max(0, ep_steps - change_step)
+    )
+    return success, ep_steps, items, ep_reward, steps_after_change
 
 
 def run_flat_rl_episode(
@@ -264,7 +335,7 @@ def run_hrl_episode(
     termination_strategy,
     max_steps: int,
     goal_colors: List[str],
-    mismatch_detector,
+    signal_detector,
     diagnostic_detectors: Optional[Dict[str, object]] = None,
     taus: Tuple[float, ...] = (0.3, 0.5, 0.7),
     collect_step_records: bool = False,
@@ -273,10 +344,10 @@ def run_hrl_episode(
 
     Parameters
     ----------
-    mismatch_detector : MismatchDetector
-        The detector whose score M(s, o, g) is fed to the termination strategy.
-        (Previously this script hardcoded a binary goal-identity signal and
-        never used the detector classes at all.)
+    signal_detector : MismatchDetector
+        The detector belonging to *this* strategy: its score M(s, o, g) is the
+        ``mismatch_signal`` handed to ``should_terminate``.  Each strategy
+        carries its own, so one run can evaluate several detectors.
     diagnostic_detectors : dict, optional
         Extra detectors evaluated at every step purely for the detection-delay /
         detection-false-positive / ROC statistics.  They never influence
@@ -296,11 +367,13 @@ def run_hrl_episode(
     ep_steps = 0
     switches = 0
     natural_completions = 0
+    wasted_steps = 0
     switch_timestamps: List[int] = []
     ep_reward = 0.0
     done = False
     termination_strategy.reset()
 
+    signal_name = getattr(signal_detector, "name", None)
     detectors = diagnostic_detectors or {}
     change_step: Optional[int] = None
     change_severity: Optional[str] = None
@@ -319,12 +392,21 @@ def run_hrl_episode(
         active_option.reset()
 
         while not done and ep_steps < max_steps:
+            # Obsolescence is judged on the state the action was chosen in, so
+            # the step that fulfils the option's own target never counts as
+            # wasted even though the target leaves the order during it.
+            change_already_announced = change_step is not None
+            target_outstanding = chosen_color in state.get("unfulfilled_order", [])
+
             action = active_option.policy(state)
             obs, reward, terminated, truncated, info = env.step(action)
             ep_reward += reward
             ep_steps += 1
             state = env.get_grid_state()
             done = terminated or truncated
+
+            if change_already_announced and not target_outstanding:
+                wasted_steps += 1
 
             # Record the (first) order-change announcement
             event = info.get("order_change_event")
@@ -342,14 +424,10 @@ def run_hrl_episode(
                 natural_completions += 1
                 break
 
-            # 2. Objective-aware strategy termination check
+            # 2. Detection diagnostics (Student 1); behaviour-neutral
             unfulfilled = state.get("unfulfilled_order", [])
             goal = current_external_goal(state, chosen_color)
-            mismatch = float(
-                mismatch_detector.compute(state, active_option, goal)
-            )
-
-            # 3. Detection diagnostics (Student 1); behaviour-neutral
+            scores: Dict[str, float] = {}
             if detectors:
                 scores = {
                     name: float(det.compute(state, active_option, goal))
@@ -369,6 +447,13 @@ def run_hrl_episode(
                         "option_is_obsolete": chosen_color not in unfulfilled,
                         "scores": scores,
                     })
+
+            # 3. Objective-aware strategy termination check. The diagnostic pass
+            # already scored every detector, so the strategy's own signal is
+            # reused from there when available.
+            mismatch = scores.get(signal_name)
+            if mismatch is None:
+                mismatch = float(signal_detector.compute(state, active_option, goal))
 
             should_term = termination_strategy.should_terminate(
                 state=state,
@@ -404,6 +489,7 @@ def run_hrl_episode(
         "items": items,
         "switches": switches,
         "natural_completions": natural_completions,
+        "wasted_steps": wasted_steps,
         "chatter": chattering_count,
         "reward": ep_reward,
         "change_step": change_step,
@@ -426,6 +512,8 @@ def compute_distributional_stats(
     max_steps: int,
     zetas: Tuple[float, ...] = (0.0, 0.5, 1.0, 2.0, 5.0),
     ep_natural: Optional[List[int]] = None,
+    ep_wasted: Optional[List[int]] = None,
+    ep_oracle_after_change: Optional[List[int]] = None,
 ) -> dict:
     """Compute rich distributional metrics including P50, P95, P99, timeout rate, and net returns."""
     steps_arr = np.array(ep_steps, dtype=float)
@@ -454,6 +542,7 @@ def compute_distributional_stats(
         # collected) are reported separately, and their sum is the total number
         # of option terminations per episode.
         stats["mean_switches"] = float(np.mean(sw_arr))
+        stats["std_switches"] = float(np.std(sw_arr))
         nat_arr = (
             np.array(ep_natural, dtype=float) if ep_natural is not None
             else np.zeros_like(sw_arr)
@@ -470,11 +559,42 @@ def compute_distributional_stats(
             stats["net_return"][f"zeta_{zeta:.1f}"] = float(np.mean(net_ret))
     else:
         stats["mean_switches"] = None
+        stats["std_switches"] = None
         stats["mean_natural_completions"] = None
         stats["mean_total_terminations"] = None
         stats["mean_chattering"] = None
         stats["chattering_rate"] = None
         stats["net_return"] = {f"zeta_{z:.1f}": float(np.mean(ep_rewards)) for z in zetas}
+
+    # Aliases under the single-goal track's metric names so downstream code can
+    # use one vocabulary across the two tracks.
+    stats["strategy_switching_frequency_mean"] = stats["mean_switches"]
+    stats["strategy_switching_frequency_std"] = stats["std_switches"]
+
+    # Wasted steps: primitive steps taken after the change while the active
+    # option's target was no longer in the order.
+    if ep_wasted is not None:
+        wasted_arr = np.array(ep_wasted, dtype=float)
+        stats["wasted_steps_mean"] = float(np.mean(wasted_arr))
+        stats["wasted_steps_std"] = float(np.std(wasted_arr))
+        if ep_oracle_after_change is not None:
+            ratios = [
+                w / o
+                for w, o in zip(ep_wasted, ep_oracle_after_change)
+                if o > 0
+            ]
+            stats["wasted_steps_ratio"] = (
+                float(np.mean(ratios)) if ratios else None
+            )
+            stats["oracle_steps_after_change_mean"] = float(
+                np.mean(ep_oracle_after_change)
+            )
+        else:
+            stats["wasted_steps_ratio"] = None
+    else:
+        stats["wasted_steps_mean"] = None
+        stats["wasted_steps_std"] = None
+        stats["wasted_steps_ratio"] = None
 
     return stats
 
@@ -585,13 +705,21 @@ def main() -> None:
     parser.add_argument("--watchdog_timeout", type=int, default=30)
     parser.add_argument("--include_bfs", action="store_true", default=False, help="Include BFS Action Oracle as an optimal ceiling baseline")
     parser.add_argument(
-        "--mismatch_type", choices=sorted(DETECTOR_CLASSES), default="goal_identity",
-        help="Detector whose M(s, o, g) is fed to the termination strategies.",
+        "--mismatch_type", nargs="+", choices=sorted(DETECTOR_CLASSES),
+        default=sorted(DETECTOR_CLASSES),
+        help="Detectors whose M(s, o, g) feeds the threshold strategies. One "
+             "mismatch_threshold_<detector>_<tau> strategy is created per "
+             "(detector, tau) pair.",
     )
     parser.add_argument(
         "--mismatch_thresholds", type=float, nargs="+", default=[0.3, 0.5, 0.7],
-        help="Tau grid: one mismatch_threshold strategy per value, and the "
-             "thresholds at which detection statistics are reported.",
+        help="Tau grid: one mismatch_threshold strategy per detector and value, "
+             "and the thresholds at which detection statistics are reported.",
+    )
+    parser.add_argument(
+        "--single_thread", action="store_true", default=False,
+        help="Pin torch to one thread (set this when several benchmark "
+             "processes run concurrently so they do not oversubscribe cores).",
     )
     parser.add_argument(
         "--no_detector_diagnostics", dest="detector_diagnostics",
@@ -607,6 +735,10 @@ def main() -> None:
     )
     parser.add_argument("--output_dir", default="results/multi_item_benchmark")
     args = parser.parse_args()
+
+    if args.single_thread or os.environ.get("HRL_SINGLE_THREAD") == "1":
+        import torch
+        torch.set_num_threads(1)
 
     # Load primitive DQN
     primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
@@ -626,14 +758,17 @@ def main() -> None:
         print(f"Loading Master Meta-Policy from {args.meta_checkpoint}...")
         meta_policy.load(args.meta_checkpoint)
 
-    # Mismatch detectors: one drives beta, all four are logged for diagnostics.
+    # Mismatch detectors: the signal-consuming strategies each pick one, all
+    # four are logged for diagnostics regardless.
     taus = tuple(sorted(set(float(t) for t in args.mismatch_thresholds)))
+    signal_types = sorted(set(args.mismatch_type), key=sorted(DETECTOR_CLASSES).index)
     all_detectors = make_detectors()
-    mismatch_detector = all_detectors[args.mismatch_type]
     diagnostic_detectors = all_detectors if args.detector_diagnostics else {}
     detector_names = sorted(diagnostic_detectors)
 
-    # Initialize strategies
+    # Initialize strategies, each paired with the detector that feeds its
+    # ``mismatch_signal``. The strategies below ignore the signal entirely, so
+    # they run once and are pinned to the cheapest detector.
     strategies = {
         "fixed_duration": FixedDurationTermination(fixed_steps=15),
         "goal_reached": GoalReachedTermination(),
@@ -643,10 +778,14 @@ def main() -> None:
         "delib_cost_2": DeliberationCostTermination(base_cost=2.0),
         "delib_cost_5": DeliberationCostTermination(base_cost=5.0),
     }
-    for tau in taus:
-        strategies[f"mismatch_threshold_{tau:g}"] = MismatchThresholdTermination(
-            threshold=tau
-        )
+    strategy_detector_names: Dict[str, str] = {
+        name: SIGNAL_FREE_STRATEGY_DETECTOR for name in strategies
+    }
+    for det_name in signal_types:
+        for tau in taus:
+            key = f"mismatch_threshold_{det_name}_{tau:g}"
+            strategies[key] = MismatchThresholdTermination(threshold=tau)
+            strategy_detector_names[key] = det_name
 
     if args.learned_checkpoint:
         if not Path(args.learned_checkpoint).exists():
@@ -658,11 +797,20 @@ def main() -> None:
             checkpoint_path=args.learned_checkpoint,
             device=args.device,
         )
+        # The learned controller consumes the binary goal-identity signal it
+        # was trained on, whatever detectors the threshold sweep uses.
         strategies["learned"] = learned_strat
+        strategy_detector_names["learned"] = LEARNED_STRATEGY_DETECTOR
         if args.include_watchdog:
             strategies["learned_watchdog"] = WatchdogTerminationWrapper(
                 learned_strat, max_option_steps=args.watchdog_timeout
             )
+            strategy_detector_names["learned_watchdog"] = LEARNED_STRATEGY_DETECTOR
+
+    strategy_detectors = {
+        name: all_detectors[det_name]
+        for name, det_name in strategy_detector_names.items()
+    }
 
     goal_change_config = {
         "change_step_mode": args.goal_change_mode,
@@ -676,10 +824,13 @@ def main() -> None:
         "flat_rl": {"successes": 0, "steps": [], "items": [], "rewards": []}
     }
     if args.include_bfs:
-        results["oracle_bfs"] = {"successes": 0, "steps": [], "items": [], "rewards": []}
+        results["oracle_bfs"] = {
+            "successes": 0, "steps": [], "items": [], "rewards": [],
+            "steps_after_change": [],
+        }
 
     for name in strategies:
-        results[name] = {"successes": 0, "steps": [], "items": [], "switches": [], "natural": [], "chatter": [], "rewards": []}
+        results[name] = {"successes": 0, "steps": [], "items": [], "switches": [], "natural": [], "wasted": [], "chatter": [], "rewards": []}
 
     # Per-strategy episode diagnostics (detection / decision timing) and the
     # step-level detector scores used for the ROC/PR curves.
@@ -712,11 +863,14 @@ def main() -> None:
                 goal_change_config=goal_change_config,
                 seed=ep_seed,
             )
-            b_succ, b_steps, b_items, b_rew = run_bfs_oracle_episode(env, args.max_steps)
+            b_succ, b_steps, b_items, b_rew, b_after = run_bfs_oracle_episode(
+                env, args.max_steps
+            )
             results["oracle_bfs"]["successes"] += int(b_succ)
             results["oracle_bfs"]["steps"].append(b_steps)
             results["oracle_bfs"]["items"].append(b_items)
             results["oracle_bfs"]["rewards"].append(b_rew)
+            results["oracle_bfs"]["steps_after_change"].append(b_after)
 
         # 1. Evaluate Flat RL on this seed
         env = MultiItemEnv(
@@ -752,7 +906,7 @@ def main() -> None:
                 termination_strategy=strat_obj,
                 max_steps=args.max_steps,
                 goal_colors=goal_colors,
-                mismatch_detector=mismatch_detector,
+                signal_detector=strategy_detectors[strat_name],
                 diagnostic_detectors=diagnostic_detectors,
                 taus=taus,
                 collect_step_records=(
@@ -764,6 +918,7 @@ def main() -> None:
             results[strat_name]["items"].append(outcome["items"])
             results[strat_name]["switches"].append(outcome["switches"])
             results[strat_name]["natural"].append(outcome["natural_completions"])
+            results[strat_name]["wasted"].append(outcome["wasted_steps"])
             results[strat_name]["chatter"].append(outcome["chatter"])
             results[strat_name]["rewards"].append(outcome["reward"])
             episode_diagnostics[strat_name].append({
@@ -790,6 +945,9 @@ def main() -> None:
             max_steps=args.max_steps,
         )
         b_stats["success_rate"] = results["oracle_bfs"]["successes"] / args.num_episodes
+        b_stats["oracle_steps_after_change_mean"] = float(
+            np.mean(results["oracle_bfs"]["steps_after_change"])
+        )
         computed_stats["oracle_bfs"] = b_stats
 
     f_stats = compute_distributional_stats(
@@ -812,8 +970,14 @@ def main() -> None:
             ep_rewards=results[name]["rewards"],
             max_steps=args.max_steps,
             ep_natural=results[name]["natural"],
+            ep_wasted=results[name]["wasted"],
+            ep_oracle_after_change=(
+                results["oracle_bfs"]["steps_after_change"]
+                if args.include_bfs and "oracle_bfs" in results else None
+            ),
         )
         h_stats["success_rate"] = results[name]["successes"] / args.num_episodes
+        h_stats["signal_detector"] = strategy_detector_names[name]
 
         # Detection (Student 1) vs decision (Student 2) diagnostics.
         h_stats["diagnostics"] = compute_diagnostics(
@@ -851,74 +1015,102 @@ def main() -> None:
         roc_payload = {
             "reference_strategy": args.roc_strategy,
             "num_steps": len(roc_step_records),
-            "auc": summarize_auc(curves),
+            "auc": normalize_auc(summarize_auc(curves)),
             "curves": curves_to_dict(curves),
         }
 
+    def _pct(value: float) -> str:
+        return f"{value:.1%}"
+
+    def _mean_std(value: Tuple[float, float]) -> str:
+        return f"{value[0]:.2f} ± {value[1]:.2f}"
+
     # Print Summary Table
+    main_columns: List[Column] = [
+        ("Agent / Strategy", 44, str),
+        ("Success", 8, lambda v: f"{v:>7.1%}"),
+        ("P50 (Med)", 9, lambda v: f"{v:>9.1f}"),
+        ("P95", 6, lambda v: f"{v:>6.0f}"),
+        ("P99", 6, lambda v: f"{v:>6.0f}"),
+        ("Mean ± Std", 16, lambda v: f"{v[0]:6.1f} ± {v[1]:<6.1f}"),
+        ("Timeouts", 8, lambda v: f"{v:>8.1%}"),
+        ("Switches", 8, lambda v: f"{v:>8.1f}"),
+        ("Natural", 8, lambda v: f"{v:>8.1f}"),
+        ("TotTerm", 8, lambda v: f"{v:>8.1f}"),
+        ("Chatter", 8, lambda v: f"{v:>8.1f}"),
+        ("Wasted (mean ± std)", 19, lambda v: f"{v[0]:8.1f} ± {v[1]:<8.1f}"),
+        ("Net Ret(ζ=2)", 12, lambda v: f"{v:>12.2f}"),
+    ]
+
+    def _main_row(label: str, st: dict) -> List[Any]:
+        wasted = (
+            None if st.get("wasted_steps_mean") is None
+            else (st["wasted_steps_mean"], st["wasted_steps_std"])
+        )
+        return [
+            label, st["success_rate"], st["p50_steps"], st["p95_steps"],
+            st["p99_steps"], (st["mean_steps"], st["std_steps"]),
+            st["timeout_rate"], st["mean_switches"],
+            st["mean_natural_completions"], st["mean_total_terminations"],
+            st["mean_chattering"], wasted, st["net_return"]["zeta_2.0"],
+        ]
+
     print("\n" + "=" * 125)
     print(f"MULTI-ITEM BENCHMARK RESULTS ({args.num_episodes} Paired Episodes | Severity: {args.change_severity} | Timing: {timing_label})")
     print("=" * 125)
-    header = (
-        f"{'Agent / Strategy':<30} | {'Success':<8} | {'P50 (Med)':<9} | {'P95':<6} | {'P99':<6} | "
-        f"{'Mean ± Std':<16} | {'Timeouts':<8} | {'Switches':<8} | {'Natural':<8} | {'TotTerm':<8} | {'Chatter':<8} | {'Net Ret(ζ=2)':<12}"
-    )
+    header = format_row(main_columns)
     print(header)
     print("-" * len(header))
 
     # BFS Oracle line if requested
     if args.include_bfs and "oracle_bfs" in computed_stats:
-        b = computed_stats["oracle_bfs"]
-        print(
-            f"{'Oracle (BFS Optimal)':<30} | {b['success_rate']:6.1%}  | {b['p50_steps']:7.1f}   | "
-            f"{b['p95_steps']:5.0f}  | {b['p99_steps']:5.0f}  | {b['mean_steps']:5.1f} ± {b['std_steps']:<6.1f} | "
-            f"{b['timeout_rate']:6.1%}  | {'N/A':<8} | {'N/A':<8} | {'N/A':<8} | {'N/A':<8} | {b['net_return']['zeta_2.0']:10.2f}"
-        )
+        print(format_row(
+            main_columns, _main_row("Oracle (BFS Optimal)", computed_stats["oracle_bfs"])
+        ))
         print("-" * len(header))
 
     # Flat RL line
-    f = computed_stats["flat_rl"]
-    print(
-        f"{'Flat RL (1-step reactive)':<30} | {f['success_rate']:6.1%}  | {f['p50_steps']:7.1f}   | "
-        f"{f['p95_steps']:5.0f}  | {f['p99_steps']:5.0f}  | {f['mean_steps']:5.1f} ± {f['std_steps']:<6.1f} | "
-        f"{f['timeout_rate']:6.1%}  | {'N/A':<8} | {'N/A':<8} | {'N/A':<8} | {'N/A':<8} | {f['net_return']['zeta_2.0']:10.2f}"
-    )
+    print(format_row(
+        main_columns, _main_row("Flat RL (1-step reactive)", computed_stats["flat_rl"])
+    ))
     print("-" * len(header))
 
     for name in strategies:
-        h = computed_stats[name]
-        chatter_str = f"{h['mean_chattering']:4.1f}" if h['mean_chattering'] is not None else "0.0"
-        print(
-            f"{'HRL [' + name + ']':<30} | {h['success_rate']:6.1%}  | {h['p50_steps']:7.1f}   | "
-            f"{h['p95_steps']:5.0f}  | {h['p99_steps']:5.0f}  | {h['mean_steps']:5.1f} ± {h['std_steps']:<6.1f} | "
-            f"{h['timeout_rate']:6.1%}  | {h['mean_switches']:6.1f}   | "
-            f"{h['mean_natural_completions']:6.1f}   | {h['mean_total_terminations']:6.1f}   | "
-            f"{chatter_str:<8} | {h['net_return']['zeta_2.0']:10.2f}"
-        )
+        print(format_row(
+            main_columns, _main_row(f"HRL [{name}]", computed_stats[name])
+        ))
 
     print("=" * 125)
 
     # ---- Decision (Student 2) table: one row per termination strategy -------
     print("\nDECISION (beta) DIAGNOSTICS — strategy-triggered switches after the change")
-    dec_header = (
-        f"{'Strategy':<26} | {'Decision FP':<11} | {'Decision TP':<11} | "
-        f"{'Decision delay (mean ± std)':<28} | {'Switches/ep':<11} | {'Natural/ep':<11} | {'TotTerm/ep':<11}"
-    )
+    decision_columns: List[Column] = [
+        ("Strategy", 40, str),
+        ("Signal", 14, str),
+        ("Decision FP", 11, _pct),
+        ("Decision TP", 11, _pct),
+        ("Decision delay (mean ± std)", 28, _mean_std),
+        ("Switches/ep", 11, lambda v: f"{v:.2f}"),
+        ("Natural/ep", 11, lambda v: f"{v:.2f}"),
+        ("TotTerm/ep", 11, lambda v: f"{v:.2f}"),
+    ]
+    dec_header = format_row(decision_columns)
     print(dec_header)
     print("-" * len(dec_header))
     for name in strategies:
-        d = computed_stats[name]["diagnostics"]
-        fp = d["decision_false_positive_rate"]
-        tp = d["decision_true_positive_rate"]
+        st = computed_stats[name]
+        d = st["diagnostics"]
         dm, ds = d["decision_delay_mean"], d["decision_delay_std"]
-        print(
-            f"{name:<26} | {(f'{fp:.1%}' if fp is not None else 'n/a'):<11} | "
-            f"{(f'{tp:.1%}' if tp is not None else 'n/a'):<11} | "
-            f"{(f'{dm:.2f} ± {ds:.2f}' if dm is not None else 'n/a'):<28} | "
-            f"{computed_stats[name]['mean_switches']:<11.2f} | "
-            f"{computed_stats[name]['mean_natural_completions']:<11.2f} | "
-            f"{computed_stats[name]['mean_total_terminations']:<11.2f}"
-        )
+        print(format_row(decision_columns, [
+            name,
+            strategy_detector_names[name],
+            d["decision_false_positive_rate"],
+            d["decision_true_positive_rate"],
+            None if dm is None else (dm, ds),
+            st["mean_switches"],
+            st["mean_natural_completions"],
+            st["mean_total_terminations"],
+        ]))
 
     # ---- Detection (Student 1) table: one row per detector x tau ------------
     if args.detector_diagnostics:
@@ -927,46 +1119,70 @@ def main() -> None:
             f"\nDETECTION (M) DIAGNOSTICS — measured on the '{ref}' trajectory, "
             "where the option persists after the change"
         )
-        det_header = (
-            f"{'Detector':<16} | {'tau':<6} | {'Detection FP':<12} | {'Detection TP':<12} | "
-            f"{'Detection delay (mean ± std)':<28}"
-        )
+        detection_columns: List[Column] = [
+            ("Detector", 16, str),
+            ("tau", 6, lambda v: f"{v:<6.2f}"),
+            ("Detection FP", 12, _pct),
+            ("Detection TP", 12, _pct),
+            ("Detection delay (mean ± std)", 28, _mean_std),
+        ]
+        det_header = format_row(detection_columns)
         print(det_header)
         print("-" * len(det_header))
         ref_diag = computed_stats[ref]["diagnostics"]["detection"]
         for det_name in detector_names:
             for tau in taus:
                 s = ref_diag[det_name][f"tau_{tau:g}"]
-                fp, tp = s["detection_false_positive_rate"], s["detection_true_positive_rate"]
                 dm, ds = s["detection_delay_mean"], s["detection_delay_std"]
-                print(
-                    f"{det_name:<16} | {tau:<6.2f} | "
-                    f"{(f'{fp:.1%}' if fp is not None else 'n/a'):<12} | "
-                    f"{(f'{tp:.1%}' if tp is not None else 'n/a'):<12} | "
-                    f"{(f'{dm:.2f} ± {ds:.2f}' if dm is not None else 'n/a'):<28}"
-                )
+                print(format_row(detection_columns, [
+                    det_name, tau,
+                    s["detection_false_positive_rate"],
+                    s["detection_true_positive_rate"],
+                    None if dm is None else (dm, ds),
+                ]))
 
         if roc_payload:
             print("\nDETECTOR ROC / PR (all steps of the reference trajectory)")
-            print(f"{'Detector':<16} | {'AUROC':<8} | {'AUPRC':<8} | {'#pos':<8} | {'#neg':<8}")
+            roc_columns: List[Column] = [
+                ("Detector", 16, str),
+                ("AUROC", 8, lambda v: f"{v:<8.3f}"),
+                ("AUPRC", 8, lambda v: f"{v:<8.3f}"),
+                ("#pos", 8, str),
+                ("#neg", 8, str),
+            ]
+            print(format_row(roc_columns))
             for det_name, auc in sorted(roc_payload["auc"].items()):
+                print(format_row(roc_columns, [
+                    det_name, auc["auroc"], auc["auprc"],
+                    auc["num_positive"], auc["num_negative"],
+                ]))
+            if any(a["auroc"] is None for a in roc_payload["auc"].values()):
                 print(
-                    f"{det_name:<16} | {auc['auroc']:<8.3f} | {auc['auprc']:<8.3f} | "
-                    f"{auc['num_positive']:<8} | {auc['num_negative']:<8}"
+                    "  AUROC/AUPRC are N/A here: this condition runs a single "
+                    "severity, so the steps carry only one class. The sweep "
+                    "pools severities per timing mode to get a defined curve."
                 )
 
     if args.include_bfs:
         print("\nREGRET vs the paired clairvoyant action oracle (primitive actions)")
-        print(f"{'Agent / Strategy':<26} | {'Mean ± Std':<18} | {'95% CI':<22}")
+        regret_columns: List[Column] = [
+            ("Agent / Strategy", 40, str),
+            ("Mean ± Std", 18, lambda v: f"{v[0]:7.2f} ± {v[1]:<8.2f}"),
+            ("95% CI", 22, lambda v: f"[{v[0]:7.2f}, {v[1]:7.2f}]"),
+            ("Wasted/oracle-after", 19, lambda v: f"{v:>19.3f}"),
+        ]
+        print(format_row(regret_columns))
         for name in ["flat_rl"] + list(strategies):
             st = computed_stats[name]
             if "regret_mean" not in st:
                 continue
             ci = st["regret_ci"]
-            print(
-                f"{name:<26} | {st['regret_mean']:7.2f} ± {st['regret_std']:<8.2f} | "
-                f"[{ci['ci_lower']:7.2f}, {ci['ci_upper']:7.2f}]"
-            )
+            print(format_row(regret_columns, [
+                name,
+                (st["regret_mean"], st["regret_std"]),
+                (ci["ci_lower"], ci["ci_upper"]),
+                st.get("wasted_steps_ratio"),
+            ]))
     print("=" * 125)
 
     # Save to output_dir
@@ -980,12 +1196,18 @@ def main() -> None:
         "goal_change_range": args.goal_change_range,
         "timing_label": timing_label,
         "include_bfs": args.include_bfs,
-        "mismatch_type": args.mismatch_type,
+        "mismatch_types": list(signal_types),
+        "strategy_detectors": strategy_detector_names,
         "mismatch_thresholds": list(taus),
         "roc_strategy": args.roc_strategy,
         "switching_frequency_definition": (
             "strategy-triggered terminations only; natural option completion "
             "breaks the inner loop before beta is consulted"
+        ),
+        "wasted_steps_definition": (
+            "primitive steps taken after the order change while the active "
+            "option's target was no longer in unfulfilled_order; the ratio "
+            "divides by the paired oracle's post-change primitive actions"
         ),
         "metrics": computed_stats,
         "detector_roc": roc_payload,
@@ -1002,6 +1224,7 @@ def main() -> None:
                     "items": results[k]["items"],
                     "switches": results[k]["switches"],
                     "natural_completions": results[k]["natural"],
+                    "wasted_steps": results[k]["wasted"],
                     "chatter": results[k]["chatter"],
                     "rewards": results[k]["rewards"],
                     **({"regret": results[k]["regret"]} if "regret" in results[k] else {}),
@@ -1029,6 +1252,7 @@ def main() -> None:
             "steps": results["oracle_bfs"]["steps"],
             "items": results["oracle_bfs"]["items"],
             "rewards": results["oracle_bfs"]["rewards"],
+            "steps_after_change": results["oracle_bfs"]["steps_after_change"],
             **({"regret": results["oracle_bfs"]["regret"]} if "regret" in results["oracle_bfs"] else {}),
         }
 
