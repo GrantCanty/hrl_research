@@ -208,7 +208,41 @@ class ExperimentRunner:
         with open(output_dir / "metrics.json", "w") as f:
             json.dump(metrics.to_dict(), f, indent=2)
 
+        # Per-severity breakdown
+        # reported separately for conflicting vs. compatible changes).
+        by_severity = MetricsComputer.compute_by_severity(
+            episodes,
+            termination_strategy=self.termination_strategy.name,
+            mismatch_type=self.mismatch_detector.name,
+        )
+        with open(output_dir / "metrics_by_severity.json", "w") as f:
+            json.dump(
+                {sev: m.to_dict() for sev, m in by_severity.items()},
+                f,
+                indent=2,
+            )
+        self._print_detection_delay_by_severity(by_severity)
+
         return metrics
+
+    @staticmethod
+    def _print_detection_delay_by_severity(
+        by_severity: Dict[str, AggregateMetrics],
+    ) -> None:
+        """Print detection delay split by change severity"""
+        if not by_severity:
+            return
+        print("\n  Detection delay by change severity (mean ± std, steps after t*):")
+        for severity in ("conflicting", "compatible", "decoy", "no_change"):
+            m = by_severity.get(severity)
+            if m is None:
+                continue
+            print(
+                f"    {severity:<12} n={m.num_episodes:<5} "
+                f"delay={m.detection_delay_mean:6.2f} ± {m.detection_delay_std:<6.2f} "
+                f"detected={m.detection_rate:6.1%}  "
+                f"decision_fp={m.decision_false_positive_rate:6.1%}"
+            )
 
     def _run_episode(self, episode_id: int) -> EpisodeRecord:
         """Run a single episode following the proposal's structure."""

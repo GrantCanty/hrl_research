@@ -61,11 +61,13 @@ def plot_responsiveness_stability(
     colors = sns.color_palette("husl", len(metrics_list))
 
     for i, m in enumerate(metrics_list):
+        # Stability axis counts only β-triggered interruptions: natural option
+        # completions are not instability and would otherwise dominate.
         ax.errorbar(
             m.regret_mean,
-            m.switching_frequency_mean,
+            m.strategy_switching_frequency_mean,
             xerr=m.regret_std,
-            yerr=m.switching_frequency_std,
+            yerr=m.strategy_switching_frequency_std,
             fmt="o",
             markersize=10,
             color=colors[i],
@@ -74,8 +76,8 @@ def plot_responsiveness_stability(
             linewidth=2,
         )
 
-    ax.set_xlabel("Regret (extra steps vs. oracle) →\n(lower = more responsive)")
-    ax.set_ylabel("Switching Frequency →\n(lower = more stable)")
+    ax.set_xlabel("Regret (extra primitive actions vs. clairvoyant oracle) →\n(lower = more responsive)")
+    ax.set_ylabel("Strategy-Triggered Switches / Episode →\n(lower = more stable)")
     ax.set_title(title)
     ax.legend(loc="best", fontsize=10)
 

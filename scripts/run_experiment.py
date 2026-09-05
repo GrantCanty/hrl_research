@@ -86,8 +86,14 @@ def run_single(config: ExperimentConfig) -> AggregateMetrics:
     print(f"\n  Strategy: {metrics.termination_strategy}")
     print(f"  Success rate: {metrics.success_rate:.2%}")
     print(f"  Mean regret: {metrics.regret_mean:.1f} ± {metrics.regret_std:.1f}")
-    print(f"  Switching freq: {metrics.switching_frequency_mean:.2f}")
-    print(f"  Wasted steps: {metrics.wasted_steps_mean:.1f}")
+    print(f"  Switching freq (all): {metrics.switching_frequency_mean:.2f}")
+    print(f"  Switching freq (strategy-triggered): "
+          f"{metrics.strategy_switching_frequency_mean:.2f}")
+    print(f"  Wasted steps: {metrics.wasted_steps_mean:.1f} "
+          f"(oracle post-change optimum {metrics.oracle_steps_after_change_mean:.1f}, "
+          f"ratio {metrics.wasted_steps_ratio:.2f})")
+    print(f"  Detection FP rate: {metrics.detection_false_positive_rate:.2%} | "
+          f"Decision FP rate: {metrics.decision_false_positive_rate:.2%}")
     return metrics
 
 

@@ -106,6 +106,7 @@ class EpisodeLogger:
         self._goal_changes: List[GoalChangeRecord] = []
         self._option_switches: List[OptionSwitchRecord] = []
         self._first_mismatch_step: Optional[int] = None
+        self._first_mismatch_after_change: Optional[int] = None
         self._goal_change_step: Optional[int] = None
         self._wasted_steps: int = 0
         self._termination_strategy: str = ""
@@ -131,6 +132,7 @@ class EpisodeLogger:
         self._goal_changes = []
         self._option_switches = []
         self._first_mismatch_step = None
+        self._first_mismatch_after_change = None
         self._goal_change_step = None
         self._wasted_steps = 0
         self._termination_strategy = termination_strategy
@@ -166,9 +168,21 @@ class EpisodeLogger:
         self._option_switches.append(record)
 
     def log_mismatch_detection(self, step: int) -> None:
-        """Record when mismatch was first detected above threshold."""
+        """Record when mismatch was first detected above threshold.
+
+        Two crossings are tracked: the first ever (kept for back-compat) and
+        the first at or after the goal change, which is the one the proposal's
+        detection delay is defined against ("steps between the true goal change
+        at t* and the first step at which M crosses a calibrated threshold").
+        """
         if self._first_mismatch_step is None:
             self._first_mismatch_step = step
+        if (
+            self._goal_change_step is not None
+            and self._first_mismatch_after_change is None
+            and step >= self._goal_change_step
+        ):
+            self._first_mismatch_after_change = step
 
     def end_episode(
         self,
@@ -185,10 +199,15 @@ class EpisodeLogger:
         total_steps = len(self._step_records)
         final_goal = self._current_goal
 
-        # Compute detection delay
+        # Compute detection delay: steps from t* to the first threshold crossing
+        # at or after t*.  Crossings that predate the change are not detections
+        # of it and are excluded.
         detection_delay = None
-        if self._goal_change_step is not None and self._first_mismatch_step is not None:
-            detection_delay = self._first_mismatch_step - self._goal_change_step
+        if (
+            self._goal_change_step is not None
+            and self._first_mismatch_after_change is not None
+        ):
+            detection_delay = self._first_mismatch_after_change - self._goal_change_step
 
         record = EpisodeRecord(
             episode_id=self._episode_id,
