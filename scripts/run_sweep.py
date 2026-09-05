@@ -26,7 +26,7 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument(
         "--strategies", nargs="+", type=str,
-        default=["fixed_duration", "goal_reached", "immediate",
+        default=["fixed_duration", "goal_reached", "immediate", "mismatch_threshold",
                  "value_based", "learned", "deliberation_cost"],
         help="Termination strategies to sweep over."
     )
@@ -42,8 +42,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--mismatch_thresholds", nargs="+", type=float,
-        default=[0.5],
-        help="Mismatch thresholds to sweep over."
+        default=[0.3, 0.5, 0.7],
+        help=(
+            "Mismatch thresholds tau. Only detector-consuming strategies "
+            "(mismatch_threshold) are run at every value; the others use the "
+            "first value so the grid does not multiply needlessly."
+        )
     )
     parser.add_argument(
         "--severities", nargs="+", type=str,

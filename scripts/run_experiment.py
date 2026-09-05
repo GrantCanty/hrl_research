@@ -26,7 +26,7 @@ from hrl_termination.logging.metrics import AggregateMetrics
 
 
 ALL_STRATEGIES = [
-    "fixed_duration", "goal_reached", "immediate",
+    "fixed_duration", "goal_reached", "immediate", "mismatch_threshold",
     "value_based", "learned", "deliberation_cost",
 ]
 
@@ -55,7 +55,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mismatch_threshold", type=float, default=0.5)
 
     # Termination
-    parser.add_argument("--termination_strategy", type=str, default="fixed_duration")
+    parser.add_argument("--termination_strategy", type=str, default="fixed_duration",
+                        choices=ALL_STRATEGIES)
     parser.add_argument("--deliberation_cost", type=float, default=2.0)
     parser.add_argument("--fixed_duration_steps", type=int, default=50)
 

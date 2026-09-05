@@ -97,7 +97,7 @@ class SweepConfig:
     """
 
     termination_strategies: List[str] = field(default_factory=lambda: [
-        "fixed_duration", "goal_reached", "immediate",
+        "fixed_duration", "goal_reached", "immediate", "mismatch_threshold",
         "value_based", "learned", "deliberation_cost",
     ])
     deliberation_costs: List[float] = field(default_factory=lambda: [0, 1, 2, 3, 5, 10])
@@ -129,27 +129,40 @@ class SweepConfig:
     max_parallel_configs: int = 8
     parallel_episodes_per_config: int = 4
 
+    # Strategies whose *decision* consumes the mismatch signal, and which
+    # therefore have to be evaluated at every threshold in the grid.  For every
+    # other strategy τ only affects the logged detection statistics, so a single
+    # representative value is run instead of multiplying the grid.
+    THRESHOLD_CONSUMING_STRATEGIES = ("mismatch_threshold",)
+
+    def _thresholds_for(self, strategy: str) -> List[float]:
+        """τ values worth running for ``strategy`` (see the note above)."""
+        if strategy in self.THRESHOLD_CONSUMING_STRATEGIES:
+            return list(self.mismatch_thresholds)
+        return list(self.mismatch_thresholds[:1]) or [0.5]
+
     def generate_configs(self) -> List[ExperimentConfig]:
         """
         Generate all ExperimentConfig instances from the sweep grid.
 
         Returns a list of configs, one per combination.
         Strategies that don't use certain parameters skip irrelevant
-        combinations (e.g., fixed_duration doesn't sweep deliberation_cost).
+        combinations (e.g., fixed_duration doesn't sweep deliberation_cost,
+        and only detector-consuming strategies sweep mismatch_thresholds).
         """
         configs = []
         config_index = 0
 
         for severity in self.change_severities:
             for mismatch_type in self.mismatch_types:
-                for threshold in self.mismatch_thresholds:
-                    for strategy in self.termination_strategies:
-                        # Determine which deliberation costs to sweep
-                        if strategy in ("value_based", "deliberation_cost"):
-                            costs = self.deliberation_costs
-                        else:
-                            costs = [0.0]  # Irrelevant for this strategy
+                for strategy in self.termination_strategies:
+                    # Determine which deliberation costs to sweep
+                    if strategy in ("value_based", "deliberation_cost"):
+                        costs = self.deliberation_costs
+                    else:
+                        costs = [0.0]  # Irrelevant for this strategy
 
+                    for threshold in self._thresholds_for(strategy):
                         for cost in costs:
                             config = ExperimentConfig(
                                 grid_size=self.grid_size,

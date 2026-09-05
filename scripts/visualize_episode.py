@@ -41,6 +41,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--termination_strategy", type=str, default="value_based")
     parser.add_argument("--mismatch_type", type=str, default="value_based")
     parser.add_argument("--deliberation_cost", type=float, default=2.0)
+    parser.add_argument("--mismatch_threshold", type=float, default=0.5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--num_switches", type=int, default=1,
                         help="Number of goal switches per episode (1 for single, 2+ for multi-goal).")
@@ -103,6 +104,7 @@ def main():
         termination_strategy=args.termination_strategy,
         mismatch_type=args.mismatch_type,
         deliberation_cost=args.deliberation_cost,
+        mismatch_threshold=args.mismatch_threshold,
         seed=args.seed,
     )
 

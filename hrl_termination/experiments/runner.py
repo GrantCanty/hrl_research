@@ -56,6 +56,7 @@ from hrl_termination.termination.deliberation_cost import DeliberationCostTermin
 from hrl_termination.termination.fixed_duration import FixedDurationTermination
 from hrl_termination.termination.goal_reached import GoalReachedTermination
 from hrl_termination.termination.immediate import ImmediateTermination
+from hrl_termination.termination.mismatch_threshold import MismatchThresholdTermination
 from hrl_termination.termination.learned import LearnedTermination
 from hrl_termination.termination.value_based import ValueBasedTermination
 
@@ -90,6 +91,8 @@ def create_termination_strategy(
         return GoalReachedTermination()
     elif name == "immediate":
         return ImmediateTermination()
+    elif name == "mismatch_threshold":
+        return MismatchThresholdTermination(threshold=config.mismatch_threshold)
     elif name == "value_based":
         return ValueBasedTermination(deliberation_cost=config.deliberation_cost)
     elif name == "learned":
@@ -110,7 +113,7 @@ def create_termination_strategy(
         raise ValueError(
             f"Unknown termination strategy: {name}. "
             f"Available: fixed_duration, goal_reached, immediate, "
-            f"value_based, learned, deliberation_cost"
+            f"mismatch_threshold, value_based, learned, deliberation_cost"
         )
 
 

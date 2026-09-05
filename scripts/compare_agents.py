@@ -23,7 +23,7 @@ def main() -> None:
     parser.add_argument("--goal_change_step", type=int, default=20)
     parser.add_argument("--change_severity", choices=["conflicting", "compatible", "decoy"], default="conflicting")
     parser.add_argument("--num_switches", type=int, default=1)
-    parser.add_argument("--termination_strategy", choices=["fixed_duration", "goal_reached", "immediate", "value_based", "learned", "deliberation_cost"], default="immediate")
+    parser.add_argument("--termination_strategy", choices=["fixed_duration", "goal_reached", "immediate", "mismatch_threshold", "value_based", "learned", "deliberation_cost"], default="immediate")
     parser.add_argument("--mismatch_type", choices=["goal_identity", "geometric", "value_based", "predictive"], default="goal_identity")
     parser.add_argument("--mismatch_threshold", type=float, default=0.5)
     parser.add_argument("--deliberation_cost", type=float, default=2.0)
