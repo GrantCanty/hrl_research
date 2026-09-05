@@ -266,21 +266,22 @@ class WatchdogTerminationWrapper:
         )
 
 
-def _clairvoyant_order(env: MultiItemEnv) -> List[str]:
-    """Outstanding items the *clairvoyant* oracle should pursue right now.
+def _true_order(env: MultiItemEnv) -> List[str]:
+    """Outstanding items that the environment actually rewards.
 
-    ``MultiItemEnv`` pre-schedules a decoy's revert step and stashes the
-    pre-decoy order in ``_decoy_original_order``.  A decoy announcement is
-    therefore known in advance to be temporary, and an oracle that chased it
-    would not be an upper bound on achievable behaviour, so during a decoy
-    window the oracle keeps working the original order.
+    A decoy changes only the *announced* order; ``true_unfulfilled_order`` is
+    the objective that earns reward, so an oracle pursuing it needs no special
+    handling for decoy windows.  Falls back to the announced order on an
+    environment that predates the split.
     """
-    if getattr(env, "_decoy_revert_step", None) is not None:
-        original = getattr(env, "_decoy_original_order", None)
-        if original:
-            collected = list(env.collected_items)
-            return [c for c in original if c not in collected]
+    true_order = getattr(env, "true_unfulfilled_order", None)
+    if true_order is not None:
+        return list(true_order)
     return list(env.unfulfilled_order)
+
+
+# Kept as an alias for callers that still import the old name.
+_clairvoyant_order = _true_order
 
 
 def _greedy_oracle_action(
@@ -333,8 +334,9 @@ def run_bfs_oracle_episode(
     """Run one matched episode for the action-oracle ceiling baseline.
 
     Both controllers plan over primitive actions (position *and* heading, so
-    turns are charged) and ignore decoy announcements (see
-    :func:`_clairvoyant_order`).  They differ in how the *set* is handled:
+    turns are charged) and pursue the *rewarded* order (see :func:`_true_order`),
+    so a decoy announcement never diverts them.  They differ in how the *set* is
+    handled:
 
     ``exact``
         The shortest action sequence that collects every outstanding item, over
@@ -347,18 +349,16 @@ def run_bfs_oracle_episode(
         neighbour over a set is not optimal, so this is retained only for
         comparison.
 
-    Waiting out a decoy
-    -------------------
-    Inside a decoy window the oracle keeps pursuing its pre-decoy item, which the
-    environment currently refuses to accept.  Issuing ``pickup`` there would earn
-    the wrong-pickup penalty and get the key put straight back down, so once the
-    plan's next action is the final pickup on an item outside
-    ``unfulfilled_order`` the oracle issues MiniGrid's no-op instead and keeps
-    counting the step, exactly as the single-goal clairvoyant oracle does.
+    Decoys
+    ------
+    Under the false-announcement model a decoy changes only what is announced;
+    picking up an item of the rewarded order is accepted at any time.  The oracle
+    therefore never waits out a decoy window (an earlier version did, and lost up
+    to ``decoy_duration`` steps to any agent that simply kept going).
 
-    A second no-op guard covers the case where no outstanding item has a
-    labellable plan at all (for example the agent shares a cell with a key, which
-    the action-distance planner treats as impassable).  Ending the episode there
+    A no-op guard covers the case where no outstanding item has a labellable
+    plan at all (for example the agent shares a cell with a key, which the
+    action-distance planner treats as impassable).  Ending the episode there
     would score a perfectly recoverable state as a failure, so the oracle waits
     a step instead; the count of such steps is returned so a non-zero value shows
     up as the anomaly it is.
@@ -369,7 +369,7 @@ def run_bfs_oracle_episode(
     ``wasted_steps_ratio``.  As in the single-goal clairvoyant oracle, decoy
     announcements do not count as a change, and an episode the oracle finishes
     before any change contributes its whole length.  ``stalled_steps`` counts
-    only the second kind of no-op above.
+    the no-ops issued by the guard above.
     """
     obs, info = env.reset()
     state = env.get_grid_state()
@@ -381,7 +381,7 @@ def run_bfs_oracle_episode(
     oracles: Dict[str, ActionDistanceOracle] = {}
 
     while not done and ep_steps < max_steps:
-        targets = _clairvoyant_order(env)
+        targets = _true_order(env)
         if not targets:
             break
 
@@ -391,18 +391,10 @@ def run_bfs_oracle_episode(
             action, pickup_color = _exact_oracle_action(state, targets)
 
         if action is None:
-            if not env.unfulfilled_order:
+            if not _true_order(env):
                 break
             action = WAIT_ACTION
             stalled_steps += 1
-        elif (
-            action == PICKUP_ACTION
-            and pickup_color is not None
-            and pickup_color not in env.unfulfilled_order
-        ):
-            # Decoy window: the announced order does not want this item yet,
-            # so wait for the revert rather than trip the wrong-pickup path.
-            action = WAIT_ACTION
 
         obs, reward, terminated, truncated, info = env.step(action)
         ep_reward += reward
@@ -418,7 +410,7 @@ def run_bfs_oracle_episode(
             if severity != "decoy":
                 change_step = ep_steps
 
-    success = len(state.get("unfulfilled_order", [])) == 0
+    success = len(state.get("true_unfulfilled_order", state.get("unfulfilled_order", []))) == 0
     items = len(state.get("collected_items", []))
     steps_after_change = (
         ep_steps if change_step is None else max(0, ep_steps - change_step)
@@ -478,7 +470,7 @@ def run_flat_rl_episode(
         state = env.get_grid_state()
         done = terminated or truncated
 
-    success = len(state.get("unfulfilled_order", [])) == 0
+    success = len(state.get("true_unfulfilled_order", state.get("unfulfilled_order", []))) == 0
     items = len(state.get("collected_items", []))
     return success, ep_steps, items, ep_reward
 
@@ -732,7 +724,7 @@ def run_hrl_episode(
         if switch_timestamps[i] - switch_timestamps[i - 1] <= 3:
             chattering_count += 1
 
-    success = len(state.get("unfulfilled_order", [])) == 0
+    success = len(state.get("true_unfulfilled_order", state.get("unfulfilled_order", []))) == 0
     items = len(state.get("collected_items", []))
     return {
         "success": success,
