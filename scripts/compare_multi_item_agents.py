@@ -10,7 +10,8 @@ Features:
 - Deliberation cost sensitivity evaluation (zeta in [0, 5])
 - Chattering and switching dynamics
 - Optional watchdog timeout ablation for learned termination
-- Optional BFS Action Oracle ceiling baseline (--include_bfs), with per-episode regret
+- Optional exact action-oracle ceiling baseline (--include_bfs), with per-episode
+  signed regret
 - Detection (Student 1) vs decision (Student 2) false-positive accounting, plus
   detector ROC/PR curves over the tau grid
 - Wasted steps: primitive steps spent on an obsolete option after the change
@@ -75,9 +76,15 @@ from hrl_termination.logging.roc import (
 )
 from hrl_termination.mismatch.geometric import GeometricMismatch
 from hrl_termination.mismatch.goal_identity import GoalIdentityMismatch
-from hrl_termination.mismatch.multi_item import UNREACHABLE, nearest_item
+from hrl_termination.mismatch.multi_item import (
+    UNREACHABLE,
+    key_obstacles,
+    nearest_item,
+    nearest_item_actions,
+)
 from hrl_termination.mismatch.predictive import PredictiveMismatch
 from hrl_termination.mismatch.value_based import ValueBasedMismatch
+from hrl_termination.oracle.multi_item_oracle import item_in_front, plan_collect_all
 from hrl_termination.options.meta_policy import SMDPMetaPolicyDQN
 from hrl_termination.options.rl_navigate_to import RLNavigateToOption
 from hrl_termination.termination.fixed_duration import FixedDurationTermination
@@ -102,6 +109,12 @@ LEARNED_STRATEGY_DETECTOR = "goal_identity"
 
 # MiniGrid's ``done`` action is a no-op; the oracle uses it to stand still.
 WAIT_ACTION = 6
+PICKUP_ACTION = 3
+
+# Canonical results key for the ceiling baseline, and the legacy name the
+# scientific sweep and the plotting script still read.  Both are written.
+ORACLE_KEY = "oracle_exact"
+ORACLE_ALIAS_KEY = "oracle_bfs"
 
 
 def make_detectors() -> Dict[str, object]:
@@ -184,6 +197,28 @@ def bootstrap_mean_ci(
     }
 
 
+def _record_regret(
+    stats: dict, series: dict, oracle_steps: Sequence[int]
+) -> List[int]:
+    """Attach the signed per-episode regret and its summary to ``stats``.
+
+    Regret is ``agent_steps - oracle_steps`` with no clamp.  ``regret_negative``
+    counts the episodes an agent finished in fewer primitive actions than the
+    ceiling; with an exact oracle that count should be zero, so a non-zero one
+    reports a broken ceiling rather than a strong agent.
+    """
+    regret_series = [
+        int(s) - int(o) for s, o in zip(series["steps"], oracle_steps)
+    ]
+    series["regret"] = regret_series
+    stats["regret_mean"] = float(np.mean(regret_series))
+    stats["regret_std"] = float(np.std(regret_series))
+    stats["regret_ci"] = bootstrap_mean_ci(regret_series)
+    stats["regret_negative"] = int(sum(1 for r in regret_series if r < 0))
+    stats["regret_min"] = int(min(regret_series)) if regret_series else 0
+    return regret_series
+
+
 class WatchdogTerminationWrapper:
     """Wraps any termination strategy with a step-count safety watchdog."""
     def __init__(self, base_strategy, max_option_steps: int = 30):
@@ -231,16 +266,69 @@ def _clairvoyant_order(env: MultiItemEnv) -> List[str]:
     return list(env.unfulfilled_order)
 
 
+def _greedy_oracle_action(
+    state: dict,
+    targets: List[str],
+    oracles: Dict[str, ActionDistanceOracle],
+) -> Tuple[Optional[int], Optional[str]]:
+    """Nearest-outstanding-item controller: the ``--oracle greedy`` baseline.
+
+    Returns ``(action, target_colour)``, or ``(None, None)`` when no outstanding
+    item has a labellable single-target plan.
+    """
+    best_target, best_distance = None, None
+    for color in targets:
+        oracle = oracles.setdefault(color, ActionDistanceOracle(color))
+        d = oracle.distance(state)
+        if d is None:
+            continue
+        if best_distance is None or d < best_distance:
+            best_target, best_distance = color, d
+    if best_target is None:
+        return None, None
+    acts = oracles[best_target].optimal_actions(state)
+    action = acts[0] if acts else PICKUP_ACTION  # pickup if facing target
+    return action, best_target
+
+
+def _exact_oracle_action(state: dict, targets: List[str]) -> Tuple[Optional[int], Optional[str]]:
+    """Optimal set-collection controller: the ``--oracle exact`` default.
+
+    The plan minimises the primitive actions needed to collect *all* of
+    ``targets``, so the visiting order is chosen globally rather than by
+    repeatedly hopping to whichever item happens to be nearest.  Returns
+    ``(action, target_colour)``; the colour is the item a ``pickup`` would
+    take and is ``None`` for every other action.
+    """
+    _total, action = plan_collect_all(state, targets)
+    if action is None:
+        return None, None
+    if action == PICKUP_ACTION:
+        return action, item_in_front(state)
+    return action, None
+
+
 def run_bfs_oracle_episode(
     env: MultiItemEnv,
     max_steps: int,
+    mode: str = "exact",
 ) -> Tuple[bool, int, int, float, int, int]:
-    """Run one matched episode for the BFS Action Oracle ceiling baseline.
+    """Run one matched episode for the action-oracle ceiling baseline.
 
-    The oracle plans over primitive actions (position *and* heading, so turns
-    are charged) and, because the order is a set, always heads for the *nearest*
-    outstanding item rather than ``unfulfilled_order[0]``.  Decoy announcements
-    are ignored (see :func:`_clairvoyant_order`).
+    Both controllers plan over primitive actions (position *and* heading, so
+    turns are charged) and ignore decoy announcements (see
+    :func:`_clairvoyant_order`).  They differ in how the *set* is handled:
+
+    ``exact``
+        The shortest action sequence that collects every outstanding item, over
+        all visiting orders and with collected keys removed from the grid
+        (:func:`~hrl_termination.oracle.multi_item_oracle.plan_collect_all`).
+        This is the controller regret is measured against.
+    ``greedy``
+        The previous behaviour: head for whichever outstanding item is nearest
+        by single-target action distance, re-evaluated each step.  Nearest
+        neighbour over a set is not optimal, so this is retained only for
+        comparison.
 
     Waiting out a decoy
     -------------------
@@ -280,28 +368,24 @@ def run_bfs_oracle_episode(
         if not targets:
             break
 
-        # Nearest outstanding item by exact primitive-action distance.
-        best_target, best_distance = None, None
-        for color in targets:
-            oracle = oracles.setdefault(color, ActionDistanceOracle(color))
-            d = oracle.distance(state)
-            if d is None:
-                continue
-            if best_distance is None or d < best_distance:
-                best_target, best_distance = color, d
+        if mode == "greedy":
+            action, pickup_color = _greedy_oracle_action(state, targets, oracles)
+        else:
+            action, pickup_color = _exact_oracle_action(state, targets)
 
-        if best_target is None:
+        if action is None:
             if not env.unfulfilled_order:
                 break
             action = WAIT_ACTION
             stalled_steps += 1
-        else:
-            acts = oracles[best_target].optimal_actions(state)
-            action = acts[0] if acts else 3  # pickup if facing target
-            if action == 3 and best_target not in env.unfulfilled_order:
-                # Decoy window: the announced order does not want this item yet,
-                # so wait for the revert rather than trip the wrong-pickup path.
-                action = WAIT_ACTION
+        elif (
+            action == PICKUP_ACTION
+            and pickup_color is not None
+            and pickup_color not in env.unfulfilled_order
+        ):
+            # Decoy window: the announced order does not want this item yet,
+            # so wait for the revert rather than trip the wrong-pickup path.
+            action = WAIT_ACTION
 
         obs, reward, terminated, truncated, info = env.step(action)
         ep_reward += reward
@@ -329,8 +413,21 @@ def run_flat_rl_episode(
     env: MultiItemEnv,
     primitive_agent: GoalConditionedDQN,
     max_steps: int,
+    target_mode: str = "nearest",
 ) -> Tuple[bool, int, int, float]:
-    """Run one matched episode for Flat RL (1-step reactive)."""
+    """Run one matched episode for Flat RL (1-step reactive).
+
+    ``target_mode`` decides which outstanding item the reactive policy is
+    conditioned on, re-evaluated at every primitive step:
+
+    ``nearest``
+        The outstanding item that is cheapest to reach in primitive actions.
+        The order is a set, so this is the choice the HRL meta-policy is also
+        free to make; conditioning flat RL on it keeps the comparison fair.
+    ``first``
+        ``unfulfilled_order[0]``, the previous behaviour.  Kept so the earlier
+        numbers stay reproducible.
+    """
     obs, info = env.reset()
     state = env.get_grid_state()
     ep_steps = 0
@@ -342,8 +439,19 @@ def run_flat_rl_episode(
         unfulfilled = state.get("unfulfilled_order", [])
         if not unfulfilled:
             break
-        # Flat reactive choice: directly act toward the current leading target
+        # Flat reactive choice: directly act toward one outstanding item.
         current_target = unfulfilled[0]
+        if target_mode == "nearest":
+            nearest, _distance = nearest_item_actions(
+                state["agent_pos"],
+                state["agent_dir"],
+                list(unfulfilled),
+                state.get("key_cells", state["key_positions"]),
+                state["walkable"],
+                key_obstacles(state),
+            )
+            if nearest is not None:
+                current_target = nearest
         state["prev_action"] = prev_action
         action = primitive_agent.act(state, current_target)
         obs, reward, terminated, truncated, info = env.step(action)
@@ -736,7 +844,18 @@ def main() -> None:
     parser.add_argument("--include_watchdog", action="store_true", default=True, help="Include learned_watchdog ablation")
     parser.add_argument("--no_watchdog", dest="include_watchdog", action="store_false")
     parser.add_argument("--watchdog_timeout", type=int, default=30)
-    parser.add_argument("--include_bfs", action="store_true", default=False, help="Include BFS Action Oracle as an optimal ceiling baseline")
+    parser.add_argument("--include_bfs", action="store_true", default=False, help="Include the action oracle as an optimal ceiling baseline")
+    parser.add_argument(
+        "--oracle", choices=["exact", "greedy"], default="exact",
+        help="Ceiling controller: 'exact' plans the whole outstanding set "
+             "optimally; 'greedy' chains nearest-item legs (not optimal, kept "
+             "for comparison).",
+    )
+    parser.add_argument(
+        "--flat_target", choices=["nearest", "first"], default="nearest",
+        help="Outstanding item the flat RL baseline is conditioned on: the "
+             "nearest one by action distance, or unfulfilled_order[0].",
+    )
     parser.add_argument(
         "--mismatch_type", nargs="+", choices=sorted(DETECTOR_CLASSES),
         default=sorted(DETECTOR_CLASSES),
@@ -860,10 +979,14 @@ def main() -> None:
         "flat_rl": {"successes": 0, "steps": [], "items": [], "rewards": []}
     }
     if args.include_bfs:
-        results["oracle_bfs"] = {
+        results[ORACLE_KEY] = {
             "successes": 0, "steps": [], "items": [], "rewards": [],
             "steps_after_change": [], "stalled": [],
         }
+        # ``oracle_bfs`` is the historical name and is still what
+        # run_scientific_benchmark_sweep.py / plot_scientific_benchmark.py read,
+        # so it stays as an alias of the same dict.
+        results[ORACLE_ALIAS_KEY] = results[ORACLE_KEY]
 
     for name in strategies:
         results[name] = {"successes": 0, "steps": [], "items": [], "switches": [], "natural": [], "wasted": [], "chatter": [], "rewards": []}
@@ -878,11 +1001,19 @@ def main() -> None:
         else f"Random [{args.goal_change_range[0]}-{args.goal_change_range[1]}]" if args.goal_change_mode == "random"
         else "Progress-Conditioned"
     )
+    oracle_label = (
+        "Oracle (exact)" if args.oracle == "exact" else "Oracle (greedy nearest)"
+    )
+    flat_label = (
+        "Flat RL (nearest outstanding)" if args.flat_target == "nearest"
+        else "Flat RL (first outstanding)"
+    )
 
     print("=" * 115)
     print(f"RUNNING MATCHED MULTI-ITEM BENCHMARK ({args.num_episodes} Episodes | Severity={args.change_severity.upper()} | Timing={timing_label})")
     if args.include_bfs:
-        print(f"  * Including BFS Action Oracle benchmark ceiling (--include_bfs)")
+        print(f"  * Including the {oracle_label} benchmark ceiling (--include_bfs)")
+    print(f"  * Flat RL target: {args.flat_target} outstanding item")
     print("=" * 115)
 
     for ep in range(args.num_episodes):
@@ -900,14 +1031,14 @@ def main() -> None:
                 seed=ep_seed,
             )
             b_succ, b_steps, b_items, b_rew, b_after, b_stalled = run_bfs_oracle_episode(
-                env, args.max_steps
+                env, args.max_steps, mode=args.oracle
             )
-            results["oracle_bfs"]["successes"] += int(b_succ)
-            results["oracle_bfs"]["steps"].append(b_steps)
-            results["oracle_bfs"]["items"].append(b_items)
-            results["oracle_bfs"]["rewards"].append(b_rew)
-            results["oracle_bfs"]["steps_after_change"].append(b_after)
-            results["oracle_bfs"]["stalled"].append(b_stalled)
+            results[ORACLE_KEY]["successes"] += int(b_succ)
+            results[ORACLE_KEY]["steps"].append(b_steps)
+            results[ORACLE_KEY]["items"].append(b_items)
+            results[ORACLE_KEY]["rewards"].append(b_rew)
+            results[ORACLE_KEY]["steps_after_change"].append(b_after)
+            results[ORACLE_KEY]["stalled"].append(b_stalled)
 
         # 1. Evaluate Flat RL on this seed
         env = MultiItemEnv(
@@ -919,7 +1050,9 @@ def main() -> None:
             goal_change_config=goal_change_config,
             seed=ep_seed,
         )
-        f_succ, f_steps, f_items, f_rew = run_flat_rl_episode(env, primitive_agent, args.max_steps)
+        f_succ, f_steps, f_items, f_rew = run_flat_rl_episode(
+            env, primitive_agent, args.max_steps, target_mode=args.flat_target
+        )
         results["flat_rl"]["successes"] += int(f_succ)
         results["flat_rl"]["steps"].append(f_steps)
         results["flat_rl"]["items"].append(f_items)
@@ -972,23 +1105,25 @@ def main() -> None:
 
     # Compute rich stats
     computed_stats = {}
-    if args.include_bfs and "oracle_bfs" in results:
+    if args.include_bfs and ORACLE_KEY in results:
         b_stats = compute_distributional_stats(
-            ep_steps=results["oracle_bfs"]["steps"],
-            ep_items=results["oracle_bfs"]["items"],
+            ep_steps=results[ORACLE_KEY]["steps"],
+            ep_items=results[ORACLE_KEY]["items"],
             ep_switches=None,
             ep_chatter=None,
-            ep_rewards=results["oracle_bfs"]["rewards"],
+            ep_rewards=results[ORACLE_KEY]["rewards"],
             max_steps=args.max_steps,
         )
-        b_stats["success_rate"] = results["oracle_bfs"]["successes"] / args.num_episodes
+        b_stats["success_rate"] = results[ORACLE_KEY]["successes"] / args.num_episodes
         b_stats["oracle_steps_after_change_mean"] = float(
-            np.mean(results["oracle_bfs"]["steps_after_change"])
+            np.mean(results[ORACLE_KEY]["steps_after_change"])
         )
         b_stats["oracle_stalled_steps_total"] = int(
-            sum(results["oracle_bfs"]["stalled"])
+            sum(results[ORACLE_KEY]["stalled"])
         )
-        computed_stats["oracle_bfs"] = b_stats
+        b_stats["oracle_mode"] = args.oracle
+        computed_stats[ORACLE_KEY] = b_stats
+        computed_stats[ORACLE_ALIAS_KEY] = b_stats
 
     f_stats = compute_distributional_stats(
         ep_steps=results["flat_rl"]["steps"],
@@ -1012,8 +1147,8 @@ def main() -> None:
             ep_natural=results[name]["natural"],
             ep_wasted=results[name]["wasted"],
             ep_oracle_after_change=(
-                results["oracle_bfs"]["steps_after_change"]
-                if args.include_bfs and "oracle_bfs" in results else None
+                results[ORACLE_KEY]["steps_after_change"]
+                if args.include_bfs and ORACLE_KEY in results else None
             ),
         )
         h_stats["success_rate"] = results[name]["successes"] / args.num_episodes
@@ -1024,29 +1159,21 @@ def main() -> None:
             episode_diagnostics[name], detector_names, taus
         )
 
-        # Regret in primitive agent actions against the paired clairvoyant
-        # action oracle (same seeds, same layout, decoys ignored).
-        if args.include_bfs and "oracle_bfs" in results:
-            regret_series = [
-                int(s) - int(o)
-                for s, o in zip(results[name]["steps"], results["oracle_bfs"]["steps"])
-            ]
-            results[name]["regret"] = regret_series
-            h_stats["regret_mean"] = float(np.mean(regret_series))
-            h_stats["regret_std"] = float(np.std(regret_series))
-            h_stats["regret_ci"] = bootstrap_mean_ci(regret_series)
+        # Signed regret in primitive agent actions against the paired action
+        # oracle (same seeds, same layout, decoys ignored).  It is *not*
+        # clamped at zero: a negative value means the agent finished an
+        # episode in fewer actions than the ceiling, which can only happen if
+        # the ceiling is not actually optimal, so it is a diagnostic rather
+        # than something to hide.
+        if args.include_bfs and ORACLE_KEY in results:
+            _record_regret(h_stats, results[name], results[ORACLE_KEY]["steps"])
         computed_stats[name] = h_stats
 
-    if args.include_bfs and "oracle_bfs" in results:
-        for baseline in ("flat_rl", "oracle_bfs"):
-            regret_series = [
-                int(s) - int(o)
-                for s, o in zip(results[baseline]["steps"], results["oracle_bfs"]["steps"])
-            ]
-            results[baseline]["regret"] = regret_series
-            computed_stats[baseline]["regret_mean"] = float(np.mean(regret_series))
-            computed_stats[baseline]["regret_std"] = float(np.std(regret_series))
-            computed_stats[baseline]["regret_ci"] = bootstrap_mean_ci(regret_series)
+    if args.include_bfs and ORACLE_KEY in results:
+        for baseline in ("flat_rl", ORACLE_KEY):
+            _record_regret(
+                computed_stats[baseline], results[baseline], results[ORACLE_KEY]["steps"]
+            )
 
     # ROC / PR curves for the four detectors from the reference trajectory
     roc_payload = None
@@ -1102,20 +1229,20 @@ def main() -> None:
     print(header)
     print("-" * len(header))
 
-    # BFS Oracle line if requested
-    if args.include_bfs and "oracle_bfs" in computed_stats:
+    # Action oracle line if requested
+    if args.include_bfs and ORACLE_KEY in computed_stats:
         print(format_row(
-            main_columns, _main_row("Oracle (BFS Optimal)", computed_stats["oracle_bfs"])
+            main_columns, _main_row(oracle_label, computed_stats[ORACLE_KEY])
         ))
         print(
             "  Oracle no-op steps forced by an unlabellable state: "
-            f"{computed_stats['oracle_bfs']['oracle_stalled_steps_total']}"
+            f"{computed_stats[ORACLE_KEY]['oracle_stalled_steps_total']}"
         )
         print("-" * len(header))
 
     # Flat RL line
     print(format_row(
-        main_columns, _main_row("Flat RL (1-step reactive)", computed_stats["flat_rl"])
+        main_columns, _main_row(flat_label, computed_stats["flat_rl"])
     ))
     print("-" * len(header))
 
@@ -1208,25 +1335,38 @@ def main() -> None:
                 )
 
     if args.include_bfs:
-        print("\nREGRET vs the paired clairvoyant action oracle (primitive actions)")
+        print(
+            f"\nSIGNED REGRET vs the paired {oracle_label} "
+            "(primitive actions; agent - oracle, not clamped)"
+        )
         regret_columns: List[Column] = [
             ("Agent / Strategy", 40, str),
             ("Mean ± Std", 18, lambda v: f"{v[0]:7.2f} ± {v[1]:<8.2f}"),
             ("95% CI", 22, lambda v: f"[{v[0]:7.2f}, {v[1]:7.2f}]"),
+            ("Neg. episodes", 13, lambda v: f"{v[0]:>4d} (min {v[1]:d})"),
             ("Wasted/oracle-after", 19, lambda v: f"{v:>19.3f}"),
         ]
         print(format_row(regret_columns))
+        total_negative = 0
         for name in ["flat_rl"] + list(strategies):
             st = computed_stats[name]
             if "regret_mean" not in st:
                 continue
             ci = st["regret_ci"]
+            total_negative += st["regret_negative"]
             print(format_row(regret_columns, [
                 name,
                 (st["regret_mean"], st["regret_std"]),
                 (ci["ci_lower"], ci["ci_upper"]),
+                (st["regret_negative"], st["regret_min"]),
                 st.get("wasted_steps_ratio"),
             ]))
+        if total_negative:
+            print(
+                f"  {total_negative} agent-episodes beat the ceiling. Against an "
+                "exact oracle that is impossible, so it means the ceiling is not "
+                "optimal on those seeds (or the episodes were not paired)."
+            )
     print("=" * 125)
 
     # Save to output_dir
@@ -1241,6 +1381,14 @@ def main() -> None:
         "goal_change_range": args.goal_change_range,
         "timing_label": timing_label,
         "include_bfs": args.include_bfs,
+        "oracle_mode": args.oracle,
+        "oracle_label": oracle_label,
+        "flat_target": args.flat_target,
+        "flat_label": flat_label,
+        "regret_definition": (
+            "signed: agent primitive actions minus the paired oracle's, never "
+            "clamped at zero, so an agent beating the ceiling shows as negative"
+        ),
         "mismatch_types": list(signal_types),
         "strategy_detectors": strategy_detector_names,
         "mismatch_thresholds": list(taus),
@@ -1292,15 +1440,20 @@ def main() -> None:
             for k, eps in episode_diagnostics.items()
         },
     }
-    if args.include_bfs and "oracle_bfs" in results:
-        summary_data["raw_series"]["oracle_bfs"] = {
-            "steps": results["oracle_bfs"]["steps"],
-            "items": results["oracle_bfs"]["items"],
-            "rewards": results["oracle_bfs"]["rewards"],
-            "steps_after_change": results["oracle_bfs"]["steps_after_change"],
-            "stalled_steps": results["oracle_bfs"]["stalled"],
-            **({"regret": results["oracle_bfs"]["regret"]} if "regret" in results["oracle_bfs"] else {}),
+    if args.include_bfs and ORACLE_KEY in results:
+        oracle_series = {
+            "steps": results[ORACLE_KEY]["steps"],
+            "items": results[ORACLE_KEY]["items"],
+            "rewards": results[ORACLE_KEY]["rewards"],
+            "steps_after_change": results[ORACLE_KEY]["steps_after_change"],
+            "stalled_steps": results[ORACLE_KEY]["stalled"],
+            "oracle_mode": args.oracle,
+            **({"regret": results[ORACLE_KEY]["regret"]} if "regret" in results[ORACLE_KEY] else {}),
         }
+        summary_data["raw_series"][ORACLE_KEY] = oracle_series
+        # Legacy alias: run_scientific_benchmark_sweep.py and
+        # plot_scientific_benchmark.py both key off ``oracle_bfs``.
+        summary_data["raw_series"][ORACLE_ALIAS_KEY] = oracle_series
 
     fname = f"multi_item_benchmark_{args.change_severity}_{args.goal_change_mode}.json"
     legacy_fname = f"multi_item_benchmark_{args.change_severity}.json"
