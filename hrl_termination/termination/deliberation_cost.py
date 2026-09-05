@@ -7,6 +7,9 @@ accounts for:
 - Number of option switches already made this episode
 - Distance already traveled under current option (momentum)
 
+Q-values are exact negative *primitive-action* distances, so ζ_adaptive and all
+of its coefficients are in primitive actions.
+
 Reference: hrl_report.tex Section 9.2 — Strategy 6.
 """
 
@@ -14,9 +17,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from hrl_termination.mismatch.multi_item import unfulfilled_objective
+from hrl_termination.mismatch.multi_item import (
+    UNREACHABLE,
+    action_distance,
+    key_obstacles,
+    unfulfilled_objective,
+)
 from hrl_termination.options.base_option import Option
-from hrl_termination.options.navigate_to import NavigateToOption
 from hrl_termination.termination.base_termination import TerminationStrategy
 from hrl_termination.termination.value_based import multi_item_switch_gain
 
@@ -32,7 +39,7 @@ class DeliberationCostTermination(TerminationStrategy):
     Parameters
     ----------
     base_cost : float
-        Base deliberation cost ζ_base.
+        Base deliberation cost ζ_base, in primitive actions.
     step_penalty : float
         Coefficient α for the step-based penalty (momentum).
         Higher values make the agent more reluctant to switch after
@@ -109,8 +116,10 @@ class DeliberationCostTermination(TerminationStrategy):
             return False
 
         agent_pos = state["agent_pos"]
+        agent_dir = state.get("agent_dir")
         key_positions = state["key_positions"]
         walkable = state["walkable"]
+        blocked = key_obstacles(state)
 
         goal_pos = key_positions.get(current_goal)
         option_target_pos = key_positions.get(active_option.target_goal)
@@ -119,22 +128,34 @@ class DeliberationCostTermination(TerminationStrategy):
             return False
 
         # Q_g(s, o_new): value of switching
-        q_switch = -NavigateToOption.bfs_distance(agent_pos, goal_pos, walkable)
+        dist_switch = action_distance(
+            agent_pos, agent_dir, goal_pos, walkable, blocked
+        )
+        if dist_switch >= UNREACHABLE:
+            return False
+        q_switch = -dist_switch
 
-        # Q_g(s, o): value of continuing
+        # Q_g(s, o): value of continuing.  The second leg starts on the option
+        # target's cell, whose arrival heading depends on the route taken, so
+        # it is charged its cheapest heading.
+        unreachable_continue = False
         if option_target_pos is not None:
-            dist_continue = (
-                NavigateToOption.bfs_distance(agent_pos, option_target_pos, walkable)
-                + NavigateToOption.bfs_distance(option_target_pos, goal_pos, walkable)
+            leg_one = action_distance(
+                agent_pos, agent_dir, option_target_pos, walkable, blocked
             )
+            leg_two = action_distance(
+                option_target_pos, None, goal_pos, walkable, blocked
+            )
+            unreachable_continue = (
+                leg_one >= UNREACHABLE or leg_two >= UNREACHABLE
+            )
+            dist_continue = leg_one + leg_two
         else:
-            dist_continue = NavigateToOption.bfs_distance(
-                agent_pos, goal_pos, walkable
-            )
+            dist_continue = dist_switch
         q_continue = -dist_continue
 
         # Terminate if: Q_switch - ζ_adaptive > Q_continue
-        should_switch = (q_switch - zeta_adaptive) > q_continue
+        should_switch = unreachable_continue or (q_switch - zeta_adaptive) > q_continue
         if should_switch:
             self._num_switches += 1
         return should_switch

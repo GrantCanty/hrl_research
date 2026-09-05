@@ -58,11 +58,17 @@ class LearnedTermination(TerminationStrategy):
     hidden_dim : int
         Hidden dimension of MLP.
     deliberation_cost : float
-        Switching penalty ζ.
+        Switching penalty ζ, in primitive actions: how many actions switching
+        must save before it is worth doing.
     lr : float
         Learning rate.
     device : str
         Torch device.
+    advantage_type : str, optional
+        Which switching advantage the training run used ("distance" or "q").
+        Recorded in the checkpoint and surfaced in :attr:`name` so runs trained
+        under different advantage definitions cannot be confused. ``None`` for
+        checkpoints saved before the field existed.
     """
 
     def __init__(
@@ -74,10 +80,12 @@ class LearnedTermination(TerminationStrategy):
         lr: float = 1e-3,
         device: str = "cpu",
         checkpoint_path: Optional[str] = None,
+        advantage_type: Optional[str] = None,
     ):
         self.goal_colors = list(goal_colors)
         self.grid_size = grid_size
         self.deliberation_cost = deliberation_cost
+        self.advantage_type = advantage_type
         self.device = torch.device(device)
 
         dummy_s = extract_smdp_features({"agent_pos": (1, 1)}, self.goal_colors, self.grid_size)
@@ -94,6 +102,8 @@ class LearnedTermination(TerminationStrategy):
     @property
     def name(self) -> str:
         status = f"cost={self.deliberation_cost:g}"
+        if self.advantage_type:
+            status += f",adv={self.advantage_type}"
         return f"learned({status})"
 
     def extract_features(
@@ -191,17 +201,25 @@ class LearnedTermination(TerminationStrategy):
         return float(policy_loss.item())
 
     def save(self, path: str) -> None:
-        """Save model weights."""
+        """Save model weights and the metadata needed to interpret ζ."""
         torch.save({
             "network": self.network.state_dict(),
             "input_dim": self.input_dim,
             "goal_colors": self.goal_colors,
             "grid_size": self.grid_size,
             "deliberation_cost": self.deliberation_cost,
+            "advantage_type": self.advantage_type,
         }, path)
 
     def load(self, path: str) -> None:
-        """Load model weights."""
+        """Load model weights.
+
+        ``advantage_type`` is absent from checkpoints saved before it was
+        recorded; those load unchanged and keep whatever value the instance was
+        constructed with.
+        """
         data = torch.load(path, map_location=self.device)
         self.network.load_state_dict(data["network"])
+        if data.get("advantage_type") is not None:
+            self.advantage_type = data["advantage_type"]
         self._trained = True

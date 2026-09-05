@@ -2,11 +2,31 @@
 """
 Train the Learned Option Termination Controller β_θ(s, o, order) under deliberation costs.
 
+ζ (``--deliberation_cost``) is in PRIMITIVE ACTIONS: how many actions switching
+must save before it is worth switching.  This is the same unit the value-based
+and deliberation-cost strategies use, so ζ is comparable across all of them.
+
+Two ways to score a termination decision, selected with ``--advantage``:
+
+``distance`` (default)
+    ``A_switch = multi_item_switch_gain(s, o, order) − ζ``, the exact
+    primitive-action saving from abandoning the current option for the nearest
+    other outstanding item.  Already in actions, so ζ subtracts directly.
+
+``q``
+    The Option-Critic SMDP advantage from the meta-policy's Q-values,
+    ``A_switch = (V(s) − Q(s, o)) / 0.01 − ζ``.  The meta-policy's reward
+    charges 0.01 per step, so dividing the Q-gap by that per-step cost converts
+    reward units to steps before ζ is subtracted.  Without the conversion, ζ=2
+    in reward units exceeds any gap two valid options can produce and β
+    degenerates to "terminate iff the target is not in the order".
+
 Usage:
     python scripts/train_learned_termination.py \
-      --dqn_checkpoint checkpoints/primitive_doors_correct_reward_bfs_action_oracle_auxoracle0.05_lr3e-5_h256_decay0.35_g0.95_tau0.002.best_oracle.pt \
-      --meta_checkpoint checkpoints/meta_policy_dqn.pt \
+      --dqn_checkpoint checkpoints/primitive_dqns/primitive_doors_correct_reward_bfs_action_oracle_auxoracle0.05_lr3e-5_h256_decay0.35_g0.95_tau0.002.best_oracle.pt \
+      --meta_checkpoint checkpoints/meta_policy/meta_policy_dqn.best.pt \
       --deliberation_cost 2.0 \
+      --advantage distance \
       --episodes 2000 \
       --checkpoint_out checkpoints/learned_termination_zeta2.0.pt
 """
@@ -26,6 +46,61 @@ from hrl_termination.envs.multi_item_env import MultiItemEnv
 from hrl_termination.options.meta_policy import SMDPMetaPolicyDQN, extract_smdp_features
 from hrl_termination.options.rl_navigate_to import RLNavigateToOption
 from hrl_termination.termination.learned import LearnedTermination
+from hrl_termination.termination.value_based import multi_item_switch_gain
+
+# The meta-policy's reward charges this much per primitive step, so it is the
+# exchange rate between its Q-values and step counts.
+META_STEP_COST = 0.01
+
+# Both advantages are clipped to this many actions.  It bounds the gradient
+# weight when a leg is unreachable or an option is irrecoverably obsolete
+# (``multi_item_switch_gain`` returns infinity), and it is comfortably larger
+# than any real action distance on a 13x13 grid.
+MAX_ADVANTAGE_ACTIONS = 40.0
+
+
+def switching_advantage(
+    advantage_type: str,
+    state: dict,
+    chosen_color: str,
+    unfulfilled: list,
+    deliberation_cost: float,
+    meta_policy: SMDPMetaPolicyDQN,
+    goal_colors: list,
+    device: str,
+) -> float:
+    """Return A_switch in primitive actions, clipped to a finite range.
+
+    See the module docstring for the two definitions.
+    """
+    if advantage_type == "distance":
+        gain = multi_item_switch_gain(state, chosen_color, unfulfilled)
+        if gain is None:
+            # No defensible alternative: switching only costs ζ.
+            raw = -deliberation_cost
+        else:
+            raw = gain - deliberation_cost
+    else:
+        mask = meta_policy.get_valid_mask(state)
+        feat_meta = extract_smdp_features(
+            state, meta_policy.goal_colors, meta_policy.grid_size
+        )
+        with torch.no_grad():
+            feat_m_t = torch.tensor(
+                feat_meta, dtype=torch.float32, device=device
+            ).unsqueeze(0)
+            q_vals = meta_policy.q_net(feat_m_t).squeeze(0)
+            valid_q = q_vals[mask]
+            v_s = valid_q.max().item() if len(valid_q) > 0 else 0.0
+            if chosen_color in unfulfilled:
+                q_cur = q_vals[goal_colors.index(chosen_color)].item()
+            else:
+                q_cur = -1.0
+        raw = (v_s - q_cur) / META_STEP_COST - deliberation_cost
+
+    return float(
+        np.clip(raw, -MAX_ADVANTAGE_ACTIONS, MAX_ADVANTAGE_ACTIONS)
+    )
 
 
 def evaluate_learned_termination(
@@ -118,7 +193,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train Learned Option Termination Policy.")
     parser.add_argument("--dqn_checkpoint", required=True)
     parser.add_argument("--meta_checkpoint", default=None)
-    parser.add_argument("--deliberation_cost", type=float, default=2.0)
+    parser.add_argument("--deliberation_cost", type=float, default=2.0,
+                        help="Switching cost ζ, in primitive actions.")
+    parser.add_argument("--advantage", choices=["distance", "q"], default="distance",
+                        help="Switching advantage: exact action-distance saving "
+                             "(default), or the meta-policy Q-gap converted to "
+                             "steps by dividing by the 0.01 per-step reward cost.")
     parser.add_argument("--episodes", type=int, default=2000)
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
@@ -162,6 +242,7 @@ def main() -> None:
         deliberation_cost=args.deliberation_cost,
         lr=args.lr,
         device=args.device,
+        advantage_type=args.advantage,
     )
 
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -172,7 +253,11 @@ def main() -> None:
     best_success = -1.0
     best_steps = 9999.0
 
-    print(f"[3/3] Training Learned Termination (zeta={args.deliberation_cost:g}) for {args.episodes} episodes...")
+    print(
+        f"[3/3] Training Learned Termination "
+        f"(zeta={args.deliberation_cost:g} actions, advantage={args.advantage}) "
+        f"for {args.episodes} episodes..."
+    )
     print("=" * 80)
 
     buffer_mismatch = deque(maxlen=2000)
@@ -243,19 +328,17 @@ def main() -> None:
                 else:
                     term_action = 1 if random.random() < prob else 0
 
-                # Compute Option-Critic SMDP advantage: A_switch = V(s) - zeta - Q(s, o)
-                mask = meta_policy.get_valid_mask(state)
-                feat_meta = extract_smdp_features(state, meta_policy.goal_colors, meta_policy.grid_size)
-                with torch.no_grad():
-                    feat_m_t = torch.tensor(feat_meta, dtype=torch.float32, device=args.device).unsqueeze(0)
-                    q_vals = meta_policy.q_net(feat_m_t).squeeze(0)
-                    valid_q = q_vals[mask]
-                    v_s = valid_q.max().item() if len(valid_q) > 0 else 0.0
-                    if chosen_color in unfulfilled:
-                        q_cur = q_vals[goal_colors.index(chosen_color)].item()
-                    else:
-                        q_cur = -1.0
-                adv_switch = v_s - args.deliberation_cost - q_cur
+                # Switching advantage in primitive actions.
+                adv_switch = switching_advantage(
+                    advantage_type=args.advantage,
+                    state=state,
+                    chosen_color=chosen_color,
+                    unfulfilled=unfulfilled,
+                    deliberation_cost=args.deliberation_cost,
+                    meta_policy=meta_policy,
+                    goal_colors=goal_colors,
+                    device=args.device,
+                )
                 adv = adv_switch if term_action == 1 else -adv_switch
 
                 features_history.append(feat)
