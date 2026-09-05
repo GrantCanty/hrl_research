@@ -93,7 +93,7 @@ def main() -> None:
                 done = terminated or truncated
                 if active_option.termination(state) >= 1.0:
                     break
-        successes += int(not state.get("unfulfilled_order", []))
+        successes += int(not state.get("true_unfulfilled_order", state.get("unfulfilled_order", [])))
         steps.append(episode_steps)
         items.append(len(state.get("collected_items", [])))
         decisions.append(episode_decisions)

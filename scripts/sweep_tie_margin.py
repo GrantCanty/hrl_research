@@ -65,7 +65,7 @@ def run_flat_multi(agent: GoalConditionedDQN, seed: int, args) -> Tuple[bool, in
         prev = action
         steps += 1
         state = env.get_grid_state()
-    return len(state["unfulfilled_order"]) == 0, steps
+    return len(state.get("true_unfulfilled_order", state["unfulfilled_order"])) == 0, steps
 
 
 def run_single(agent: GoalConditionedDQN, seed: int, args) -> Tuple[bool, int]:

@@ -71,7 +71,7 @@ def evaluate_meta_policy(
                 if active_option.termination(state) >= 1.0:
                     break
 
-        if len(state.get("unfulfilled_order", [])) == 0:
+        if len(state.get("true_unfulfilled_order", state.get("unfulfilled_order", []))) == 0:
             successes += 1
         total_steps_list.append(ep_steps)
         items_collected_list.append(len(state.get("collected_items", [])))

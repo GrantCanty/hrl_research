@@ -393,7 +393,7 @@ class MultiItemEnv(DynamicGoalEnv):
             self._revert_decoy()
 
         # Check for dynamic order change trigger
-        if self._multi_goal_change_config and not terminated and not self._goal_change_triggered:
+        if self._multi_goal_change_config and not self._goal_change_triggered:
             mode = self._multi_goal_change_config.get("change_step_mode", "fixed")
             should_trigger = False
             if mode in ("fixed", "random"):

@@ -112,7 +112,6 @@ def evaluate_learned_termination(
     num_keys: int,
     order_length: int,
     max_steps: int,
-    deliberation_cost: float,
     num_eval_episodes: int = 40,
     base_seed: int = 300_000,
 ) -> tuple[float, float, float]:
@@ -177,7 +176,9 @@ def evaluate_learned_termination(
                     switches += 1
                     break
 
-        if len(state.get("unfulfilled_order", [])) == 0:
+        # Success is the rewarded order being complete; the announced order can
+        # differ from it inside a decoy window.
+        if len(state.get("true_unfulfilled_order", state.get("unfulfilled_order", []))) == 0:
             successes += 1
         total_steps_list.append(ep_steps)
         switches_list.append(switches)
@@ -399,7 +400,6 @@ def main() -> None:
                 num_keys=args.num_keys,
                 order_length=args.order_length,
                 max_steps=args.max_steps,
-                deliberation_cost=args.deliberation_cost,
                 num_eval_episodes=40,
             )
 

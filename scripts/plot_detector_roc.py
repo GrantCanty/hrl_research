@@ -44,7 +44,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -86,17 +86,27 @@ def collect_single_goal_records(
     max_steps: int,
     goal_change_step: int,
     decoy_duration: int,
+    goal_change_mode: str = "progress_conditioned",
+    goal_change_range: Tuple[int, int] = (10, 35),
+    progress_threshold: float = 0.5,
 ) -> List[dict]:
     """Run seeded DynamicGoalEnv episodes and log per-step detector scores.
 
     The option is *never* re-selected after the change (``goal_reached``
     semantics), which is what makes the post-change steps genuine positives.
     """
+    trigger = {
+        "fixed": TriggerMode.FIXED_STEP,
+        "random": TriggerMode.UNIFORM_RANDOM,
+        "progress_conditioned": TriggerMode.PROGRESS_CONDITIONED,
+    }[goal_change_mode]
     goal_change_config = {
-        "mode": TriggerMode.FIXED_STEP,
+        "mode": trigger,
         "severity": ChangeSeverity(severity),
         "frequency": ChangeFrequency.SINGLE,
         "fixed_change_step": goal_change_step,
+        "random_window": tuple(goal_change_range),
+        "progress_threshold": progress_threshold,
         "decoy_duration": decoy_duration,
         "selection_reference": "initial_agent",
         "max_switches": 1,
@@ -201,9 +211,10 @@ def collect_multi_item_records(
         meta_policy.load(args.meta_checkpoint)
 
     goal_change_config = {
-        "change_step_mode": "fixed",
+        "change_step_mode": args.goal_change_mode,
         "fixed_change_step": args.goal_change_step,
-        "change_step_range": (10, 60),
+        "change_step_range": tuple(args.goal_change_range),
+        "progress_threshold": args.progress_threshold,
         "severity": severity,
         "decoy_duration": args.decoy_duration,
     }
@@ -256,7 +267,15 @@ def main() -> None:
     parser.add_argument("--num_keys", type=int, default=4)
     parser.add_argument("--layout", default=None, choices=[None, "open", "four_rooms"])
     parser.add_argument("--max_steps", type=int, default=None)
-    parser.add_argument("--goal_change_step", type=int, default=10)
+    parser.add_argument("--goal_change_mode", choices=["fixed", "random", "progress_conditioned"],
+                        default="progress_conditioned",
+                        help="When the change fires; mirrors the benchmark. progress_conditioned fires "
+                             "in nearly every episode, a fixed step only in those still running.")
+    parser.add_argument("--goal_change_step", type=int, default=10, help="Step for --goal_change_mode fixed.")
+    parser.add_argument("--goal_change_range", type=int, nargs=2, default=[10, 35],
+                        help="Window for --goal_change_mode random.")
+    parser.add_argument("--progress_threshold", type=float, default=0.5,
+                        help="Progress fraction for --goal_change_mode progress_conditioned.")
     parser.add_argument("--decoy_duration", type=int, default=10)
     parser.add_argument("--order_length", type=int, default=3)
 
@@ -299,6 +318,9 @@ def main() -> None:
                 max_steps=args.max_steps,
                 goal_change_step=args.goal_change_step,
                 decoy_duration=args.decoy_duration,
+                goal_change_mode=args.goal_change_mode,
+                goal_change_range=tuple(args.goal_change_range),
+                progress_threshold=args.progress_threshold,
             )
         per_severity_counts[severity] = len(recs)
         all_records.extend(recs)
