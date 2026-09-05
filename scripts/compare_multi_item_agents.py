@@ -12,8 +12,19 @@ Features:
 - Optional watchdog timeout ablation for learned termination
 - Optional BFS Action Oracle ceiling baseline (--include_bfs), with per-episode regret
 - Detection (Student 1) vs decision (Student 2) false-positive accounting, plus
-  detector ROC/PR curves over the tau grid
+  detector ROC/PR curves over the tau grid, at step and change-event level
 - Wasted steps: primitive steps spent on an obsolete option after the change
+
+False-positive ground truth
+---------------------------
+Positives are change EVENTS that actually invalidated the option that was
+running when they fired, not events the generator happened to call
+"conflicting".  Severity is defined against a list position
+(``unfulfilled_order[0]`` for conflicting/decoy, ``[-1]`` for compatible) while
+the meta-policy pursues whichever colour it likes, so a conflicting change can
+leave the option perfectly valid and a compatible one can remove the pursued
+item.  A decoy changes only the announced objective, so it never invalidates.
+The severity-name view is reported alongside under ``*_by_severity``.
 
 Detectors and strategies
 ------------------------
@@ -69,8 +80,11 @@ from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
 from hrl_termination.agents.shaping import ActionDistanceOracle
 from hrl_termination.envs.multi_item_env import MultiItemEnv
 from hrl_termination.logging.roc import (
+    AUPRC_DEFINITION,
+    aggregate_event_scores,
     compute_detector_curves,
     curves_to_dict,
+    option_invalidation_flags,
     summarize_auc,
 )
 from hrl_termination.mismatch.geometric import GeometricMismatch
@@ -141,6 +155,9 @@ def normalize_auc(auc_summary: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str,
         if not entry.get("num_positive") or not entry.get("num_negative"):
             item["auroc"] = None
             item["auprc"] = None
+            item["auroc_rank"] = None
+            item["average_precision"] = None
+            item["auroc_ci"] = None
         out[name] = item
     return out
 
@@ -369,6 +386,7 @@ def run_hrl_episode(
     diagnostic_detectors: Optional[Dict[str, object]] = None,
     taus: Tuple[float, ...] = (0.3, 0.5, 0.7),
     collect_step_records: bool = False,
+    episode_id: Optional[int] = None,
 ) -> dict:
     """Run one matched episode for HRL under a specified termination strategy.
 
@@ -386,11 +404,17 @@ def run_hrl_episode(
         Threshold grid at which detection is declared for the diagnostics.
     collect_step_records : bool
         Whether to keep step-level detector scores for ROC/PR analysis.
+    episode_id : int, optional
+        Episode index stamped on every step record, so ROC bootstraps can
+        resample whole episodes instead of correlated steps.
 
     Returns
     -------
     dict
-        Episode outcome plus the detection/decision diagnostics.
+        Episode outcome plus the detection/decision diagnostics.  ``events``
+        carries one entry per order-change announcement, labelled by whether the
+        option running at that moment was actually invalidated by it, which is
+        what the false-positive accounting is defined on.
     """
     obs, info = env.reset()
     state = env.get_grid_state()
@@ -413,6 +437,14 @@ def run_hrl_episode(
     }
     decision_step: Optional[int] = None
     step_records: List[dict] = []
+    # One entry per order-change announcement.  ``current_event`` is the most
+    # recent one and collects the fire times used for the TP/FP accounting;
+    # ``open_event`` is the one whose ROC observation window is still running,
+    # which ends when the option is re-pointed at a valid target (invalidating
+    # events) or when the announcement reverts / the episode ends.
+    events: List[dict] = []
+    current_event: Optional[dict] = None
+    open_event: Optional[dict] = None
 
     while not done and ep_steps < max_steps:
         # High-level Master Policy selects next sub-goal option
@@ -427,6 +459,7 @@ def run_hrl_episode(
             # wasted even though the target leaves the order during it.
             change_already_announced = change_step is not None
             target_outstanding = chosen_color in state.get("unfulfilled_order", [])
+            collected_before = set(state.get("collected_items", []))
 
             action = active_option.policy(state)
             obs, reward, terminated, truncated, info = env.step(action)
@@ -438,14 +471,65 @@ def run_hrl_episode(
             if change_already_announced and not target_outstanding:
                 wasted_steps += 1
 
-            # Record the (first) order-change announcement
+            # Option validity, the ground truth the labels are keyed on. The
+            # step that fulfils the option's own target is not an invalidation:
+            # the target leaves the order because the option succeeded.
+            fulfilled_this_step = (
+                chosen_color in state.get("collected_items", [])
+                and chosen_color not in collected_before
+            )
+            if fulfilled_this_step:
+                invalidated_true = invalidated_announced = False
+            else:
+                invalidated_true, invalidated_announced = option_invalidation_flags(
+                    chosen_color, state, env
+                )
+
+            # Record the order-change announcement and open its window.
             event = info.get("order_change_event")
-            if event is not None and change_step is None:
-                change_step = ep_steps
-                change_severity = (
+            event_fired = event is not None
+            if event_fired:
+                severity_name = (
                     event.severity.value if hasattr(event.severity, "value")
                     else str(event.severity)
                 )
+                if change_step is None:
+                    change_step = ep_steps
+                    change_severity = severity_name
+                current_event = {
+                    "event_index": len(events),
+                    "step": ep_steps,
+                    "severity": severity_name,
+                    "is_decoy": bool(getattr(event, "is_decoy", False)),
+                    "detour": getattr(event, "detour", None),
+                    "option_at_fire": chosen_color,
+                    "option_invalidated_true": bool(invalidated_true),
+                    "option_invalidated_announced": bool(invalidated_announced),
+                    # First crossing / switch at or after the event while the
+                    # running option was genuinely invalidated (the true
+                    # positive), and the first one while it was still valid
+                    # (the false positive).
+                    "detection_step": {
+                        name: {tau: None for tau in taus} for name in detectors
+                    },
+                    "detection_step_while_valid": {
+                        name: {tau: None for tau in taus} for name in detectors
+                    },
+                    "decision_step": None,
+                    "decision_step_while_valid": None,
+                    "window_steps": 0,
+                }
+                events.append(current_event)
+                open_event = current_event
+            elif open_event is not None:
+                if open_event["option_invalidated_true"]:
+                    if not invalidated_true:
+                        open_event = None       # option re-pointed at a valid target
+                elif info.get("order_changed", False):
+                    open_event = None           # the announcement reverted
+
+            if open_event is not None:
+                open_event["window_steps"] += 1
 
             # 1. Check natural option completion (key collected / target reached).
             # This is beta_o, not the objective-aware beta, so it is counted
@@ -469,12 +553,34 @@ def run_hrl_episode(
                         for tau in taus:
                             if first_detection[name][tau] is None and score > tau:
                                 first_detection[name][tau] = ep_steps
+                if current_event is not None:
+                    key = (
+                        "detection_step" if invalidated_true
+                        else "detection_step_while_valid"
+                    )
+                    for name, score in scores.items():
+                        per_tau = current_event[key][name]
+                        for tau in taus:
+                            if per_tau[tau] is None and score > tau:
+                                per_tau[tau] = ep_steps
                 if collect_step_records:
                     step_records.append({
+                        "episode": episode_id,
                         "step": ep_steps,
                         "severity": change_severity if after_change else None,
+                        "is_decoy": (
+                            open_event["is_decoy"] if open_event is not None else None
+                        ),
+                        "detour": (
+                            open_event["detour"] if open_event is not None else None
+                        ),
                         "after_change": after_change,
+                        "event_index": (
+                            open_event["event_index"] if open_event is not None else None
+                        ),
                         "option_is_obsolete": chosen_color not in unfulfilled,
+                        "option_invalidated_true": bool(invalidated_true),
+                        "option_invalidated_announced": bool(invalidated_announced),
                         "scores": scores,
                     })
 
@@ -503,6 +609,13 @@ def run_hrl_episode(
                     and ep_steps >= change_step
                 ):
                     decision_step = ep_steps
+                if current_event is not None:
+                    key = (
+                        "decision_step" if invalidated_true
+                        else "decision_step_while_valid"
+                    )
+                    if current_event[key] is None:
+                        current_event[key] = ep_steps
                 break
 
     # Compute chattering: switches occurring within <= 3 steps of previous switch
@@ -529,6 +642,7 @@ def run_hrl_episode(
             for name in detectors
         },
         "decision_step": decision_step,
+        "events": events,
         "step_records": step_records,
     }
 
@@ -632,6 +746,174 @@ def compute_distributional_stats(
 BENIGN_SEVERITIES = ("compatible", "decoy")
 
 
+def _rate(flags: List[float]) -> Optional[float]:
+    return float(np.mean(flags)) if flags else None
+
+
+def _mean_std(values: List[float]) -> Tuple[Optional[float], Optional[float]]:
+    if not values:
+        return None, None
+    return float(np.mean(values)), float(np.std(values))
+
+
+def compute_event_diagnostics(
+    episodes: List[dict],
+    detector_names: List[str],
+    taus: Tuple[float, ...],
+) -> dict:
+    """Detection / decision statistics with the change EVENT as the unit.
+
+    The positive class is an event that actually invalidated the option running
+    when it fired; every other event (a decoy, a compatible change that left the
+    pursued item alone, a conflicting change that replaced an item the option
+    was not pursuing) is a negative, and firing on one is a false positive.
+    A true positive is a crossing / switch at or after the event while the
+    option really was invalidated; a false positive is one while the option was
+    still serving the true objective.  A severity-name breakdown is reported
+    alongside so the two views can be compared directly.
+    """
+    events = [
+        {**ev, "episode": ep.get("episode")}
+        for ep in episodes
+        for ev in ep.get("events", [])
+    ]
+    invalidating = [ev for ev in events if ev["option_invalidated_true"]]
+    valid = [ev for ev in events if not ev["option_invalidated_true"]]
+
+    def _fired(subset: List[dict], key: str, name: str, tau: float) -> List[float]:
+        return [
+            1.0 if ev[key].get(name, {}).get(tau) is not None else 0.0
+            for ev in subset
+        ]
+
+    detection: Dict[str, Dict[str, dict]] = {}
+    for name in detector_names:
+        per_tau: Dict[str, dict] = {}
+        for tau in taus:
+            delays = [
+                ev["detection_step"][name][tau] - ev["step"]
+                for ev in invalidating
+                if ev["detection_step"].get(name, {}).get(tau) is not None
+            ]
+            delay_mean, delay_std = _mean_std(delays)
+            per_tau[f"tau_{tau:g}"] = {
+                "detection_true_positive_rate": _rate(
+                    _fired(invalidating, "detection_step", name, tau)
+                ),
+                "detection_false_positive_rate": _rate(
+                    _fired(valid, "detection_step_while_valid", name, tau)
+                ),
+                "detection_delay_mean": delay_mean,
+                "detection_delay_std": delay_std,
+                "num_invalidating_events": len(invalidating),
+                "num_non_invalidating_events": len(valid),
+                "num_detected_invalidating": len(delays),
+            }
+        detection[name] = per_tau
+
+    decision_delays = [
+        ev["decision_step"] - ev["step"]
+        for ev in invalidating
+        if ev["decision_step"] is not None
+    ]
+    dec_mean, dec_std = _mean_std(decision_delays)
+
+    def _either(ev: dict, key_a: str, key_b: str, name: str, tau: float) -> float:
+        fired = (
+            ev[key_a].get(name, {}).get(tau) is not None
+            or ev[key_b].get(name, {}).get(tau) is not None
+        )
+        return 1.0 if fired else 0.0
+
+    by_severity: Dict[str, dict] = {}
+    for severity in ("conflicting", "compatible", "decoy"):
+        subset = [ev for ev in events if ev["severity"] == severity]
+        if not subset:
+            continue
+        sev_detection: Dict[str, Dict[str, dict]] = {}
+        for name in detector_names:
+            sev_detection[name] = {
+                f"tau_{tau:g}": {
+                    "detection_rate": _rate([
+                        _either(
+                            ev, "detection_step", "detection_step_while_valid",
+                            name, tau,
+                        )
+                        for ev in subset
+                    ]),
+                }
+                for tau in taus
+            }
+        by_severity[severity] = {
+            "num_events": len(subset),
+            "num_invalidating": sum(
+                1 for ev in subset if ev["option_invalidated_true"]
+            ),
+            "num_announced_invalidating": sum(
+                1 for ev in subset if ev["option_invalidated_announced"]
+            ),
+            "decision_rate": _rate([
+                1.0 if (
+                    ev["decision_step"] is not None
+                    or ev["decision_step_while_valid"] is not None
+                ) else 0.0
+                for ev in subset
+            ]),
+            "detection": sev_detection,
+        }
+
+    # The C4 discrepancy as a count: how often the severity name and the option's
+    # actual validity disagree.
+    crosstab = {
+        "conflicting_not_invalidating": sum(
+            1 for ev in events
+            if ev["severity"] == "conflicting" and not ev["option_invalidated_true"]
+        ),
+        "conflicting_invalidating": sum(
+            1 for ev in events
+            if ev["severity"] == "conflicting" and ev["option_invalidated_true"]
+        ),
+        "compatible_invalidating": sum(
+            1 for ev in events
+            if ev["severity"] == "compatible" and ev["option_invalidated_true"]
+        ),
+        "compatible_not_invalidating": sum(
+            1 for ev in events
+            if ev["severity"] == "compatible" and not ev["option_invalidated_true"]
+        ),
+        "decoy_invalidating": sum(
+            1 for ev in events
+            if ev["severity"] == "decoy" and ev["option_invalidated_true"]
+        ),
+        "decoy_announced_invalidating": sum(
+            1 for ev in events
+            if ev["severity"] == "decoy" and ev["option_invalidated_announced"]
+        ),
+        "num_events": len(events),
+    }
+
+    return {
+        "unit": "change_event",
+        "num_events": len(events),
+        "num_invalidating_events": len(invalidating),
+        "num_non_invalidating_events": len(valid),
+        "detection": detection,
+        "decision_true_positive_rate": _rate(
+            [1.0 if ev["decision_step"] is not None else 0.0 for ev in invalidating]
+        ),
+        "decision_false_positive_rate": _rate(
+            [
+                1.0 if ev["decision_step_while_valid"] is not None else 0.0
+                for ev in valid
+            ]
+        ),
+        "decision_delay_mean": dec_mean,
+        "decision_delay_std": dec_std,
+        "by_severity": by_severity,
+        "severity_validity_crosstab": crosstab,
+    }
+
+
 def compute_diagnostics(
     episodes: List[dict],
     detector_names: List[str],
@@ -639,12 +921,11 @@ def compute_diagnostics(
 ) -> dict:
     """Aggregate detection (Student 1) and decision (Student 2) statistics.
 
-    Detection is a property of the mismatch signal M: an episode "detects" if M
-    crosses tau at any step at or after t*.  Decision is a property of beta: an
-    episode "decides" if the strategy fired a non-natural termination at or
-    after t*.  Both are split by change severity, giving the false-positive
-    rates on benign (compatible/decoy) changes and the true-positive rate /
-    delay on conflicting ones.
+    The primary rates are the event-level, option-validity ones: an event is a
+    positive when the change actually invalidated the option that was running,
+    and a firing on any other event is a false positive.  The episode-level
+    severity-name rates the benchmark used to report are kept under
+    ``*_by_severity`` so the two accountings can be compared.
     """
     with_change = [ep for ep in episodes if ep.get("change_step") is not None]
     benign = [ep for ep in with_change if ep.get("change_severity") in BENIGN_SEVERITIES]
@@ -692,7 +973,8 @@ def compute_diagnostics(
         1.0 if ep.get("decision_step") is not None else 0.0 for ep in conflicting
     ]
 
-    return {
+    by_severity = {
+        "unit": "episode",
         "num_episodes_with_change": len(with_change),
         "num_benign_episodes": len(benign),
         "num_conflicting_episodes": len(conflicting),
@@ -709,6 +991,41 @@ def compute_diagnostics(
         "decision_delay_std": (
             float(np.std(decision_delays)) if decision_delays else None
         ),
+    }
+
+    event_level = compute_event_diagnostics(episodes, detector_names, taus)
+
+    # Primary keys carry the validity-based, event-level numbers; the old
+    # severity-name accounting keeps the same key names under a suffix.
+    return {
+        "definition": (
+            "positives are change events that invalidated the option running "
+            "when they fired; every other event is a negative, whatever the "
+            "generator called its severity"
+        ),
+        "num_episodes_with_change": len(with_change),
+        "num_events": event_level["num_events"],
+        "num_invalidating_events": event_level["num_invalidating_events"],
+        "num_non_invalidating_events": event_level["num_non_invalidating_events"],
+        "num_benign_episodes": by_severity["num_benign_episodes"],
+        "num_conflicting_episodes": by_severity["num_conflicting_episodes"],
+        "detection": event_level["detection"],
+        "decision_false_positive_rate": event_level["decision_false_positive_rate"],
+        "decision_true_positive_rate": event_level["decision_true_positive_rate"],
+        "decision_delay_mean": event_level["decision_delay_mean"],
+        "decision_delay_std": event_level["decision_delay_std"],
+        "severity_validity_crosstab": event_level["severity_validity_crosstab"],
+        "event_level_by_severity": event_level["by_severity"],
+        "detection_by_severity": by_severity["detection"],
+        "decision_false_positive_rate_by_severity": (
+            by_severity["decision_false_positive_rate"]
+        ),
+        "decision_true_positive_rate_by_severity": (
+            by_severity["decision_true_positive_rate"]
+        ),
+        "decision_delay_mean_by_severity": by_severity["decision_delay_mean"],
+        "decision_delay_std_by_severity": by_severity["decision_delay_std"],
+        "by_severity": by_severity,
     }
 
 
@@ -765,6 +1082,10 @@ def main() -> None:
         help="Strategy whose step-level detector scores feed the ROC/PR curves. "
              "Defaults to goal_reached, under which the option persists after "
              "the change so post-change mismatch is actually observable.",
+    )
+    parser.add_argument(
+        "--roc_bootstraps", type=int, default=500,
+        help="Episode-clustered bootstrap resamples for the AUROC CI (0 to skip).",
     )
     parser.add_argument("--output_dir", default="results/multi_item_benchmark")
     args = parser.parse_args()
@@ -949,6 +1270,7 @@ def main() -> None:
                 collect_step_records=(
                     args.detector_diagnostics and strat_name == args.roc_strategy
                 ),
+                episode_id=ep,
             )
             results[strat_name]["successes"] += int(outcome["success"])
             results[strat_name]["steps"].append(outcome["steps"])
@@ -964,6 +1286,7 @@ def main() -> None:
                 "change_severity": outcome["change_severity"],
                 "detection_step": outcome["detection_step"],
                 "decision_step": outcome["decision_step"],
+                "events": outcome["events"],
             })
             roc_step_records.extend(outcome["step_records"])
 
@@ -1051,12 +1374,34 @@ def main() -> None:
     # ROC / PR curves for the four detectors from the reference trajectory
     roc_payload = None
     if args.detector_diagnostics and roc_step_records:
-        curves = compute_detector_curves(roc_step_records, detectors=detector_names)
+        curves = compute_detector_curves(
+            roc_step_records, detectors=detector_names,
+            bootstrap_resamples=args.roc_bootstraps, bootstrap_seed=args.seed,
+        )
+        event_records = aggregate_event_scores(
+            roc_step_records, detectors=detector_names
+        )
+        event_curves = compute_detector_curves(
+            event_records, detectors=detector_names,
+            bootstrap_resamples=args.roc_bootstraps, bootstrap_seed=args.seed,
+        )
         roc_payload = {
             "reference_strategy": args.roc_strategy,
+            "label_rule": (
+                "option validity against the true objective; positives are "
+                "post-change steps whose running option no longer serves it"
+            ),
+            "auprc_definition": AUPRC_DEFINITION,
             "num_steps": len(roc_step_records),
+            "num_events": len(event_records),
             "auc": normalize_auc(summarize_auc(curves)),
             "curves": curves_to_dict(curves),
+            "event_level": {
+                "unit": "change_event",
+                "num_observations": len(event_records),
+                "auc": normalize_auc(summarize_auc(event_curves)),
+                "curves": curves_to_dict(event_curves),
+            },
         }
 
     def _pct(value: float) -> str:
@@ -1126,13 +1471,61 @@ def main() -> None:
 
     print("=" * 125)
 
+    # ---- Severity name vs option validity ----------------------------------
+    ref_strategy = (
+        args.roc_strategy if args.roc_strategy in strategies
+        else next(iter(strategies), None)
+    )
+    if ref_strategy is not None:
+        xt = computed_stats[ref_strategy]["diagnostics"]["severity_validity_crosstab"]
+        print(
+            "\nSEVERITY NAME vs OPTION VALIDITY — how often the generator's label "
+            "and the running option's actual fate disagree "
+            f"(on the '{ref_strategy}' trajectory; which option is running "
+            "depends on the strategy)"
+        )
+        cross_columns: List[Column] = [
+            ("Severity", 14, str),
+            ("Events", 8, str),
+            ("Invalidated the option", 22, str),
+            ("Left the option valid", 21, str),
+        ]
+        print(format_row(cross_columns))
+        print(format_row(cross_columns, [
+            "conflicting", xt["conflicting_invalidating"] + xt["conflicting_not_invalidating"],
+            xt["conflicting_invalidating"], xt["conflicting_not_invalidating"],
+        ]))
+        print(format_row(cross_columns, [
+            "compatible", xt["compatible_invalidating"] + xt["compatible_not_invalidating"],
+            xt["compatible_invalidating"], xt["compatible_not_invalidating"],
+        ]))
+        decoy_events = xt["num_events"] - (
+            xt["conflicting_invalidating"] + xt["conflicting_not_invalidating"]
+            + xt["compatible_invalidating"] + xt["compatible_not_invalidating"]
+        )
+        print(format_row(cross_columns, [
+            "decoy", decoy_events, xt["decoy_invalidating"],
+            decoy_events - xt["decoy_invalidating"],
+        ]))
+        print(
+            f"  Decoy announcements that removed the pursued item from the "
+            f"ANNOUNCED order: {xt['decoy_announced_invalidating']} "
+            "(none of them change what is rewarded)"
+        )
+
     # ---- Decision (Student 2) table: one row per termination strategy -------
-    print("\nDECISION (beta) DIAGNOSTICS — strategy-triggered switches after the change")
+    print(
+        "\nDECISION (beta) DIAGNOSTICS — strategy-triggered switches after a change. "
+        "Primary rates are per change EVENT, positive = the event invalidated the "
+        "running option; the severity-name view is beside it."
+    )
     decision_columns: List[Column] = [
         ("Strategy", 40, str),
         ("Signal", 14, str),
-        ("Decision FP", 11, _pct),
-        ("Decision TP", 11, _pct),
+        ("FP (validity)", 13, _pct),
+        ("TP (validity)", 13, _pct),
+        ("FP (severity)", 13, _pct),
+        ("TP (severity)", 13, _pct),
         ("Decision delay (mean ± std)", 28, _mean_std),
         ("Switches/ep", 11, lambda v: f"{v:.2f}"),
         ("Natural/ep", 11, lambda v: f"{v:.2f}"),
@@ -1150,6 +1543,8 @@ def main() -> None:
             strategy_detector_names[name],
             d["decision_false_positive_rate"],
             d["decision_true_positive_rate"],
+            d["decision_false_positive_rate_by_severity"],
+            d["decision_true_positive_rate_by_severity"],
             None if dm is None else (dm, ds),
             st["mean_switches"],
             st["mean_natural_completions"],
@@ -1166,45 +1561,81 @@ def main() -> None:
         detection_columns: List[Column] = [
             ("Detector", 16, str),
             ("tau", 6, lambda v: f"{v:<6.2f}"),
-            ("Detection FP", 12, _pct),
-            ("Detection TP", 12, _pct),
+            ("FP (validity)", 13, _pct),
+            ("TP (validity)", 13, _pct),
+            ("FP (severity)", 13, _pct),
+            ("TP (severity)", 13, _pct),
             ("Detection delay (mean ± std)", 28, _mean_std),
         ]
         det_header = format_row(detection_columns)
         print(det_header)
         print("-" * len(det_header))
-        ref_diag = computed_stats[ref]["diagnostics"]["detection"]
+        ref_diag = computed_stats[ref]["diagnostics"]
         for det_name in detector_names:
             for tau in taus:
-                s = ref_diag[det_name][f"tau_{tau:g}"]
+                s = ref_diag["detection"][det_name][f"tau_{tau:g}"]
+                sev = ref_diag["detection_by_severity"][det_name][f"tau_{tau:g}"]
                 dm, ds = s["detection_delay_mean"], s["detection_delay_std"]
                 print(format_row(detection_columns, [
                     det_name, tau,
                     s["detection_false_positive_rate"],
                     s["detection_true_positive_rate"],
+                    sev["detection_false_positive_rate"],
+                    sev["detection_true_positive_rate"],
                     None if dm is None else (dm, ds),
                 ]))
+        ev = ref_diag
+        print(
+            f"  Events: {ev['num_events']} total, "
+            f"{ev['num_invalidating_events']} invalidated the running option "
+            f"(positives), {ev['num_non_invalidating_events']} did not (negatives)."
+        )
 
         if roc_payload:
-            print("\nDETECTOR ROC / PR (all steps of the reference trajectory)")
+            print(
+                "\nDETECTOR ROC / PR — step level (correlated within an episode) "
+                "vs event level (one observation per change). CIs are "
+                f"episode-clustered bootstraps ({args.roc_bootstraps} resamples) "
+                "of the rank AUROC."
+            )
             roc_columns: List[Column] = [
                 ("Detector", 16, str),
-                ("AUROC", 8, lambda v: f"{v:<8.3f}"),
+                ("Unit", 6, str),
+                ("AUROC (rank)", 12, lambda v: f"{v:<12.3f}"),
+                ("AUROC 95% CI", 18, lambda v: f"[{v[0]:.3f}, {v[1]:.3f}]"),
+                ("AUROC (tau grid)", 16, lambda v: f"{v:<16.3f}"),
                 ("AUPRC", 8, lambda v: f"{v:<8.3f}"),
+                ("AP", 8, lambda v: f"{v:<8.3f}"),
                 ("#pos", 8, str),
                 ("#neg", 8, str),
             ]
             print(format_row(roc_columns))
-            for det_name, auc in sorted(roc_payload["auc"].items()):
-                print(format_row(roc_columns, [
-                    det_name, auc["auroc"], auc["auprc"],
+
+            def _roc_row(det_name: str, unit: str, auc: Dict[str, Any]) -> List[Any]:
+                ci = auc.get("auroc_ci") or {}
+                ci_pair = (
+                    None if ci.get("ci_lower") is None
+                    else (ci["ci_lower"], ci["ci_upper"])
+                )
+                return [
+                    det_name, unit, auc.get("auroc_rank"), ci_pair, auc["auroc"],
+                    auc["auprc"], auc.get("average_precision"),
                     auc["num_positive"], auc["num_negative"],
-                ]))
+                ]
+
+            for det_name in sorted(roc_payload["auc"]):
+                print(format_row(roc_columns, _roc_row(
+                    det_name, "step", roc_payload["auc"][det_name]
+                )))
+                print(format_row(roc_columns, _roc_row(
+                    det_name, "event", roc_payload["event_level"]["auc"][det_name]
+                )))
+            print(f"  AUPRC definition: {AUPRC_DEFINITION}")
             if any(a["auroc"] is None for a in roc_payload["auc"].values()):
                 print(
-                    "  AUROC/AUPRC are N/A here: this condition runs a single "
-                    "severity, so the steps carry only one class. The sweep "
-                    "pools severities per timing mode to get a defined curve."
+                    "  AUROC/AUPRC are N/A here: this condition's labelled steps "
+                    "carry only one class. The sweep pools severities per timing "
+                    "mode to get a defined curve."
                 )
 
     if args.include_bfs:
@@ -1277,6 +1708,13 @@ def main() -> None:
                 for k in strategies
             }
         },
+        "label_definition": (
+            "detection/decision positives are change events that invalidated "
+            "the option running when they fired (its target no longer serves "
+            "the true objective); a decoy never invalidates, since it changes "
+            "only the announced objective. The severity-name accounting the "
+            "benchmark used to report is kept under *_by_severity."
+        ),
         "episode_diagnostics": {
             k: [
                 {
@@ -1286,6 +1724,24 @@ def main() -> None:
                         det: {f"tau_{tau:g}": step for tau, step in per_tau.items()}
                         for det, per_tau in ep["detection_step"].items()
                     },
+                    "events": [
+                        {
+                            **event,
+                            **{
+                                key: {
+                                    det: {
+                                        f"tau_{tau:g}": step
+                                        for tau, step in per_tau.items()
+                                    }
+                                    for det, per_tau in event[key].items()
+                                }
+                                for key in (
+                                    "detection_step", "detection_step_while_valid",
+                                )
+                            },
+                        }
+                        for event in ep.get("events", [])
+                    ],
                 }
                 for ep in eps
             ]
@@ -1320,9 +1776,22 @@ def main() -> None:
         with open(out_path / "detector_steps.jsonl", "w") as fp:
             for rec in roc_step_records:
                 fp.write(json.dumps({
+                    # Globally unique so pooling several conditions keeps the
+                    # episode clusters (and the per-event windows) apart.
+                    "episode": (
+                        f"{args.change_severity}/{args.goal_change_mode}/"
+                        f"{rec['episode']}"
+                    ),
+                    "episode_index": rec["episode"],
+                    "step": rec["step"],
+                    "event_index": rec["event_index"],
                     "severity": rec["severity"],
+                    "is_decoy": rec["is_decoy"],
+                    "detour": rec["detour"],
                     "after_change": rec["after_change"],
                     "option_is_obsolete": rec["option_is_obsolete"],
+                    "option_invalidated_true": rec["option_invalidated_true"],
+                    "option_invalidated_announced": rec["option_invalidated_announced"],
                     "scores": {k: round(v, 4) for k, v in rec["scores"].items()},
                 }) + "\n")
         try:

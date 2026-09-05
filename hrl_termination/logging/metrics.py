@@ -29,15 +29,33 @@ class AggregateMetrics:
     # Student 1 metrics
     detection_delay_mean: float = 0.0
     detection_delay_std: float = 0.0
-    # Fraction of episodes *with a change* in which M crossed τ after t*. On a
-    # conflicting-only slice this is the detection true-positive rate.
+    # Detection rate: fraction of episodes whose change actually invalidated the
+    # running option in which M crossed τ after t* while it was invalidated.
+    # Positives are defined by option validity, not by the generator's severity
+    # name: a "conflicting" change can leave the option valid and a
+    # "compatible" one can remove the pursued goal.
     detection_rate: float = 0.0
-    # Detection FP: decoy/compatible episodes where M itself crossed τ after t*.
+    # Detection FP: episodes whose change did NOT invalidate the option in which
+    # M nonetheless crossed τ after t* while the option was still valid.
     detection_false_positive_rate: float = 0.0
-    # Decision FP: decoy/compatible episodes where β actually fired a switch.
+    # Decision FP: the same for β actually firing a switch.
     decision_false_positive_rate: float = 0.0
     # Backwards-compatible alias of the decision rate (its original meaning).
     false_positive_rate: float = 0.0
+    # The superseded severity-name accounting, kept so the two views can be
+    # compared: positives are conflicting episodes, negatives decoy/compatible.
+    detection_rate_by_severity: float = 0.0
+    detection_false_positive_rate_by_severity: float = 0.0
+    decision_false_positive_rate_by_severity: float = 0.0
+    # Denominators behind the two views.
+    num_invalidating_episodes: int = 0
+    num_non_invalidating_episodes: int = 0
+    num_benign_episodes: int = 0
+    num_conflicting_episodes: int = 0
+    # How often the severity name and the option's actual fate disagreed.
+    num_conflicting_not_invalidating: int = 0
+    num_compatible_invalidating: int = 0
+    num_decoy_announced_invalidating: int = 0
     wasted_steps_mean: float = 0.0
     wasted_steps_std: float = 0.0
     oracle_steps_after_change_mean: float = 0.0
@@ -72,6 +90,23 @@ class AggregateMetrics:
             "detection_false_positive_rate": self.detection_false_positive_rate,
             "decision_false_positive_rate": self.decision_false_positive_rate,
             "false_positive_rate": self.false_positive_rate,
+            "detection_rate_by_severity": self.detection_rate_by_severity,
+            "detection_false_positive_rate_by_severity":
+                self.detection_false_positive_rate_by_severity,
+            "decision_false_positive_rate_by_severity":
+                self.decision_false_positive_rate_by_severity,
+            "num_invalidating_episodes": self.num_invalidating_episodes,
+            "num_non_invalidating_episodes": self.num_non_invalidating_episodes,
+            "num_benign_episodes": self.num_benign_episodes,
+            "num_conflicting_episodes": self.num_conflicting_episodes,
+            "num_conflicting_not_invalidating": self.num_conflicting_not_invalidating,
+            "num_compatible_invalidating": self.num_compatible_invalidating,
+            "num_decoy_announced_invalidating": self.num_decoy_announced_invalidating,
+            "label_definition": (
+                "positives are episodes whose change invalidated the running "
+                "option against the true objective; the severity-name view is "
+                "reported under *_by_severity"
+            ),
             "wasted_steps_mean": self.wasted_steps_mean,
             "wasted_steps_std": self.wasted_steps_std,
             "oracle_steps_after_change_mean": self.oracle_steps_after_change_mean,
@@ -97,8 +132,12 @@ class MetricsComputer:
     """
     Computes aggregate metrics from a list of episode records.
 
-    Separates metrics by change severity (conflicting vs compatible vs decoy)
-    for Student 1's false positive analysis.
+    Detection and decision positives are the changes that actually invalidated
+    the running option against the objective that earns reward; every other
+    change is a negative, so firing on one is a false positive.  The older
+    severity-name accounting (conflicting = positive, compatible/decoy =
+    negative) is reported alongside under ``*_by_severity``, and
+    :meth:`compute_by_severity` still slices episodes by severity name.
     """
 
     @staticmethod
@@ -128,48 +167,87 @@ class MetricsComputer:
 
         n = len(episodes)
 
-        # Detection delay
+        # Detection delay, measured on the crossings that happened while the
+        # option really was invalidated (falling back to the plain post-change
+        # crossing for records written before that field existed).
         delays = [
-            ep.detection_delay for ep in episodes
-            if ep.detection_delay is not None
+            d for d in (
+                getattr(ep, "detection_delay_invalidated", None)
+                if getattr(ep, "option_invalidated_true", False)
+                else None
+                for ep in episodes
+            ) if d is not None
         ]
+        if not delays:
+            delays = [
+                ep.detection_delay for ep in episodes
+                if ep.detection_delay is not None
+            ]
         delay_mean = float(np.mean(delays)) if delays else 0.0
         delay_std = float(np.std(delays)) if delays else 0.0
 
-        # Detection rate over episodes that actually had a goal change
         changed = [ep for ep in episodes if ep.goal_changes]
+
+        def _severity(ep: EpisodeRecord) -> Optional[str]:
+            return ep.goal_changes[0].severity if ep.goal_changes else None
+
+        def _invalidated(ep: EpisodeRecord) -> bool:
+            return bool(getattr(ep, "option_invalidated_true", False))
+
+        # Primary accounting: positives are the changes that actually took the
+        # running option's target off the true objective, whatever the
+        # generator called the severity.
+        invalidating = [ep for ep in changed if _invalidated(ep)]
+        non_invalidating = [ep for ep in changed if not _invalidated(ep)]
+
         detection_rate = (
+            sum(
+                1 for ep in invalidating
+                if getattr(ep, "detection_delay_invalidated", None) is not None
+            ) / len(invalidating)
+            if invalidating else 0.0
+        )
+        detection_fp_rate = (
+            sum(
+                1 for ep in non_invalidating
+                if getattr(ep, "detection_while_valid", False)
+            ) / len(non_invalidating)
+            if non_invalidating else 0.0
+        )
+        decision_fp_rate = (
+            sum(
+                1 for ep in non_invalidating
+                if getattr(ep, "decision_while_valid", False)
+            ) / len(non_invalidating)
+            if non_invalidating else 0.0
+        )
+
+        # Secondary accounting: the severity-name rule the metrics used before.
+        detection_rate_sev = (
             sum(1 for ep in changed if ep.detection_delay is not None) / len(changed)
             if changed else 0.0
         )
-
-        # False positives are measured on episodes whose change was benign
-        # (decoy or compatible) — the proposal's stability side.
         decoy_compatible = [
             ep for ep in episodes
             if any(gc.severity in ("decoy", "compatible")
                    for gc in ep.goal_changes)
         ]
+        conflicting_eps = [ep for ep in changed if _severity(ep) == "conflicting"]
         if decoy_compatible:
-            # Detection FP (Student 1): M crossed the threshold after t*.
-            detection_fps = sum(
+            detection_fp_rate_sev = sum(
                 1 for ep in decoy_compatible
                 if ep.detection_delay is not None
-            )
-            detection_fp_rate = detection_fps / len(decoy_compatible)
-
-            # Decision FP (Student 2): β actually interrupted the option.
-            decision_fps = sum(
+            ) / len(decoy_compatible)
+            decision_fp_rate_sev = sum(
                 1 for ep in decoy_compatible
                 if any(
                     (sw.get("reason") if isinstance(sw, dict) else getattr(sw, "reason", "")) == "termination_strategy"
                     for sw in ep.option_switches
                 )
-            )
-            decision_fp_rate = decision_fps / len(decoy_compatible)
+            ) / len(decoy_compatible)
         else:
-            detection_fp_rate = 0.0
-            decision_fp_rate = 0.0
+            detection_fp_rate_sev = 0.0
+            decision_fp_rate_sev = 0.0
 
         # Wasted steps, and their ratio to the oracle's post-change optimum
         wasted = [ep.wasted_steps for ep in episodes]
@@ -229,6 +307,25 @@ class MetricsComputer:
             detection_false_positive_rate=detection_fp_rate,
             decision_false_positive_rate=decision_fp_rate,
             false_positive_rate=decision_fp_rate,
+            detection_rate_by_severity=detection_rate_sev,
+            detection_false_positive_rate_by_severity=detection_fp_rate_sev,
+            decision_false_positive_rate_by_severity=decision_fp_rate_sev,
+            num_invalidating_episodes=len(invalidating),
+            num_non_invalidating_episodes=len(non_invalidating),
+            num_benign_episodes=len(decoy_compatible),
+            num_conflicting_episodes=len(conflicting_eps),
+            num_conflicting_not_invalidating=sum(
+                1 for ep in conflicting_eps if not _invalidated(ep)
+            ),
+            num_compatible_invalidating=sum(
+                1 for ep in changed
+                if _severity(ep) == "compatible" and _invalidated(ep)
+            ),
+            num_decoy_announced_invalidating=sum(
+                1 for ep in changed
+                if _severity(ep) == "decoy"
+                and getattr(ep, "option_invalidated_announced", False)
+            ),
             wasted_steps_mean=wasted_mean,
             wasted_steps_std=wasted_std,
             oracle_steps_after_change_mean=oracle_after_mean,
