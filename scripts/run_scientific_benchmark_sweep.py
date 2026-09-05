@@ -790,8 +790,8 @@ def aggregate_condition(data: Dict[str, Any]) -> Dict[str, Any]:
 
 TIMING_CONFIGS = {
     "fixed_early": ("fixed", 15, (10, 60)),
-    "fixed_mid": ("fixed", 35, (10, 60)),
-    "fixed_late": ("fixed", 55, (10, 60)),
+    "fixed_mid": ("fixed", 25, (10, 60)),
+    "fixed_late": ("fixed", 35, (10, 60)),
     "random": ("random", 35, (10, 60)),
     "progress_conditioned": ("progress_conditioned", 35, (10, 60)),
 }
