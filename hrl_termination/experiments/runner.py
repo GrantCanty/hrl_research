@@ -98,12 +98,22 @@ def create_termination_strategy(
     elif name == "value_based":
         return ValueBasedTermination(deliberation_cost=config.deliberation_cost)
     elif name == "learned":
+        checkpoint = getattr(config, "learned_checkpoint", None)
+        # Without a checkpoint this silently evaluates a randomly initialised
+        # network, which looks like a trained strategy in the results table.
+        if not checkpoint or not Path(checkpoint).is_file():
+            raise FileNotFoundError(
+                "termination_strategy='learned' requires a trained checkpoint. "
+                f"Got learned_checkpoint={checkpoint!r}. Train one with "
+                "`python scripts/train_learned_termination.py`, then pass "
+                "--learned_checkpoint <path>."
+            )
         return LearnedTermination(
             goal_colors=list(GOAL_COLORS[:config.num_keys]),
             grid_size=config.grid_size,
             hidden_dim=64,
             deliberation_cost=config.deliberation_cost,
-            checkpoint_path=getattr(config, "learned_checkpoint", None),
+            checkpoint_path=checkpoint,
         )
     elif name == "deliberation_cost":
         return DeliberationCostTermination(

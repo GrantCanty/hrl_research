@@ -59,6 +59,8 @@ def parse_args() -> argparse.Namespace:
                         choices=ALL_STRATEGIES)
     parser.add_argument("--deliberation_cost", type=float, default=2.0)
     parser.add_argument("--fixed_duration_steps", type=int, default=50)
+    parser.add_argument("--learned_checkpoint", default=None,
+                        help="Required when termination_strategy is 'learned'.")
 
     # Intra-option policy
     parser.add_argument("--intra_option_policy", choices=["dqn", "bfs"], default="dqn")
@@ -101,9 +103,18 @@ def main():
     args = parse_args()
 
     if args.all_strategies:
-        # Run all strategies
+        # Run all strategies. 'learned' needs a trained checkpoint; rather than
+        # silently evaluating an untrained network it is skipped with a notice.
+        strategies = list(ALL_STRATEGIES)
+        if "learned" in strategies and not args.learned_checkpoint:
+            strategies.remove("learned")
+            print(
+                "NOTE: skipping the 'learned' strategy — pass --learned_checkpoint "
+                "to include it (an untrained network would not be a valid baseline)."
+            )
+
         all_metrics = []
-        for strategy in ALL_STRATEGIES:
+        for strategy in strategies:
             print(f"\n{'='*60}")
             print(f"Running strategy: {strategy}")
             print(f"{'='*60}")
@@ -125,6 +136,7 @@ def main():
                 fixed_duration_steps=args.fixed_duration_steps,
                 intra_option_policy=args.intra_option_policy,
                 dqn_checkpoint=args.dqn_checkpoint,
+                learned_checkpoint=args.learned_checkpoint,
                 num_episodes=args.num_episodes,
                 seed=args.seed,
                 output_dir=f"{args.output_dir}/{strategy}",
@@ -168,6 +180,7 @@ def main():
             fixed_duration_steps=args.fixed_duration_steps,
             intra_option_policy=args.intra_option_policy,
             dqn_checkpoint=args.dqn_checkpoint,
+            learned_checkpoint=args.learned_checkpoint,
             num_episodes=args.num_episodes,
             seed=args.seed,
             output_dir=args.output_dir,

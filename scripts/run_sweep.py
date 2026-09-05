@@ -68,6 +68,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output_dir", type=str, default="results/sweep")
     parser.add_argument("--intra_option_policy", choices=["dqn", "bfs"], default="dqn")
     parser.add_argument("--dqn_checkpoint", default="checkpoints/navigation_dqn.pt")
+    parser.add_argument("--learned_checkpoint", default=None,
+                        help="Required when 'learned' is among --strategies.")
 
     # Parallelism
     parser.add_argument("--parallel_configs", type=int, default=4)
@@ -97,11 +99,18 @@ def main():
         output_dir=args.output_dir,
         intra_option_policy=args.intra_option_policy,
         dqn_checkpoint=args.dqn_checkpoint,
+        learned_checkpoint=args.learned_checkpoint,
         max_parallel_configs=args.parallel_configs,
         parallel_episodes_per_config=args.parallel_episodes,
     )
 
     # Show sweep summary
+    if "learned" in args.strategies and not args.learned_checkpoint:
+        raise FileNotFoundError(
+            "The 'learned' termination strategy needs --learned_checkpoint; "
+            "without one the sweep would evaluate an untrained network."
+        )
+
     configs = sweep_config.generate_configs()
     print(f"Sweep configuration:")
     print(f"  Strategies: {args.strategies}")

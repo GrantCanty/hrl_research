@@ -27,6 +27,8 @@ def main() -> None:
     parser.add_argument("--mismatch_type", choices=["goal_identity", "geometric", "value_based", "predictive"], default="goal_identity")
     parser.add_argument("--mismatch_threshold", type=float, default=0.5)
     parser.add_argument("--deliberation_cost", type=float, default=2.0)
+    parser.add_argument("--learned_checkpoint", default=None,
+                        help="Required when --termination_strategy learned.")
     parser.add_argument("--num_episodes", type=int, default=500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output_dir", default="results/agent_comparison")
@@ -45,6 +47,7 @@ def main() -> None:
         mismatch_type=args.mismatch_type,
         mismatch_threshold=args.mismatch_threshold,
         deliberation_cost=args.deliberation_cost,
+        learned_checkpoint=args.learned_checkpoint,
         num_episodes=args.num_episodes,
         seed=args.seed,
     )
