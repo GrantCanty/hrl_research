@@ -25,7 +25,7 @@ from hrl_termination.logging.episode_logger import (
     StepRecord,
 )
 from hrl_termination.logging.metrics import AggregateMetrics, MetricsComputer
-from hrl_termination.oracle.bfs_oracle import BFSOracle
+from hrl_termination.oracle.clairvoyant_oracle import run_clairvoyant_oracle
 
 
 FLAT_AGENT_NAME = "flat_goal_conditioned_dqn"
@@ -146,20 +146,19 @@ class FlatExperimentRunner:
                 done=done,
             ))
 
-        final_state = env.get_grid_state()
-        oracle = BFSOracle.compute_optimal(
-            walkable=final_state["walkable"],
-            agent_start_pos=initial_agent_pos,
-            key_positions=final_state["key_positions"],
-            initial_goal=initial_goal,
-            goal_change_step=first_goal_change_step,
-            final_goal=env.current_goal if first_goal_change_step is not None else None,
-            agent_path_at_change=agent_pos_at_change,
+        # Regret is measured in primitive agent actions against the clairvoyant
+        # action-level oracle, matching ExperimentRunner so the flat and option
+        # agents in a matched comparison are on the same scale.
+        oracle = run_clairvoyant_oracle(
+            config=config,
+            episode_seed=episode_seed,
+            goal_change_config=self._goal_change_config,
         )
         record = self.logger.end_episode(
             success=terminated and last_reward > 0,
             total_reward=total_reward,
             oracle_steps=oracle.total_steps,
+            oracle_steps_after_change=oracle.steps_after_change,
         )
         env.close()
         return record

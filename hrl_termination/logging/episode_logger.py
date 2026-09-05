@@ -67,6 +67,10 @@ class EpisodeRecord:
     option_switches: List[OptionSwitchRecord] = field(default_factory=list)
     wasted_steps: int = 0
     oracle_steps: int = 0
+    # Primitive actions the oracle still needed after the goal change; the
+    # denominator for ``wasted_steps_ratio`` (proposal §9.1: wasted steps are
+    # "measured against the BFS-optimal step count for comparison").
+    oracle_steps_after_change: int = 0
     regret: int = 0
     detection_delay: Optional[int] = None
     termination_strategy: str = ""
@@ -190,6 +194,7 @@ class EpisodeLogger:
         total_reward: float,
         oracle_steps: int = 0,
         deliberation_cost_paid: float = 0.0,
+        oracle_steps_after_change: int = 0,
     ) -> EpisodeRecord:
         """
         Finalize and return the episode record.
@@ -220,6 +225,7 @@ class EpisodeLogger:
             option_switches=self._option_switches,
             wasted_steps=self._wasted_steps,
             oracle_steps=oracle_steps,
+            oracle_steps_after_change=oracle_steps_after_change,
             regret=max(0, total_steps - oracle_steps),
             detection_delay=detection_delay,
             termination_strategy=self._termination_strategy,

@@ -50,7 +50,9 @@ from hrl_termination.options.meta_policy import GreedyMetaPolicy
 from hrl_termination.options.navigate_to import NavigateToOption
 from hrl_termination.options.rl_navigate_to import RLNavigateToOption
 from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
-from hrl_termination.oracle.bfs_oracle import BFSOracle
+# ``BFSOracle`` remains available in hrl_termination.oracle for grid-cell
+# diagnostics, but regret is measured with the action-level clairvoyant oracle.
+from hrl_termination.oracle.clairvoyant_oracle import run_clairvoyant_oracle
 from hrl_termination.termination.base_termination import TerminationStrategy
 from hrl_termination.termination.deliberation_cost import DeliberationCostTermination
 from hrl_termination.termination.fixed_duration import FixedDurationTermination
@@ -263,7 +265,6 @@ class ExperimentRunner:
         # Reset
         obs, info = env.reset(seed=episode_seed)
         initial_goal = info["current_goal"]
-        initial_agent_pos = tuple(env.agent_pos)
         grid_state = env.get_grid_state()
 
         # Create options library
@@ -294,7 +295,6 @@ class ExperimentRunner:
         total_reward = 0.0
         option_step_count = 0
         first_goal_change_step = None
-        agent_pos_at_change = None
         deliberation_cost_paid = 0.0
 
         while not done:
@@ -376,7 +376,6 @@ class ExperimentRunner:
                     ))
                     if first_goal_change_step is None:
                         first_goal_change_step = env.step_count
-                        agent_pos_at_change = info.get("agent_pos")
 
             # Log step
             self.logger.log_step(StepRecord(
@@ -395,17 +394,14 @@ class ExperimentRunner:
                 done=done,
             ))
 
-        # Compute oracle steps
-        grid_state = env.get_grid_state()
-        final_goal = env.current_goal
-        oracle_result = BFSOracle.compute_optimal(
-            walkable=grid_state["walkable"],
-            agent_start_pos=initial_agent_pos,
-            key_positions=grid_state["key_positions"],
-            initial_goal=initial_goal,
-            goal_change_step=first_goal_change_step,
-            final_goal=final_goal if first_goal_change_step else None,
-            agent_path_at_change=agent_pos_at_change,
+        # Oracle steps for regret, in *primitive agent actions*: a clairvoyant
+        # action-level rollout on an identically seeded environment. The old
+        # grid-cell BFSOracle is still importable but is no longer the regret
+        # baseline — it counted cells, not turns, so regret mixed units.
+        oracle_result = run_clairvoyant_oracle(
+            config=config,
+            episode_seed=episode_seed,
+            goal_change_config=self._goal_change_config,
         )
 
         # End episode
@@ -414,6 +410,7 @@ class ExperimentRunner:
             total_reward=total_reward,
             oracle_steps=oracle_result.total_steps,
             deliberation_cost_paid=deliberation_cost_paid,
+            oracle_steps_after_change=oracle_result.steps_after_change,
         )
 
         env.close()
