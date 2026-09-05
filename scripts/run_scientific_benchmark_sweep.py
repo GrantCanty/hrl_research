@@ -59,6 +59,8 @@ from plot_scientific_benchmark import plot_responsiveness_stability
 
 from hrl_termination.logging.plotting import plot_pr_curves, plot_roc_curves
 from hrl_termination.logging.roc import (
+    AUPRC_DEFINITION,
+    aggregate_event_scores,
     compute_detector_curves,
     curves_to_dict,
     summarize_auc,
@@ -274,9 +276,16 @@ def extract_fp_summary(
     decision FP is a property of beta (per strategy).  Reporting them side by
     side is the point: a detector may fire on a benign change without the
     strategy acting on it, and a strategy may interrupt without M having fired.
+
+    The primary rates are keyed on option validity — a positive is a change
+    event that actually took the running option's target off the true objective
+    — and the older severity-name rates travel alongside under ``*_by_severity``
+    with the crosstab that shows how far the two disagree.
     """
     decision: Dict[str, Any] = {}
     detection: Dict[str, Any] = {}
+    detection_by_severity: Dict[str, Any] = {}
+    crosstab: Dict[str, Any] = {}
     for agent, stats in metrics.items():
         diag = stats.get("diagnostics")
         if not diag:
@@ -284,11 +293,19 @@ def extract_fp_summary(
         decision[agent] = {
             "decision_false_positive_rate": diag.get("decision_false_positive_rate"),
             "decision_true_positive_rate": diag.get("decision_true_positive_rate"),
+            "decision_false_positive_rate_by_severity": diag.get(
+                "decision_false_positive_rate_by_severity"
+            ),
+            "decision_true_positive_rate_by_severity": diag.get(
+                "decision_true_positive_rate_by_severity"
+            ),
             "decision_delay_mean": diag.get("decision_delay_mean"),
             "decision_delay_std": diag.get("decision_delay_std"),
             "mean_switches": stats.get("mean_switches"),
             "mean_natural_completions": stats.get("mean_natural_completions"),
             "mean_total_terminations": stats.get("mean_total_terminations"),
+            "num_invalidating_events": diag.get("num_invalidating_events"),
+            "num_non_invalidating_events": diag.get("num_non_invalidating_events"),
             "num_benign_episodes": diag.get("num_benign_episodes"),
             "num_conflicting_episodes": diag.get("num_conflicting_episodes"),
         }
@@ -297,13 +314,22 @@ def extract_fp_summary(
         # since under it the option keeps targeting the superseded objective.
         if agent == reference_strategy or (not detection and agent == "goal_reached"):
             detection = diag.get("detection", {})
+            detection_by_severity = diag.get("detection_by_severity", {})
+            crosstab = diag.get("severity_validity_crosstab", {})
     if not detection:
         for agent, stats in metrics.items():
             diag = stats.get("diagnostics") or {}
             if diag.get("detection"):
                 detection = diag["detection"]
+                detection_by_severity = diag.get("detection_by_severity", {})
+                crosstab = diag.get("severity_validity_crosstab", {})
                 break
-    return {"decision": decision, "detection": detection}
+    return {
+        "decision": decision,
+        "detection": detection,
+        "detection_by_severity": detection_by_severity,
+        "severity_validity_crosstab": crosstab,
+    }
 
 
 def load_step_records(path: Path) -> List[Dict[str, Any]]:
@@ -340,6 +366,9 @@ def normalize_auc(auc_summary: Dict[str, Any]) -> Dict[str, Any]:
         if not entry.get("num_positive") or not entry.get("num_negative"):
             item["auroc"] = None
             item["auprc"] = None
+            item["auroc_rank"] = None
+            item["average_precision"] = None
+            item["auroc_ci"] = None
         out[name] = item
     return out
 
@@ -357,12 +386,28 @@ def _condition_sections(severity: str, timing: str, payload: Dict[str, Any]) -> 
 
     lines.append(f"### {severity} / {timing}")
     lines.append("")
+    crosstab = fp.get("severity_validity_crosstab") or {}
+    if crosstab:
+        lines.append(
+            "Severity name vs option validity (on the reference trajectory): "
+            f"{crosstab.get('conflicting_not_invalidating', 0)} of "
+            f"{crosstab.get('conflicting_invalidating', 0) + crosstab.get('conflicting_not_invalidating', 0)}"
+            " 'conflicting' events left the running option valid; "
+            f"{crosstab.get('compatible_invalidating', 0)} of "
+            f"{crosstab.get('compatible_invalidating', 0) + crosstab.get('compatible_not_invalidating', 0)}"
+            " 'compatible' events removed the pursued item; "
+            f"{crosstab.get('decoy_announced_invalidating', 0)} decoy "
+            "announcements hid the pursued item without changing what is "
+            "rewarded."
+        )
+        lines.append("")
     if decision:
         lines.append(
-            "| Strategy | Decision FP | Decision TP | Decision delay | "
-            "Switches/ep (beta) | Natural/ep | Total term/ep |"
+            "| Strategy | Decision FP | Decision TP | Decision FP (severity) | "
+            "Decision TP (severity) | Decision delay | Switches/ep (beta) | "
+            "Natural/ep | Total term/ep |"
         )
-        lines.append("|---|---|---|---|---|---|---|")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
         for name, d in decision.items():
             delay = (
                 f"{d['decision_delay_mean']:.2f} ± {d['decision_delay_std']:.2f}"
@@ -370,7 +415,9 @@ def _condition_sections(severity: str, timing: str, payload: Dict[str, Any]) -> 
             )
             lines.append(
                 f"| {name} | {_fmt(d.get('decision_false_positive_rate'))} | "
-                f"{_fmt(d.get('decision_true_positive_rate'))} | {delay} | "
+                f"{_fmt(d.get('decision_true_positive_rate'))} | "
+                f"{_fmt(d.get('decision_false_positive_rate_by_severity'))} | "
+                f"{_fmt(d.get('decision_true_positive_rate_by_severity'))} | {delay} | "
                 f"{_fmt(d.get('mean_switches'), '.2f')} | "
                 f"{_fmt(d.get('mean_natural_completions'), '.2f')} | "
                 f"{_fmt(d.get('mean_total_terminations'), '.2f')} |"
@@ -405,20 +452,25 @@ def _condition_sections(severity: str, timing: str, payload: Dict[str, Any]) -> 
         lines.append("")
 
     if detection:
+        detection_sev = fp.get("detection_by_severity") or {}
         lines.append(
-            "| Detector | tau | Detection FP | Detection TP | Detection delay |"
+            "| Detector | tau | Detection FP | Detection TP | "
+            "Detection FP (severity) | Detection TP (severity) | Detection delay |"
         )
-        lines.append("|---|---|---|---|---|")
+        lines.append("|---|---|---|---|---|---|---|")
         for det_name, per_tau in sorted(detection.items()):
             for tau_key, s in per_tau.items():
                 delay = (
                     f"{s['detection_delay_mean']:.2f} ± {s['detection_delay_std']:.2f}"
                     if s.get("detection_delay_mean") is not None else "n/a"
                 )
+                sev = (detection_sev.get(det_name) or {}).get(tau_key, {})
                 lines.append(
                     f"| {det_name} | {tau_key.replace('tau_', '')} | "
                     f"{_fmt(s.get('detection_false_positive_rate'))} | "
-                    f"{_fmt(s.get('detection_true_positive_rate'))} | {delay} |"
+                    f"{_fmt(s.get('detection_true_positive_rate'))} | "
+                    f"{_fmt(sev.get('detection_false_positive_rate'))} | "
+                    f"{_fmt(sev.get('detection_true_positive_rate'))} | {delay} |"
                 )
         lines.append("")
 
@@ -456,19 +508,52 @@ def _pooled_section(pooled: Dict[str, Any], severities: List[str]) -> List[str]:
         "Figures live in `detector_roc_<timing>/`."
     )
     lines.append("")
+    lines.append(
+        "Steps inside one episode are correlated and long episodes dominate a "
+        "step-pooled curve, so each timing mode is also reported with the "
+        "change event as the unit (one observation per event, scored by the "
+        "maximum M over the event's window). CIs are episode-clustered "
+        "bootstraps (500 resamples) of the rank AUROC."
+    )
+    lines.append("")
     for timing, payload in pooled.items():
-        lines.append(f"### {timing} ({payload.get('num_steps')} steps)")
+        lines.append(
+            f"### {timing} ({payload.get('num_steps')} steps, "
+            f"{payload.get('num_events')} events)"
+        )
         lines.append("")
-        lines.append("| Detector | AUROC | AUPRC | #pos steps | #neg steps |")
-        lines.append("|---|---|---|---|---|")
-        for det_name, a in sorted((payload.get("auc") or {}).items()):
-            auroc = "undefined (single class)" if a.get("auroc") is None else f"{a['auroc']:.3f}"
-            auprc = "undefined (single class)" if a.get("auprc") is None else f"{a['auprc']:.3f}"
-            lines.append(
-                f"| {det_name} | {auroc} | {auprc} | {a.get('num_positive')} | "
-                f"{a.get('num_negative')} |"
-            )
+        lines.append(
+            "| Detector | Unit | AUROC (rank) | AUROC 95% CI | AUROC (tau grid) | "
+            "AUPRC | AP | #pos | #neg |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|---|")
+        for unit_label, key in (("step", "auc"), ("event", "event_auc")):
+            for det_name, a in sorted((payload.get(key) or {}).items()):
+                undefined = a.get("auroc") is None
+                rank = (
+                    "undefined (single class)" if a.get("auroc_rank") is None
+                    else f"{a['auroc_rank']:.3f}"
+                )
+                ci = a.get("auroc_ci") or {}
+                ci_text = (
+                    "n/a" if ci.get("ci_lower") is None
+                    else f"[{ci['ci_lower']:.3f}, {ci['ci_upper']:.3f}]"
+                )
+                auroc = "n/a" if undefined else f"{a['auroc']:.3f}"
+                auprc = "n/a" if undefined else f"{a['auprc']:.3f}"
+                ap = (
+                    "n/a" if a.get("average_precision") is None
+                    else f"{a['average_precision']:.3f}"
+                )
+                lines.append(
+                    f"| {det_name} | {unit_label} | {rank} | {ci_text} | {auroc} | "
+                    f"{auprc} | {ap} | {a.get('num_positive')} | "
+                    f"{a.get('num_negative')} |"
+                )
         lines.append("")
+        if payload.get("auprc_definition"):
+            lines.append(f"AUPRC definition: {payload['auprc_definition']}")
+            lines.append("")
     return lines
 
 
@@ -497,9 +582,26 @@ def build_markdown_summary(
     lines.append("## Detection (Student 1) vs Decision (Student 2) false positives")
     lines.append("")
     lines.append(
-        "Detection FP = fraction of benign (compatible/decoy) episodes in which "
-        "M crossed tau after t*. Decision FP = fraction of those episodes in "
-        "which the termination strategy actually fired a non-natural switch. "
+        "Primary rates use the change EVENT as the unit and option validity as "
+        "the ground truth: a positive is an event that took the running "
+        "option's target off the objective that actually earns reward, so "
+        "Detection TP = fraction of those events at which M crossed tau while "
+        "the option was invalidated, and Detection FP = fraction of the "
+        "remaining events at which M crossed tau while the option was still "
+        "valid. Decision TP/FP are the same for beta firing a non-natural "
+        "switch."
+    )
+    lines.append("")
+    lines.append(
+        "The columns marked *(severity)* keep the older accounting, which "
+        "called every conflicting episode a positive and every "
+        "compatible/decoy one a negative. The two disagree because severity is "
+        "defined against a list position while the meta-policy may pursue any "
+        "outstanding colour; the per-condition line above each table counts the "
+        "disagreements."
+    )
+    lines.append("")
+    lines.append(
         "Detection rows are measured on the reference trajectory reported by "
         "the per-condition benchmark."
     )
@@ -531,12 +633,22 @@ def _pool_detector_roc(
         if not records:
             continue
         detector_names = sorted({d for r in records for d in r.get("scores", {})})
-        curves = compute_detector_curves(records, detectors=detector_names)
+        curves = compute_detector_curves(
+            records, detectors=detector_names, bootstrap_resamples=500,
+        )
         auc = normalize_auc(summarize_auc(curves))
+        event_records = aggregate_event_scores(records, detectors=detector_names)
+        event_curves = compute_detector_curves(
+            event_records, detectors=detector_names, bootstrap_resamples=500,
+        )
+        event_auc = normalize_auc(summarize_auc(event_curves))
         pooled_roc[t_key] = {
             "num_steps": len(records),
+            "num_events": len(event_records),
             "severities_pooled": list(severities),
+            "auprc_definition": AUPRC_DEFINITION,
             "auc": auc,
+            "event_auc": event_auc,
         }
         roc_dir = out_root / f"detector_roc_{t_key}"
         roc_dir.mkdir(parents=True, exist_ok=True)
@@ -545,8 +657,16 @@ def _pool_detector_roc(
                 "timing_mode": t_key,
                 "severities_pooled": list(severities),
                 "num_steps": len(records),
+                "num_events": len(event_records),
+                "auprc_definition": AUPRC_DEFINITION,
                 "auc": auc,
                 "curves": curves_to_dict(curves),
+                "event_level": {
+                    "unit": "change_event",
+                    "num_observations": len(event_records),
+                    "auc": event_auc,
+                    "curves": curves_to_dict(event_curves),
+                },
             }, fp, indent=2)
         try:
             plot_roc_curves(curves, str(roc_dir / "roc_curves.png"),

@@ -20,8 +20,16 @@ multi-item (``--multi_item``)
     matches what the scientific sweep emits.
 
 Ground truth (see ``hrl_termination.logging.roc``): a step is positive when it
-follows a CONFLICTING change while the option still targets the obsolete
-objective, negative after compatible/decoy changes and before any change.
+follows a change while the running option's target no longer serves the
+objective that actually earns reward, and negative otherwise — before any
+change, inside a decoy window (which moves only the announcement), and after
+the option has been re-pointed at a valid target.  The severity name is
+recorded but does not define the label.
+
+Two statistical units are reported: step level (steps are correlated within an
+episode and long episodes dominate) and change-event level (one observation per
+event, scored by the maximum M over the event's window).  Both carry an
+episode-clustered bootstrap CI for the AUROC.
 
 Usage:
     python scripts/plot_detector_roc.py --num_episodes 40 --output_dir results/detector_roc
@@ -52,8 +60,11 @@ from hrl_termination.envs.goal_change_generator import (
 )
 from hrl_termination.logging.plotting import plot_pr_curves, plot_roc_curves
 from hrl_termination.logging.roc import (
+    AUPRC_DEFINITION,
     compute_detector_curves,
     curves_to_dict,
+    option_invalidation_flags,
+    step_and_event_level_roc,
     summarize_auc,
 )
 from hrl_termination.options.navigate_to import NavigateToOption
@@ -114,6 +125,9 @@ def collect_single_goal_records(
 
             change_step = None
             change_severity = None
+            change_is_decoy = False
+            change_detour = None
+            event_index = None
             done = False
             while not done:
                 state = env.get_grid_state()
@@ -121,15 +135,24 @@ def collect_single_goal_records(
                     break
 
                 after_change = change_step is not None
+                invalidated_true, invalidated_announced = option_invalidation_flags(
+                    active_option.target_goal, state, env
+                )
                 scores = {
                     name: float(det.compute(state, active_option, env.current_goal))
                     for name, det in detectors.items()
                 }
                 records.append({
+                    "episode": f"{severity}/{ep_seed}",
                     "step": env.step_count,
                     "severity": change_severity if after_change else None,
+                    "is_decoy": change_is_decoy if after_change else None,
+                    "detour": change_detour if after_change else None,
                     "after_change": after_change,
+                    "event_index": event_index if after_change else None,
                     "option_is_obsolete": active_option.target_goal != env.current_goal,
+                    "option_invalidated_true": invalidated_true,
+                    "option_invalidated_announced": invalidated_announced,
                     "scores": scores,
                 })
 
@@ -141,6 +164,9 @@ def collect_single_goal_records(
                 if event is not None and change_step is None:
                     change_step = env.step_count
                     change_severity = event.severity.value
+                    change_is_decoy = bool(event.is_decoy)
+                    change_detour = getattr(event, "detour", None)
+                    event_index = 0
         finally:
             env.close()
 
@@ -205,6 +231,7 @@ def collect_multi_item_records(
             diagnostic_detectors=detectors,
             taus=(0.5,),
             collect_step_records=True,
+            episode_id=f"{severity}/{seed + ep}",
         )
         records.extend(outcome["step_records"])
     return records
@@ -221,6 +248,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--severities", nargs="+", default=list(SEVERITIES))
     parser.add_argument("--output_dir", default="results/detector_roc")
+    parser.add_argument("--bootstraps", type=int, default=500,
+                        help="Episode-clustered bootstrap resamples for the AUROC CI.")
 
     # Environment (defaults differ per track; multi-item overrides below)
     parser.add_argument("--grid_size", type=int, default=None)
@@ -274,7 +303,14 @@ def main() -> None:
         per_severity_counts[severity] = len(recs)
         all_records.extend(recs)
 
-    curves = compute_detector_curves(all_records, detectors=sorted(detectors))
+    detector_names = sorted(detectors)
+    both = step_and_event_level_roc(
+        all_records,
+        detectors=detector_names,
+        bootstrap_resamples=args.bootstraps,
+        bootstrap_seed=args.seed,
+    )
+    curves = compute_detector_curves(all_records, detectors=detector_names)
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -290,20 +326,47 @@ def main() -> None:
         "severities": args.severities,
         "steps_per_severity": per_severity_counts,
         "total_steps": len(all_records),
+        "label_rule": (
+            "positive = post-change step whose running option no longer serves "
+            "the true objective; the severity name does not define the label"
+        ),
+        "auprc_definition": AUPRC_DEFINITION,
         "auc": summarize_auc(curves),
         "curves": curves_to_dict(curves),
+        "by_statistical_unit": both,
     }
     with open(out_dir / "roc_data.json", "w") as fp:
         json.dump(payload, fp, indent=2)
 
-    print(f"\nDetector summary ({track}, {len(all_records)} steps):")
-    print(f"{'Detector':<16} | {'AUROC':<8} | {'AUPRC':<8} | {'#pos':<8} | {'#neg':<8}")
-    for name, auc in sorted(payload["auc"].items()):
-        print(
-            f"{name:<16} | {auc['auroc']:<8.3f} | {auc['auprc']:<8.3f} | "
-            f"{auc['num_positive']:<8} | {auc['num_negative']:<8}"
-        )
-    print(f"\nWrote roc_curves.png, pr_curves.png and roc_data.json to {out_dir}")
+    n_events = both["event_level"]["num_observations"]
+    print(
+        f"\nDetector summary ({track}, {len(all_records)} steps, "
+        f"{n_events} change events). CIs are episode-clustered bootstraps "
+        f"({args.bootstraps} resamples) of the rank AUROC."
+    )
+    header = (
+        f"{'Detector':<16} | {'Unit':<6} | {'AUROC':<8} | {'95% CI':<18} | "
+        f"{'AUPRC':<8} | {'AP':<8} | {'#pos':<6} | {'#neg':<6}"
+    )
+    print(header)
+    print("-" * len(header))
+    for name in detector_names:
+        for unit_key, unit_label in (("step_level", "step"), ("event_level", "event")):
+            auc = both[unit_key]["auc"][name]
+            rank = auc.get("auroc_rank")
+            ci = auc.get("auroc_ci") or {}
+            ci_text = (
+                "n/a" if ci.get("ci_lower") is None
+                else f"[{ci['ci_lower']:.3f}, {ci['ci_upper']:.3f}]"
+            )
+            rank_text = "n/a" if rank is None else f"{rank:.3f}"
+            print(
+                f"{name:<16} | {unit_label:<6} | {rank_text:<8} | {ci_text:<18} | "
+                f"{auc['auprc']:<8.3f} | {auc['average_precision']:<8.3f} | "
+                f"{auc['num_positive']:<6} | {auc['num_negative']:<6}"
+            )
+    print(f"\nAUPRC definition: {AUPRC_DEFINITION}")
+    print(f"Wrote roc_curves.png, pr_curves.png and roc_data.json to {out_dir}")
 
 
 if __name__ == "__main__":
