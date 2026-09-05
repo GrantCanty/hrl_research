@@ -16,6 +16,12 @@ Reference: hrl_report.tex Section 9.1 — Student 1 (stretch goal).
 from __future__ import annotations
 
 from hrl_termination.mismatch.base_mismatch import MismatchDetector
+from hrl_termination.mismatch.multi_item import (
+    UNREACHABLE,
+    nearest_item,
+    normalizer,
+    unfulfilled_objective,
+)
 from hrl_termination.options.base_option import Option
 from hrl_termination.options.navigate_to import NavigateToOption
 
@@ -50,6 +56,23 @@ class PredictiveMismatch(MismatchDetector):
 
         # Predicted terminal state = where the option will end
         option_target_pos = key_positions.get(active_option.target_goal)
+
+        unfulfilled = unfulfilled_objective(state)
+        if unfulfilled is not None:
+            # Set-valued objective: how far is the option's terminal state from
+            # the closest still-required key?  Zero when the option's own target
+            # is still required (it is its own nearest required key).
+            if not unfulfilled:
+                return 0.0
+            if option_target_pos is None:
+                return 1.0
+            _, dist = nearest_item(
+                option_target_pos, unfulfilled, key_positions, walkable
+            )
+            if dist >= UNREACHABLE:
+                return 1.0
+            return min(1.0, float(dist) / normalizer(state))
+
         goal_pos = key_positions.get(current_goal)
 
         if option_target_pos is None or goal_pos is None:
