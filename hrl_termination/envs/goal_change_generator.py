@@ -126,8 +126,9 @@ def select_by_detour(
     * ``CONFLICTING`` takes the largest detour, and only if it is at least
       ``conflicting_min_detour`` — the new objective must genuinely invalidate
       the running option.
-    * ``DECOY`` is any other colour; it reverts, so its geometry is recorded
-      but not constrained.
+    * ``DECOY`` is any other colour.  A decoy only changes what is announced
+      to the agent, never what the environment rewards, so its geometry is
+      recorded but not constrained.
     """
     if not candidates:
         return None, None, "no_candidate_colour"
@@ -213,6 +214,11 @@ class GoalChangeEvent:
     # Extra grid steps the new goal costs relative to the shortest path to the
     # old one (see :func:`path_detour`); ``None`` when geometry was unavailable.
     detour: Optional[int] = None
+    # True when the event only changes what is *announced* to the agent and
+    # leaves the rewarded objective alone.  Decoys — both the announcement and
+    # its revert — are announced-only; conflicting and compatible changes move
+    # the rewarded objective too.
+    announced_only: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +408,7 @@ class GoalChangeGenerator:
                 severity=ChangeSeverity.DECOY,
                 is_decoy=True,
                 decoy_revert_step=current_step,
+                announced_only=True,
             )
             self._current_goal = self._decoy_original_goal
             self._decoy_active = False
@@ -448,6 +455,7 @@ class GoalChangeGenerator:
             is_decoy=is_decoy,
             decoy_revert_step=self._decoy_revert_step if is_decoy else None,
             detour=detour,
+            announced_only=is_decoy,
         )
 
         self._current_goal = new_goal

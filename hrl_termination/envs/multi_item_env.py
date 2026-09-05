@@ -32,6 +32,34 @@ class MultiItemEnv(DynamicGoalEnv):
     """
     Multi-item sequential order fulfillment environment.
 
+    Announced vs. rewarded order
+    ----------------------------
+    ``target_order`` / ``unfulfilled_order`` are what the environment
+    *announces*: options, the meta-policy, the detectors and the termination
+    strategies all read them. ``true_target_order`` /
+    ``true_unfulfilled_order`` are what the environment actually *rewards*.
+    Conflicting and compatible changes move both. A decoy is a false
+    announcement: it swaps an item in the announced order only, so picking the
+    announced decoy item up is rejected exactly like any other unwanted key
+    (penalty, key returned to the floor, ``wrong_pickup`` set) and never enters
+    ``collected_items``. The episode terminates when the *true* order is empty.
+
+    Matched interventions
+    ---------------------
+    With ``selection_reference="initial_agent"`` (the default) the whole
+    intervention — which item is replaced and what replaces it — is decided at
+    reset from seed-determined quantities alone, so two controllers evaluated
+    on the same seed face the same task. If the controller has already
+    collected the planned item by the time the change fires, the intervention
+    is skipped and reported as ``goal_change_skipped ==
+    "planned_item_already_collected"`` rather than quietly retargeting.
+    ``"current_agent"`` restores the older behaviour, where both choices depend
+    on the controller's position and progress at fire time.
+    ``progress_conditioned`` timing is trajectory-dependent by construction, so
+    even under ``initial_agent`` the *step* at which the planned intervention
+    lands still differs between controllers; ``intervention_is_matched`` in
+    ``info`` says whether the intervention is fully matched.
+
     Parameters
     ----------
     grid_size : int
@@ -52,7 +80,9 @@ class MultiItemEnv(DynamicGoalEnv):
         distance to the nearest outstanding item the agent must cover before a
         progress-conditioned change fires, default 0.5),
         ``compatible_max_detour`` (default 2) and ``conflicting_min_detour``
-        (default 4), the detour tolerances used to pick the replacement item.
+        (default 4), the detour tolerances used to pick the replacement item,
+        and ``selection_reference`` ("initial_agent" | "current_agent",
+        default "initial_agent").
     seed : int, optional
         Random seed.
     """
@@ -82,9 +112,14 @@ class MultiItemEnv(DynamicGoalEnv):
         self._goal_change_config = None  # Ensure parent generator is never invoked
         self._multi_goal_change_config = goal_change_config
         self.order_length = min(order_length, num_keys)
+        # Announced order: what the agent, its options and the detectors see.
         self.target_order: List[str] = []
-        self.collected_items: List[str] = []
         self.unfulfilled_order: List[str] = []
+        # Rewarded order: what pickups are accepted against and what decides
+        # termination. Equal to the announced order outside a decoy window.
+        self.true_target_order: List[str] = []
+        self.true_unfulfilled_order: List[str] = []
+        self.collected_items: List[str] = []
         self.order_change_history: List[GoalChangeEvent] = []
         self.order_changed_this_step: bool = False
         self.order_change_event: Optional[GoalChangeEvent] = None
@@ -102,6 +137,26 @@ class MultiItemEnv(DynamicGoalEnv):
         self._progress_baseline: Optional[int] = None
         self._walkable = None
         self.order_change_skip_reason: Optional[str] = None
+        # Intervention planned at reset (only under selection_reference
+        # "initial_agent"); applied verbatim when the trigger fires.
+        self.planned_replaced_item: Optional[str] = None
+        self.planned_replacement: Optional[str] = None
+        self.planned_detour: Optional[int] = None
+        self.planned_severity: Optional[str] = None
+        self._planned_skip_reason: Optional[str] = None
+        self.intervention_is_matched: bool = False
+
+    @property
+    def selection_reference(self) -> str:
+        """Which agent position the intervention is decided from."""
+        reference = (self._multi_goal_change_config or {}).get(
+            "selection_reference", "initial_agent"
+        )
+        if reference not in {"initial_agent", "current_agent"}:
+            raise ValueError(
+                "selection_reference must be 'initial_agent' or 'current_agent'"
+            )
+        return reference
 
     def reset(self, *, seed: Optional[int] = None, options: Optional[dict] = None) -> Tuple[dict, dict]:
         obs, info = super().reset(seed=seed, options=options)
@@ -115,6 +170,8 @@ class MultiItemEnv(DynamicGoalEnv):
         self.target_order = list(chosen)
         self.collected_items = []
         self.unfulfilled_order = list(self.target_order)
+        self.true_target_order = list(self.target_order)
+        self.true_unfulfilled_order = list(self.target_order)
         self.order_change_history = []
         self.order_changed_this_step = False
         self.order_change_event = None
@@ -123,6 +180,12 @@ class MultiItemEnv(DynamicGoalEnv):
         self._decoy_original_order = None
         self._goal_change_triggered = False
         self.order_change_skip_reason = None
+        self.planned_replaced_item = None
+        self.planned_replacement = None
+        self.planned_detour = None
+        self.planned_severity = None
+        self._planned_skip_reason = None
+        self.intervention_is_matched = False
 
         # Walls are static for the episode, so one snapshot serves every BFS
         # query made by the trigger and the severity selection.
@@ -149,13 +212,93 @@ class MultiItemEnv(DynamicGoalEnv):
         else:
             self._scheduled_change_step = None
 
+        if self._multi_goal_change_config and self.selection_reference == "initial_agent":
+            self._plan_intervention(tuple(self.agent_pos))
+            mode = self._multi_goal_change_config.get("change_step_mode", "fixed")
+            self.intervention_is_matched = mode in ("fixed", "random")
+
         info["target_order"] = list(self.target_order)
         info["unfulfilled_order"] = list(self.unfulfilled_order)
+        info["true_target_order"] = list(self.true_target_order)
+        info["true_unfulfilled_order"] = list(self.true_unfulfilled_order)
         info["collected_items"] = list(self.collected_items)
         info["scheduled_change_step"] = self._scheduled_change_step
         info["progress_target"] = self._progress_target
         info["progress_baseline"] = self._progress_baseline
+        info.update(self._planned_intervention_info())
         return obs, info
+
+    # ------------------------------------------------------------------
+    # Matched intervention planning
+    # ------------------------------------------------------------------
+
+    def _planned_intervention_info(self) -> dict:
+        return {
+            "planned_replaced_item": self.planned_replaced_item,
+            "planned_replacement": self.planned_replacement,
+            "planned_detour": self.planned_detour,
+            "planned_severity": self.planned_severity,
+            "intervention_is_matched": self.intervention_is_matched,
+            "selection_reference": (
+                self.selection_reference if self._multi_goal_change_config else None
+            ),
+        }
+
+    def _plan_intervention(self, initial_agent_pos: Tuple[int, int]) -> None:
+        """Fix the whole intervention at reset from seed-determined quantities.
+
+        The replaced item is the one a sensible controller would go for first
+        (nearest to the reset position) for conflicting and decoy severities,
+        and the one it would leave for last (farthest) for compatible ones.
+        The replacement is then chosen by the usual detour criteria measured
+        from the reset position, so neither choice depends on the controller.
+        """
+        config = self._multi_goal_change_config or {}
+        severity = config.get("severity", "conflicting")
+        self.planned_severity = severity
+
+        farthest = severity == "compatible"
+        replaced = self._extreme_order_item(initial_agent_pos, farthest=farthest)
+        if replaced is None:
+            self._planned_skip_reason = "no_reachable_order_item"
+            return
+        self.planned_replaced_item = replaced
+
+        candidates = {
+            c: self.key_positions[c]
+            for c in self.goal_colors
+            if c not in self.target_order and c in self.key_positions
+        }
+        replacement, detour, skip_reason = select_by_detour(
+            candidates=candidates,
+            agent_pos=initial_agent_pos,
+            target_pos=self.key_positions.get(replaced),
+            walkable=self._walkable,
+            severity=ChangeSeverity(severity),
+            compatible_max_detour=config.get("compatible_max_detour", 2),
+            conflicting_min_detour=config.get("conflicting_min_detour", 4),
+            rng=self.np_random,
+        )
+        self.planned_replacement = replacement
+        self.planned_detour = detour
+        self._planned_skip_reason = skip_reason
+
+    def _extreme_order_item(
+        self, from_pos: Tuple[int, int], farthest: bool
+    ) -> Optional[str]:
+        """Nearest (or farthest) still-ordered item from ``from_pos`` by BFS."""
+        best_color: Optional[str] = None
+        best_dist: Optional[int] = None
+        for color in self.target_order:
+            pos = self.key_positions.get(color)
+            if pos is None:
+                continue
+            dist = grid_distance(from_pos, pos, self._walkable)
+            if dist >= UNREACHABLE:
+                continue
+            if best_dist is None or (dist > best_dist if farthest else dist < best_dist):
+                best_color, best_dist = color, dist
+        return best_color
 
     # ------------------------------------------------------------------
     # Progress-conditioned triggering
@@ -187,7 +330,7 @@ class MultiItemEnv(DynamicGoalEnv):
         ``progress_threshold`` of the reset distance, or when the item is
         collected, whichever comes first.
         """
-        if not self.unfulfilled_order:
+        if not self.true_unfulfilled_order:
             return False
         color = self._progress_target
         if color is None:
@@ -224,6 +367,16 @@ class MultiItemEnv(DynamicGoalEnv):
             return None
         return 1.0 - remaining / baseline
 
+    def _revert_decoy(self) -> None:
+        """End a decoy window: the announcement returns to the rewarded order."""
+        self.target_order = list(self.true_target_order)
+        self.unfulfilled_order = [
+            c for c in self.target_order if c not in self.collected_items
+        ]
+        self.order_changed_this_step = True
+        self._decoy_revert_step = None
+        self._decoy_original_order = None
+
     def step(self, action: int) -> Tuple[dict, float, bool, bool, dict]:
         """Execute primitive action and handle multi-item collection and order changes."""
         obs, _, _, truncated, info = super().step(action)
@@ -234,14 +387,10 @@ class MultiItemEnv(DynamicGoalEnv):
         # Cleared every step so a rejected pickup can only be signalled once.
         self.last_wrong_pickup = None
 
-        # Check for decoy reversion
+        # Check for decoy reversion: the announcement returns to the order that
+        # has been the rewarded one all along.
         if self._decoy_revert_step is not None and self.step_count >= self._decoy_revert_step:
-            if self._decoy_original_order is not None:
-                self.target_order = list(self._decoy_original_order)
-                self.unfulfilled_order = [c for c in self.target_order if c not in self.collected_items]
-                self.order_changed_this_step = True
-            self._decoy_revert_step = None
-            self._decoy_original_order = None
+            self._revert_decoy()
 
         # Check for dynamic order change trigger
         if self._multi_goal_change_config and not terminated and not self._goal_change_triggered:
@@ -259,29 +408,55 @@ class MultiItemEnv(DynamicGoalEnv):
 
             if should_trigger and len(self.unfulfilled_order) > 0:
                 severity = self._multi_goal_change_config.get("severity", "conflicting")
-                available_unused = {
-                    c: self.key_positions[c]
-                    for c in self.goal_colors
-                    if c not in self.target_order and c in self.key_positions
-                }
-                old_item = self.unfulfilled_order[0] if severity in ("conflicting", "decoy") else self.unfulfilled_order[-1]
-                # The replacement is chosen by how far it pulls the agent off
-                # its shortest path to the item being replaced: compatible
-                # items sit on that path, conflicting ones far from it.
-                new_item, detour, skip_reason = select_by_detour(
-                    candidates=available_unused,
-                    agent_pos=tuple(self.agent_pos),
-                    target_pos=self.key_positions.get(old_item),
-                    walkable=self._walkable,
-                    severity=ChangeSeverity(severity),
-                    compatible_max_detour=self._multi_goal_change_config.get(
-                        "compatible_max_detour", 2
-                    ),
-                    conflicting_min_detour=self._multi_goal_change_config.get(
-                        "conflicting_min_detour", 4
-                    ),
-                    rng=self.np_random,
-                )
+                if self.selection_reference == "initial_agent":
+                    old_item = self.planned_replaced_item
+                    new_item = self.planned_replacement
+                    detour = self.planned_detour
+                    skip_reason = self._planned_skip_reason
+                    if (
+                        new_item is not None
+                        and old_item is not None
+                        and old_item in self.collected_items
+                    ):
+                        # The planned item is gone for this controller. Keeping
+                        # the task identical matters more than firing, so the
+                        # intervention is dropped and the difference in exposure
+                        # is reported instead of being papered over. A seed with
+                        # no valid plan at all keeps its planning reason, which
+                        # is the same for every controller.
+                        new_item = None
+                        skip_reason = "planned_item_already_collected"
+                    if new_item is None:
+                        self._goal_change_triggered = True
+                else:
+                    available_unused = {
+                        c: self.key_positions[c]
+                        for c in self.goal_colors
+                        if c not in self.target_order and c in self.key_positions
+                    }
+                    old_item = (
+                        self.unfulfilled_order[0]
+                        if severity in ("conflicting", "decoy")
+                        else self.unfulfilled_order[-1]
+                    )
+                    # The replacement is chosen by how far it pulls the agent
+                    # off its shortest path to the item being replaced:
+                    # compatible items sit on that path, conflicting ones far
+                    # from it.
+                    new_item, detour, skip_reason = select_by_detour(
+                        candidates=available_unused,
+                        agent_pos=tuple(self.agent_pos),
+                        target_pos=self.key_positions.get(old_item),
+                        walkable=self._walkable,
+                        severity=ChangeSeverity(severity),
+                        compatible_max_detour=self._multi_goal_change_config.get(
+                            "compatible_max_detour", 2
+                        ),
+                        conflicting_min_detour=self._multi_goal_change_config.get(
+                            "conflicting_min_detour", 4
+                        ),
+                        rng=self.np_random,
+                    )
                 if new_item is None:
                     # No unused item matched the requested severity, so the
                     # order stays as it is; the reason is reported in info so
@@ -291,22 +466,31 @@ class MultiItemEnv(DynamicGoalEnv):
                     self._goal_change_triggered = True
                     self.order_change_skip_reason = None
 
-                    if severity == "decoy":
+                    announced_only = severity == "decoy"
+                    if announced_only:
                         self._decoy_original_order = list(self.target_order)
                         self._decoy_revert_step = self.step_count + self._multi_goal_change_config.get("decoy_duration", 10)
 
                     idx = self.target_order.index(old_item)
                     self.target_order[idx] = new_item
                     self.unfulfilled_order = [c for c in self.target_order if c not in self.collected_items]
+                    if not announced_only:
+                        true_idx = self.true_target_order.index(old_item)
+                        self.true_target_order[true_idx] = new_item
+                        self.true_unfulfilled_order = [
+                            c for c in self.true_target_order
+                            if c not in self.collected_items
+                        ]
                     self.order_changed_this_step = True
                     event = GoalChangeEvent(
                         step=self.step_count,
                         old_goal=old_item,
                         new_goal=new_item,
                         severity=ChangeSeverity(severity),
-                        is_decoy=(severity == "decoy"),
+                        is_decoy=announced_only,
                         decoy_revert_step=self._decoy_revert_step,
                         detour=detour,
+                        announced_only=announced_only,
                     )
                     self.order_change_event = event
                     self.order_change_history.append(event)
@@ -315,19 +499,28 @@ class MultiItemEnv(DynamicGoalEnv):
         step_reward = -0.01  # small time cost per step
         if self.carrying is not None:
             key_color = self.carrying.color if hasattr(self.carrying, "color") else None
-            if key_color in self.unfulfilled_order:
+            # Acceptance is judged against the *rewarded* order, so an item
+            # announced only by a decoy is refused like any other wrong key.
+            if key_color in self.true_unfulfilled_order:
                 # Successfully collected an ordered item!
                 self.collected_items.append(key_color)
-                self.unfulfilled_order.remove(key_color)
+                self.true_unfulfilled_order.remove(key_color)
+                self.unfulfilled_order = [
+                    c for c in self.target_order if c not in self.collected_items
+                ]
                 step_reward += 1.0  # +1.0 sub-goal reward
                 # Remove key from floor registry & consume it from inventory
                 if key_color in self.key_positions:
                     del self.key_positions[key_color]
                 self.carrying = None
-                if len(self.unfulfilled_order) == 0:
+                if len(self.true_unfulfilled_order) == 0:
                     # Completed entire order!
                     step_reward += 5.0
                     terminated = True
+                    # The episode is over, so an outstanding decoy announcement
+                    # has nothing left to mislead: settle it before reporting.
+                    if self._decoy_revert_step is not None:
+                        self._revert_decoy()
                 else:
                     # ``DynamicGoalEnv.step`` terminates after collecting its
                     # single current goal (red by default).  A multi-item
@@ -359,8 +552,11 @@ class MultiItemEnv(DynamicGoalEnv):
 
         info["target_order"] = list(self.target_order)
         info["unfulfilled_order"] = list(self.unfulfilled_order)
+        info["true_target_order"] = list(self.true_target_order)
+        info["true_unfulfilled_order"] = list(self.true_unfulfilled_order)
         info["collected_items"] = list(self.collected_items)
         info["order_changed"] = self.order_changed_this_step
+        info.update(self._planned_intervention_info())
         info["order_change_event"] = self.order_change_event
         info["wrong_pickup"] = self.last_wrong_pickup
         # Set when the trigger fired but no unused item matched the requested
@@ -374,9 +570,19 @@ class MultiItemEnv(DynamicGoalEnv):
         """Return full environment state dictionary for options and meta-policy."""
         state = super().get_grid_state()
         state.update({
+            # Announced order: the contract options, the meta-policy, the
+            # detectors and the termination strategies already rely on.
             "target_order": list(self.target_order),
             "unfulfilled_order": list(self.unfulfilled_order),
+            # Rewarded order: what pickups are accepted against.
+            "true_target_order": list(self.true_target_order),
+            "true_unfulfilled_order": list(self.true_unfulfilled_order),
             "collected_items": list(self.collected_items),
             "wrong_pickup": self.last_wrong_pickup,
+            "planned_replaced_item": self.planned_replaced_item,
+            "planned_replacement": self.planned_replacement,
+            "planned_detour": self.planned_detour,
+            "planned_severity": self.planned_severity,
+            "intervention_is_matched": self.intervention_is_matched,
         })
         return state

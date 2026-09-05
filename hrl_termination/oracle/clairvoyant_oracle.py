@@ -22,15 +22,13 @@ proposal (§9.2).
 
 Clairvoyance about decoys
 -------------------------
-The goal-change generator pre-schedules its trigger step and, for decoy
-severity, the revert step (``GoalChangeGenerator._scheduled_step`` /
-``decoy_duration``, with events carrying ``is_decoy``).  A decoy announcement is
-therefore *known in advance* to be temporary, and an oracle that chased it would
-not be an upper bound on achievable behaviour.  The clairvoyant oracle keeps
-pursuing the pre-decoy goal for the whole decoy window.  If it arrives at that
-key while the decoy is still active it *waits* (MiniGrid's no-op ``done``
-action) rather than picking the key up, because the environment only rewards a
-pickup that matches the currently announced goal.
+A decoy is a *false announcement*: it changes ``DynamicGoalEnv.current_goal``,
+what the agent observes, but never ``true_goal``, what the environment rewards.
+An oracle that chased the announcement would spend steps on a key that pays
+nothing, so it would not be an upper bound on achievable behaviour.  The
+clairvoyant oracle therefore pursues ``true_goal`` throughout, and because a
+pickup of the true key is rewarded at every step of the decoy window, it never
+has to wait for the revert.
 
 Known limitation
 ----------------
@@ -55,10 +53,6 @@ from hrl_termination.agents.shaping import ActionDistanceOracle
 from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
 
 
-# MiniGrid's ``done`` action is a no-op; used to wait out a decoy window.
-WAIT_ACTION = 6
-
-
 @dataclass
 class ClairvoyantOracleResult:
     """Primitive-action rollout summary for one oracle episode."""
@@ -72,21 +66,10 @@ class ClairvoyantOracleResult:
 def _effective_goal(env: DynamicGoalEnv) -> str:
     """The goal the clairvoyant oracle should pursue right now.
 
-    Equal to the environment's announced goal, except inside a decoy window,
-    where the oracle knows the announcement will be reverted and keeps its
-    original objective.
+    The rewarded objective, which differs from the announced one exactly during
+    a decoy window.
     """
-    generator = getattr(env, "_goal_generator", None)
-    if generator is not None and getattr(generator, "_decoy_active", False):
-        original = getattr(generator, "_decoy_original_goal", None)
-        if original is not None:
-            return original
-    return env.current_goal
-
-
-def _decoy_active(env: DynamicGoalEnv) -> bool:
-    generator = getattr(env, "_goal_generator", None)
-    return bool(generator is not None and getattr(generator, "_decoy_active", False))
+    return env.true_goal
 
 
 def run_clairvoyant_oracle(
@@ -149,15 +132,10 @@ def run_clairvoyant_oracle(
                 success = True
                 break
 
-            if distance == 1 and _decoy_active(env):
-                # Clairvoyant: the announcement will revert, so wait at the key
-                # instead of picking it up under the wrong announced goal.
-                action = WAIT_ACTION
-            else:
-                actions = oracle.optimal_actions(state)
-                if not actions:
-                    break
-                action = actions[0]
+            actions = oracle.optimal_actions(state)
+            if not actions:
+                break
+            action = actions[0]
 
             obs, reward, terminated, truncated, info = env.step(action)
             steps += 1
@@ -180,7 +158,7 @@ def run_clairvoyant_oracle(
             steps_after_change=steps_after_change,
             change_step=first_real_change_step,
             success=success,
-            final_goal=env.current_goal,
+            final_goal=env.true_goal,
         )
     finally:
         env.close()

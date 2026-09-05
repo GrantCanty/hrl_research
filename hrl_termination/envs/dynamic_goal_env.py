@@ -43,6 +43,17 @@ class DynamicGoalEnv(MiniGridEnv):
     navigate to and pick up the key matching the *current* goal. The goal
     can change mid-episode via the GoalChangeGenerator.
 
+    Announced vs. rewarded objective
+    --------------------------------
+    ``current_goal`` is what the environment *announces*: it drives the
+    observation, the mission string, the mismatch detectors and the
+    termination strategies. ``true_goal`` is the objective the environment
+    actually *rewards*. Conflicting and compatible changes move both. A decoy
+    is a false announcement: it moves ``current_goal`` only, so picking up the
+    announced decoy key earns the ordinary wrong-key penalty and does not end
+    the episode, while picking up ``true_goal`` is rewarded throughout. On the
+    decoy's revert the two coincide again.
+
     Parameters
     ----------
     grid_size : int
@@ -97,7 +108,8 @@ class DynamicGoalEnv(MiniGridEnv):
         self.key_positions: Dict[str, Tuple[int, int]] = {}
         self.goal_rooms: Dict[str, Optional[str]] = {}
         self.room_bounds: Dict[str, Tuple[int, int, int, int]] = {}
-        self.current_goal: str = ""
+        self._announced_goal: str = ""
+        self.true_goal: str = ""
         self.goal_changed_this_step: bool = False
         self.goal_change_event: Optional[GoalChangeEvent] = None
         self.goal_change_history: List[GoalChangeEvent] = []
@@ -126,6 +138,27 @@ class DynamicGoalEnv(MiniGridEnv):
                 "goal_changed": spaces.Discrete(2),
             }
         )
+
+    # ------------------------------------------------------------------
+    # Announced vs. rewarded objective
+    # ------------------------------------------------------------------
+
+    @property
+    def current_goal(self) -> str:
+        """The announced objective: what observations and strategies see."""
+        return self._announced_goal
+
+    @current_goal.setter
+    def current_goal(self, value: str) -> None:
+        """Set the objective outright.
+
+        Assigning ``current_goal`` moves the rewarded objective as well, so
+        callers that retarget the environment directly (navigation training and
+        evaluation) keep working. Only a decoy announcement writes
+        ``_announced_goal`` on its own, leaving ``true_goal`` untouched.
+        """
+        self._announced_goal = value
+        self.true_goal = value
 
     # ------------------------------------------------------------------
     # Grid generation
@@ -212,6 +245,8 @@ class DynamicGoalEnv(MiniGridEnv):
         # Build extended observation
         obs = self._make_obs(obs)
         info["current_goal"] = self.current_goal
+        info["announced_goal"] = self.current_goal
+        info["true_goal"] = self.true_goal
         info["key_positions"] = dict(self.key_positions)
         info["goal_rooms"] = dict(self.goal_rooms)
         return obs, info
@@ -235,7 +270,7 @@ class DynamicGoalEnv(MiniGridEnv):
         # so the generator is not consulted once the goal has been reached.
         goal_reached = (
             self.carrying is not None
-            and getattr(self.carrying, "color", None) == self.current_goal
+            and getattr(self.carrying, "color", None) == self.true_goal
         )
 
         if self._goal_generator is not None and not terminated and not goal_reached:
@@ -245,19 +280,24 @@ class DynamicGoalEnv(MiniGridEnv):
                 current_goal=self.current_goal,
             )
             if event is not None:
-                self.current_goal = event.new_goal
+                if event.announced_only:
+                    # Decoy: only the announcement moves.
+                    self._announced_goal = event.new_goal
+                else:
+                    self.current_goal = event.new_goal
                 self.goal_changed_this_step = True
                 self.goal_change_event = event
                 self.goal_change_history.append(event)
                 self.mission = f"pick up the {self.current_goal} key"
             self.goal_change_skip_reason = self._goal_generator.last_skip_reason
 
-        # Reward: +1 only when agent picks up the key matching current goal.
-        # MiniGrid's default step() handles pick_up action and sets
-        # self.carrying. We override the reward logic.
+        # Reward: +1 only when the agent carries the key matching the *true*
+        # goal.  MiniGrid's default step() handles pick_up and sets
+        # self.carrying; we override the reward logic.  A decoy only changes
+        # the announcement, so the announced decoy key counts as a wrong key.
         reward = 0.0
         if self.carrying is not None:
-            if hasattr(self.carrying, "color") and self.carrying.color == self.current_goal:
+            if hasattr(self.carrying, "color") and self.carrying.color == self.true_goal:
                 reward = 1.0
                 terminated = True
             else:
@@ -267,6 +307,8 @@ class DynamicGoalEnv(MiniGridEnv):
         # Build extended observation
         obs = self._make_obs(obs)
         info["current_goal"] = self.current_goal
+        info["announced_goal"] = self.current_goal
+        info["true_goal"] = self.true_goal
         info["goal_changed"] = self.goal_changed_this_step
         info["goal_change_event"] = self.goal_change_event
         # Reason the most recent trigger attempt produced no change (e.g.
@@ -386,7 +428,11 @@ class DynamicGoalEnv(MiniGridEnv):
             "goal_rooms": dict(self.goal_rooms),
             "agent_room": self.room_for_position(tuple(self.agent_pos)),
             "layout": self.layout,
+            # ``current_goal`` stays the announced goal so options, detectors
+            # and termination strategies keep their existing contract.
             "current_goal": self.current_goal,
+            "announced_goal": self.current_goal,
+            "true_goal": self.true_goal,
             "carrying": self.carrying.color if self.carrying is not None else None,
             "width": w,
             "height": h,
