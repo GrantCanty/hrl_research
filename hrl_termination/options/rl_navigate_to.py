@@ -59,6 +59,13 @@ class RLNavigateToOption(Option):
     def termination(self, state: dict) -> float:
         if state.get("carrying") == self._target_color:
             return 1.0
+        # The option reached its key and grabbed it, but the environment refused
+        # the pickup and put the key back: that the order no longer wants this
+        # colour is the meta-policy's problem, not the option's.  Without
+        # terminating here the option would grab the key again on the very next
+        # step, for ever.
+        if state.get("wrong_pickup") == self._target_color:
+            return 1.0
         if state.get("key_positions", {}).get(self._target_color) is None:
             return 1.0
         return 0.0

@@ -201,7 +201,7 @@ def collect_multi_item_records(
             termination_strategy=strategy,
             max_steps=args.max_steps,
             goal_colors=goal_colors,
-            mismatch_detector=detectors["goal_identity"],
+            signal_detector=detectors["goal_identity"],
             diagnostic_detectors=detectors,
             taus=(0.5,),
             collect_step_records=True,

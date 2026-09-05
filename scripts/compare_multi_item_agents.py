@@ -100,6 +100,9 @@ DETECTOR_CLASSES = {
 SIGNAL_FREE_STRATEGY_DETECTOR = "goal_identity"
 LEARNED_STRATEGY_DETECTOR = "goal_identity"
 
+# MiniGrid's ``done`` action is a no-op; the oracle uses it to stand still.
+WAIT_ACTION = 6
+
 
 def make_detectors() -> Dict[str, object]:
     """Instantiate all four mismatch detectors (they are stateless)."""
@@ -231,7 +234,7 @@ def _clairvoyant_order(env: MultiItemEnv) -> List[str]:
 def run_bfs_oracle_episode(
     env: MultiItemEnv,
     max_steps: int,
-) -> Tuple[bool, int, int, float, int]:
+) -> Tuple[bool, int, int, float, int, int]:
     """Run one matched episode for the BFS Action Oracle ceiling baseline.
 
     The oracle plans over primitive actions (position *and* heading, so turns
@@ -239,12 +242,29 @@ def run_bfs_oracle_episode(
     outstanding item rather than ``unfulfilled_order[0]``.  Decoy announcements
     are ignored (see :func:`_clairvoyant_order`).
 
-    Returns ``(success, steps, items, reward, steps_after_change)``; the last
-    element is the number of primitive actions the oracle still needed once the
-    order change had been announced, and is the denominator of
+    Waiting out a decoy
+    -------------------
+    Inside a decoy window the oracle keeps pursuing its pre-decoy item, which the
+    environment currently refuses to accept.  Issuing ``pickup`` there would earn
+    the wrong-pickup penalty and get the key put straight back down, so once the
+    plan's next action is the final pickup on an item outside
+    ``unfulfilled_order`` the oracle issues MiniGrid's no-op instead and keeps
+    counting the step, exactly as the single-goal clairvoyant oracle does.
+
+    A second no-op guard covers the case where no outstanding item has a
+    labellable plan at all (for example the agent shares a cell with a key, which
+    the action-distance planner treats as impassable).  Ending the episode there
+    would score a perfectly recoverable state as a failure, so the oracle waits
+    a step instead; the count of such steps is returned so a non-zero value shows
+    up as the anomaly it is.
+
+    Returns ``(success, steps, items, reward, steps_after_change, stalled_steps)``.
+    ``steps_after_change`` is the number of primitive actions the oracle still
+    needed once the order change had been announced, and is the denominator of
     ``wasted_steps_ratio``.  As in the single-goal clairvoyant oracle, decoy
     announcements do not count as a change, and an episode the oracle finishes
-    before any change contributes its whole length.
+    before any change contributes its whole length.  ``stalled_steps`` counts
+    only the second kind of no-op above.
     """
     obs, info = env.reset()
     state = env.get_grid_state()
@@ -252,6 +272,7 @@ def run_bfs_oracle_episode(
     ep_reward = 0.0
     done = False
     change_step: Optional[int] = None
+    stalled_steps = 0
     oracles: Dict[str, ActionDistanceOracle] = {}
 
     while not done and ep_steps < max_steps:
@@ -268,11 +289,20 @@ def run_bfs_oracle_episode(
                 continue
             if best_distance is None or d < best_distance:
                 best_target, best_distance = color, d
-        if best_target is None:
-            break
 
-        acts = oracles[best_target].optimal_actions(state)
-        action = acts[0] if acts else 3  # pickup if facing target
+        if best_target is None:
+            if not env.unfulfilled_order:
+                break
+            action = WAIT_ACTION
+            stalled_steps += 1
+        else:
+            acts = oracles[best_target].optimal_actions(state)
+            action = acts[0] if acts else 3  # pickup if facing target
+            if action == 3 and best_target not in env.unfulfilled_order:
+                # Decoy window: the announced order does not want this item yet,
+                # so wait for the revert rather than trip the wrong-pickup path.
+                action = WAIT_ACTION
+
         obs, reward, terminated, truncated, info = env.step(action)
         ep_reward += reward
         ep_steps += 1
@@ -292,7 +322,7 @@ def run_bfs_oracle_episode(
     steps_after_change = (
         ep_steps if change_step is None else max(0, ep_steps - change_step)
     )
-    return success, ep_steps, items, ep_reward, steps_after_change
+    return success, ep_steps, items, ep_reward, steps_after_change, stalled_steps
 
 
 def run_flat_rl_episode(
@@ -826,7 +856,7 @@ def main() -> None:
     if args.include_bfs:
         results["oracle_bfs"] = {
             "successes": 0, "steps": [], "items": [], "rewards": [],
-            "steps_after_change": [],
+            "steps_after_change": [], "stalled": [],
         }
 
     for name in strategies:
@@ -863,7 +893,7 @@ def main() -> None:
                 goal_change_config=goal_change_config,
                 seed=ep_seed,
             )
-            b_succ, b_steps, b_items, b_rew, b_after = run_bfs_oracle_episode(
+            b_succ, b_steps, b_items, b_rew, b_after, b_stalled = run_bfs_oracle_episode(
                 env, args.max_steps
             )
             results["oracle_bfs"]["successes"] += int(b_succ)
@@ -871,6 +901,7 @@ def main() -> None:
             results["oracle_bfs"]["items"].append(b_items)
             results["oracle_bfs"]["rewards"].append(b_rew)
             results["oracle_bfs"]["steps_after_change"].append(b_after)
+            results["oracle_bfs"]["stalled"].append(b_stalled)
 
         # 1. Evaluate Flat RL on this seed
         env = MultiItemEnv(
@@ -947,6 +978,9 @@ def main() -> None:
         b_stats["success_rate"] = results["oracle_bfs"]["successes"] / args.num_episodes
         b_stats["oracle_steps_after_change_mean"] = float(
             np.mean(results["oracle_bfs"]["steps_after_change"])
+        )
+        b_stats["oracle_stalled_steps_total"] = int(
+            sum(results["oracle_bfs"]["stalled"])
         )
         computed_stats["oracle_bfs"] = b_stats
 
@@ -1067,6 +1101,10 @@ def main() -> None:
         print(format_row(
             main_columns, _main_row("Oracle (BFS Optimal)", computed_stats["oracle_bfs"])
         ))
+        print(
+            "  Oracle no-op steps forced by an unlabellable state: "
+            f"{computed_stats['oracle_bfs']['oracle_stalled_steps_total']}"
+        )
         print("-" * len(header))
 
     # Flat RL line
@@ -1253,6 +1291,7 @@ def main() -> None:
             "items": results["oracle_bfs"]["items"],
             "rewards": results["oracle_bfs"]["rewards"],
             "steps_after_change": results["oracle_bfs"]["steps_after_change"],
+            "stalled_steps": results["oracle_bfs"]["stalled"],
             **({"regret": results["oracle_bfs"]["regret"]} if "regret" in results["oracle_bfs"] else {}),
         }
 

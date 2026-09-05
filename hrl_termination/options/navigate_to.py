@@ -134,10 +134,17 @@ class NavigateToOption(Option):
     def termination(self, state: dict) -> float:
         """
         Natural termination: terminates when the target key has been picked up
-        (agent is carrying it) or the agent is at the key's position.
+        (agent is carrying it), when a pickup of it was rejected because the
+        order no longer wants it, or when the agent is at the key's position.
         """
         carrying = state.get("carrying")
         if carrying == self._target_color:
+            return 1.0
+
+        # The key was reached and grabbed, but the environment refused the
+        # pickup and put it back down; retrying would loop for ever, so hand
+        # the decision back to the meta-policy.
+        if state.get("wrong_pickup") == self._target_color:
             return 1.0
 
         agent_pos = state["agent_pos"]

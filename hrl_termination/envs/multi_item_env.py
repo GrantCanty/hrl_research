@@ -88,6 +88,9 @@ class MultiItemEnv(DynamicGoalEnv):
         self.order_change_history: List[GoalChangeEvent] = []
         self.order_changed_this_step: bool = False
         self.order_change_event: Optional[GoalChangeEvent] = None
+        # Colour of a key the agent picked up on the current step that the order
+        # does not want; the environment puts such a key straight back down.
+        self.last_wrong_pickup: Optional[str] = None
         self._decoy_revert_step: Optional[int] = None
         self._decoy_original_order: Optional[List[str]] = None
         self._goal_change_triggered: bool = False
@@ -115,6 +118,7 @@ class MultiItemEnv(DynamicGoalEnv):
         self.order_change_history = []
         self.order_changed_this_step = False
         self.order_change_event = None
+        self.last_wrong_pickup = None
         self._decoy_revert_step = None
         self._decoy_original_order = None
         self._goal_change_triggered = False
@@ -227,6 +231,8 @@ class MultiItemEnv(DynamicGoalEnv):
 
         self.order_changed_this_step = False
         self.order_change_event = None
+        # Cleared every step so a rejected pickup can only be signalled once.
+        self.last_wrong_pickup = None
 
         # Check for decoy reversion
         if self._decoy_revert_step is not None and self.step_count >= self._decoy_revert_step:
@@ -332,17 +338,31 @@ class MultiItemEnv(DynamicGoalEnv):
             elif key_color is not None:
                 # Collected an item not in order
                 step_reward -= 0.1
-                # Auto-drop so agent isn't permanently encumbered
-                pos = tuple(self.agent_pos)
+                # Auto-drop so agent isn't permanently encumbered.  The key goes
+                # back onto the cell it was taken from (the one the agent faces),
+                # never under the agent: standing on a key makes every
+                # action-distance plan unlabellable, because those planners treat
+                # key cells as impassable.
+                fx, fy = (int(v) for v in self.front_pos)
+                if (
+                    0 <= fx < self.grid.width
+                    and 0 <= fy < self.grid.height
+                    and self.grid.get(fx, fy) is None
+                ):
+                    pos = (fx, fy)
+                else:
+                    pos = tuple(int(v) for v in self.agent_pos)
                 self.put_obj(self.carrying, *pos)
                 self.key_positions[key_color] = pos
                 self.carrying = None
+                self.last_wrong_pickup = key_color
 
         info["target_order"] = list(self.target_order)
         info["unfulfilled_order"] = list(self.unfulfilled_order)
         info["collected_items"] = list(self.collected_items)
         info["order_changed"] = self.order_changed_this_step
         info["order_change_event"] = self.order_change_event
+        info["wrong_pickup"] = self.last_wrong_pickup
         # Set when the trigger fired but no unused item matched the requested
         # severity (e.g. "no_compatible_candidate"), so the order did not change.
         info["goal_change_skipped"] = self.order_change_skip_reason
@@ -357,5 +377,6 @@ class MultiItemEnv(DynamicGoalEnv):
             "target_order": list(self.target_order),
             "unfulfilled_order": list(self.unfulfilled_order),
             "collected_items": list(self.collected_items),
+            "wrong_pickup": self.last_wrong_pickup,
         })
         return state
