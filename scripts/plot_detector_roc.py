@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""
+ROC / precision-recall analysis of the four mismatch detectors M(s, o, g).
+
+This is Student 1's deliverable to Student 2 (proposal §9.1, §9.3): a
+threshold-independent characterisation of every detector, from which
+``MismatchThresholdTermination``'s operating point tau is chosen.
+
+All four detectors are evaluated on the *same* seeded episodes, so the curves
+differ only in the signal, never in the trajectory.  Both tracks are supported:
+
+single-goal (default)
+    ``DynamicGoalEnv`` with scripted BFS options and ``goal_reached``
+    termination, so the option keeps pursuing the superseded goal after t* and
+    the post-change mismatch is actually observable.
+
+multi-item (``--multi_item``)
+    ``MultiItemEnv`` driven by the trained SMDP meta-policy and DQN options,
+    reusing ``compare_multi_item_agents.run_hrl_episode`` so the labelling
+    matches what the scientific sweep emits.
+
+Ground truth (see ``hrl_termination.logging.roc``): a step is positive when it
+follows a CONFLICTING change while the option still targets the obsolete
+objective, negative after compatible/decoy changes and before any change.
+
+Usage:
+    python scripts/plot_detector_roc.py --num_episodes 40 --output_dir results/detector_roc
+
+    python scripts/plot_detector_roc.py --multi_item \
+      --dqn_checkpoint checkpoints/primitive_dqns/<primitive>.pt \
+      --meta_checkpoint checkpoints/meta_policy/meta_policy_dqn.best.pt \
+      --num_episodes 20 --output_dir results/detector_roc_multi
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Dict, List
+
+import matplotlib
+matplotlib.use("Agg")
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).parent))
+
+from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
+from hrl_termination.envs.goal_change_generator import (
+    ChangeFrequency,
+    ChangeSeverity,
+    TriggerMode,
+)
+from hrl_termination.logging.plotting import plot_pr_curves, plot_roc_curves
+from hrl_termination.logging.roc import (
+    compute_detector_curves,
+    curves_to_dict,
+    summarize_auc,
+)
+from hrl_termination.options.navigate_to import NavigateToOption
+from hrl_termination.options.meta_policy import GreedyMetaPolicy
+
+from compare_multi_item_agents import make_detectors  # noqa: E402
+
+SEVERITIES = ("conflicting", "compatible", "decoy")
+
+
+def collect_single_goal_records(
+    detectors: Dict[str, object],
+    severity: str,
+    num_episodes: int,
+    seed: int,
+    grid_size: int,
+    num_keys: int,
+    layout: str,
+    max_steps: int,
+    goal_change_step: int,
+    decoy_duration: int,
+) -> List[dict]:
+    """Run seeded DynamicGoalEnv episodes and log per-step detector scores.
+
+    The option is *never* re-selected after the change (``goal_reached``
+    semantics), which is what makes the post-change steps genuine positives.
+    """
+    goal_change_config = {
+        "mode": TriggerMode.FIXED_STEP,
+        "severity": ChangeSeverity(severity),
+        "frequency": ChangeFrequency.SINGLE,
+        "fixed_change_step": goal_change_step,
+        "decoy_duration": decoy_duration,
+        "selection_reference": "initial_agent",
+        "max_switches": 1,
+    }
+
+    records: List[dict] = []
+    meta_policy = GreedyMetaPolicy()
+
+    for ep in range(num_episodes):
+        ep_seed = seed + ep
+        env = DynamicGoalEnv(
+            grid_size=grid_size,
+            num_keys=num_keys,
+            layout=layout,
+            max_steps=max_steps,
+            goal_change_config=goal_change_config,
+            seed=ep_seed,
+        )
+        try:
+            obs, info = env.reset(seed=ep_seed)
+            state = env.get_grid_state()
+            options = {c: NavigateToOption(target_color=c) for c in env.goal_colors}
+            active_option = meta_policy.select_option(
+                state, info["current_goal"], options
+            )
+
+            change_step = None
+            change_severity = None
+            done = False
+            while not done:
+                state = env.get_grid_state()
+                if active_option.termination(state) >= 1.0:
+                    break
+
+                after_change = change_step is not None
+                scores = {
+                    name: float(det.compute(state, active_option, env.current_goal))
+                    for name, det in detectors.items()
+                }
+                records.append({
+                    "step": env.step_count,
+                    "severity": change_severity if after_change else None,
+                    "after_change": after_change,
+                    "option_is_obsolete": active_option.target_goal != env.current_goal,
+                    "scores": scores,
+                })
+
+                action = active_option.policy(state)
+                obs, reward, terminated, truncated, info = env.step(action)
+                done = terminated or truncated
+
+                event = info.get("goal_change_event")
+                if event is not None and change_step is None:
+                    change_step = env.step_count
+                    change_severity = event.severity.value
+        finally:
+            env.close()
+
+    return records
+
+
+def collect_multi_item_records(
+    detectors: Dict[str, object],
+    severity: str,
+    num_episodes: int,
+    seed: int,
+    args: argparse.Namespace,
+) -> List[dict]:
+    """Run seeded MultiItemEnv episodes with the trained meta-policy."""
+    from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
+    from hrl_termination.envs.multi_item_env import MultiItemEnv
+    from hrl_termination.options.meta_policy import SMDPMetaPolicyDQN
+    from hrl_termination.options.rl_navigate_to import RLNavigateToOption
+    from hrl_termination.termination.goal_reached import GoalReachedTermination
+
+    from compare_multi_item_agents import run_hrl_episode
+
+    primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
+    primitive_agent.eval_mode = True
+    goal_colors = ["red", "blue", "green", "yellow"][: args.num_keys]
+    options_dict = {c: RLNavigateToOption(c, primitive_agent) for c in goal_colors}
+
+    meta_policy = SMDPMetaPolicyDQN(
+        goal_colors=goal_colors, grid_size=args.grid_size, device=args.device
+    )
+    if args.meta_checkpoint:
+        meta_policy.load(args.meta_checkpoint)
+
+    goal_change_config = {
+        "change_step_mode": "fixed",
+        "fixed_change_step": args.goal_change_step,
+        "change_step_range": (10, 60),
+        "severity": severity,
+        "decoy_duration": args.decoy_duration,
+    }
+
+    strategy = GoalReachedTermination()
+    records: List[dict] = []
+    for ep in range(num_episodes):
+        env = MultiItemEnv(
+            grid_size=args.grid_size,
+            layout=args.layout,
+            num_keys=args.num_keys,
+            order_length=args.order_length,
+            max_steps=args.max_steps,
+            goal_change_config=goal_change_config,
+            seed=seed + ep,
+        )
+        outcome = run_hrl_episode(
+            env=env,
+            meta_policy=meta_policy,
+            options_dict=options_dict,
+            termination_strategy=strategy,
+            max_steps=args.max_steps,
+            goal_colors=goal_colors,
+            mismatch_detector=detectors["goal_identity"],
+            diagnostic_detectors=detectors,
+            taus=(0.5,),
+            collect_step_records=True,
+        )
+        records.extend(outcome["step_records"])
+    return records
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="ROC / PR curves for the four mismatch detectors."
+    )
+    parser.add_argument("--multi_item", action="store_true",
+                        help="Use the multi-item track instead of the single-goal one.")
+    parser.add_argument("--num_episodes", type=int, default=40,
+                        help="Episodes per severity.")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--severities", nargs="+", default=list(SEVERITIES))
+    parser.add_argument("--output_dir", default="results/detector_roc")
+
+    # Environment (defaults differ per track; multi-item overrides below)
+    parser.add_argument("--grid_size", type=int, default=None)
+    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument("--layout", default=None, choices=[None, "open", "four_rooms"])
+    parser.add_argument("--max_steps", type=int, default=None)
+    parser.add_argument("--goal_change_step", type=int, default=10)
+    parser.add_argument("--decoy_duration", type=int, default=10)
+    parser.add_argument("--order_length", type=int, default=3)
+
+    # Multi-item checkpoints
+    parser.add_argument("--dqn_checkpoint", default=None)
+    parser.add_argument("--meta_checkpoint", default=None)
+    parser.add_argument("--device", default="cpu")
+    args = parser.parse_args()
+
+    if args.multi_item:
+        if not args.dqn_checkpoint:
+            raise SystemExit("--multi_item requires --dqn_checkpoint (and normally --meta_checkpoint)")
+        args.grid_size = args.grid_size or 13
+        args.layout = args.layout or "four_rooms"
+        args.max_steps = args.max_steps or 250
+    else:
+        args.grid_size = args.grid_size or 8
+        args.layout = args.layout or "open"
+        args.max_steps = args.max_steps or 100
+
+    detectors = make_detectors()
+    all_records: List[dict] = []
+    per_severity_counts: Dict[str, int] = {}
+
+    for severity in args.severities:
+        print(f"Collecting {args.num_episodes} episodes at severity={severity} ...")
+        if args.multi_item:
+            recs = collect_multi_item_records(
+                detectors, severity, args.num_episodes, args.seed, args
+            )
+        else:
+            recs = collect_single_goal_records(
+                detectors,
+                severity=severity,
+                num_episodes=args.num_episodes,
+                seed=args.seed,
+                grid_size=args.grid_size,
+                num_keys=args.num_keys,
+                layout=args.layout,
+                max_steps=args.max_steps,
+                goal_change_step=args.goal_change_step,
+                decoy_duration=args.decoy_duration,
+            )
+        per_severity_counts[severity] = len(recs)
+        all_records.extend(recs)
+
+    curves = compute_detector_curves(all_records, detectors=sorted(detectors))
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    track = "multi-item" if args.multi_item else "single-goal"
+    plot_roc_curves(curves, str(out_dir / "roc_curves.png"),
+                    title=f"Mismatch Detector ROC ({track})")
+    plot_pr_curves(curves, str(out_dir / "pr_curves.png"),
+                   title=f"Mismatch Detector Precision-Recall ({track})")
+
+    payload = {
+        "track": track,
+        "num_episodes_per_severity": args.num_episodes,
+        "severities": args.severities,
+        "steps_per_severity": per_severity_counts,
+        "total_steps": len(all_records),
+        "auc": summarize_auc(curves),
+        "curves": curves_to_dict(curves),
+    }
+    with open(out_dir / "roc_data.json", "w") as fp:
+        json.dump(payload, fp, indent=2)
+
+    print(f"\nDetector summary ({track}, {len(all_records)} steps):")
+    print(f"{'Detector':<16} | {'AUROC':<8} | {'AUPRC':<8} | {'#pos':<8} | {'#neg':<8}")
+    for name, auc in sorted(payload["auc"].items()):
+        print(
+            f"{name:<16} | {auc['auroc']:<8.3f} | {auc['auprc']:<8.3f} | "
+            f"{auc['num_positive']:<8} | {auc['num_negative']:<8}"
+        )
+    print(f"\nWrote roc_curves.png, pr_curves.png and roc_data.json to {out_dir}")
+
+
+if __name__ == "__main__":
+    main()
