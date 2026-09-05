@@ -193,6 +193,86 @@ def plot_detection_delay_distribution(
     return fig
 
 
+def plot_roc_curves(
+    curves: Dict[str, "object"],
+    output_path: Optional[str] = None,
+    title: str = "Mismatch Detector ROC",
+) -> plt.Figure:
+    """
+    ROC curves for every mismatch detector over a shared τ grid.
+
+    Parameters
+    ----------
+    curves : dict
+        Mapping detector name → :class:`~hrl_termination.logging.roc.DetectorCurve`.
+    """
+    fig, ax = plt.subplots(figsize=(8, 7))
+    colors = sns.color_palette("husl", max(1, len(curves)))
+
+    for i, (name, curve) in enumerate(sorted(curves.items())):
+        fpr = [0.0] + list(curve.fpr) + [1.0]
+        tpr = [0.0] + list(curve.tpr) + [1.0]
+        order = np.argsort(fpr)
+        ax.plot(
+            np.asarray(fpr)[order], np.asarray(tpr)[order],
+            marker="o", markersize=3, linewidth=2, color=colors[i],
+            label=f"{name} (AUROC={curve.auroc:.3f})",
+        )
+
+    ax.plot([0, 1], [0, 1], "k--", alpha=0.4, linewidth=1, label="chance")
+    ax.set_xlabel("False Positive Rate\n(steps after compatible/decoy change, and pre-change steps)")
+    ax.set_ylabel("True Positive Rate\n(steps under an obsolete option after a conflicting change)")
+    ax.set_title(title)
+    ax.set_xlim(-0.02, 1.02)
+    ax.set_ylim(-0.02, 1.02)
+    ax.legend(loc="lower right", fontsize=9)
+    plt.tight_layout()
+
+    if output_path:
+        fig.savefig(output_path, dpi=150, bbox_inches="tight")
+
+    return fig
+
+
+def plot_pr_curves(
+    curves: Dict[str, "object"],
+    output_path: Optional[str] = None,
+    title: str = "Mismatch Detector Precision–Recall",
+) -> plt.Figure:
+    """Precision–recall curves for every mismatch detector."""
+    fig, ax = plt.subplots(figsize=(8, 7))
+    colors = sns.color_palette("husl", max(1, len(curves)))
+
+    baseline = None
+    for i, (name, curve) in enumerate(sorted(curves.items())):
+        order = np.argsort(curve.recall)
+        ax.plot(
+            np.asarray(curve.recall)[order], np.asarray(curve.precision)[order],
+            marker="o", markersize=3, linewidth=2, color=colors[i],
+            label=f"{name} (AUPRC={curve.auprc:.3f})",
+        )
+        total = curve.num_positive + curve.num_negative
+        if total:
+            baseline = curve.num_positive / total
+
+    if baseline is not None:
+        ax.axhline(baseline, color="k", linestyle="--", alpha=0.4, linewidth=1,
+                   label=f"positive rate ({baseline:.2f})")
+
+    ax.set_xlabel("Recall")
+    ax.set_ylabel("Precision")
+    ax.set_title(title)
+    ax.set_xlim(-0.02, 1.02)
+    ax.set_ylim(-0.02, 1.02)
+    ax.legend(loc="lower left", fontsize=9)
+    plt.tight_layout()
+
+    if output_path:
+        fig.savefig(output_path, dpi=150, bbox_inches="tight")
+
+    return fig
+
+
 def plot_episode_timeline(
     steps: List[dict],
     goal_changes: List[dict],
