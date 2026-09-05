@@ -89,6 +89,9 @@ class EpisodeRecord:
     # denominator for ``wasted_steps_ratio`` (proposal §9.1: wasted steps are
     # "measured against the BFS-optimal step count for comparison").
     oracle_steps_after_change: int = 0
+    # Signed: ``total_steps - oracle_steps``.  Clamping this at zero would hide
+    # episodes the agent finished faster than the oracle, which is exactly the
+    # evidence that the oracle is not optimal.
     regret: int = 0
     detection_delay: Optional[int] = None
     termination_strategy: str = ""
@@ -280,7 +283,7 @@ class EpisodeLogger:
             wasted_steps=self._wasted_steps,
             oracle_steps=oracle_steps,
             oracle_steps_after_change=oracle_steps_after_change,
-            regret=max(0, total_steps - oracle_steps),
+            regret=total_steps - oracle_steps,
             detection_delay=detection_delay,
             termination_strategy=self._termination_strategy,
             mismatch_type=self._mismatch_type,
