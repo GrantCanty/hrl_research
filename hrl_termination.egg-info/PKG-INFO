@@ -6,11 +6,14 @@ Requires-Python: >=3.10
 Requires-Dist: gymnasium>=0.29
 Requires-Dist: minigrid>=2.3
 Requires-Dist: numpy>=1.24
+Requires-Dist: scipy>=1.10
 Requires-Dist: torch>=2.0
 Requires-Dist: matplotlib>=3.7
 Requires-Dist: seaborn>=0.12
 Requires-Dist: pandas>=2.0
 Requires-Dist: tqdm
+Provides-Extra: ui
+Requires-Dist: streamlit>=1.30; extra == "ui"
 Provides-Extra: dev
 Requires-Dist: pytest>=7.0; extra == "dev"
 Requires-Dist: pytest-cov; extra == "dev"
