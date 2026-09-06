@@ -62,7 +62,11 @@ from hrl_termination.envs.goal_change_generator import (
     ChangeSeverity,
     TriggerMode,
 )
-from hrl_termination.logging.plotting import plot_pr_curves, plot_roc_curves
+from hrl_termination.logging.plotting import (
+    plot_detection_delay_distribution,
+    plot_pr_curves,
+    plot_roc_curves,
+)
 from hrl_termination.logging.roc import (
     AUPRC_DEFINITION,
     compute_detector_curves,
@@ -266,6 +270,109 @@ def collect_multi_item_records(
     return records
 
 
+def compute_detection_and_delay_metrics(
+    all_records: List[dict],
+    detectors: List[str],
+    threshold: float = 0.5,
+) -> Tuple[Dict[str, dict], Dict[str, List[int]]]:
+    """
+    Compute Student 1 detection metrics for each mismatch detector:
+    - Detection delay (steps after change t* until score >= threshold)
+    - Wasted steps (steps under obsolete option after t*)
+    - Detection rate (% of conflicting changes detected)
+    - Decoy / compatible False Positive Rate (% of non-conflicting episodes with false trigger)
+    """
+    from collections import defaultdict
+    import numpy as np
+
+    # Group records by episode
+    records_by_ep: Dict[str, List[dict]] = defaultdict(list)
+    for r in all_records:
+        records_by_ep[r["episode"]].append(r)
+
+    delays_by_detector: Dict[str, List[int]] = {d: [] for d in detectors}
+    wasted_by_detector: Dict[str, List[int]] = {d: [] for d in detectors}
+    detected_count: Dict[str, int] = {d: 0 for d in detectors}
+    false_positives: Dict[str, int] = {d: 0 for d in detectors}
+    num_conflicting = 0
+    num_non_conflicting = 0
+
+    for ep_id, ep_records in records_by_ep.items():
+        ep_records.sort(key=lambda x: x["step"])
+        change_step = None
+        change_idx = None
+        for i, r in enumerate(ep_records):
+            if r.get("after_change"):
+                change_step = r["step"]
+                change_idx = i
+                break
+
+        if change_step is None:
+            continue
+
+        # Check whether the change caused option obsolescence
+        first_change_r = ep_records[change_idx]
+        is_conflicting = (
+            first_change_r.get("severity") == "conflicting"
+            or any(
+                bool(r.get("option_invalidated_true") or r.get("option_is_obsolete"))
+                for r in ep_records[change_idx:]
+            )
+        )
+        if first_change_r.get("is_decoy") or first_change_r.get("severity") in ("decoy", "compatible"):
+            is_conflicting = False
+
+        if is_conflicting:
+            num_conflicting += 1
+            max_wasted_for_ep = ep_records[-1]["step"] - change_step
+            for d in detectors:
+                detected_step = None
+                for r in ep_records[change_idx:]:
+                    score = r.get("scores", {}).get(d)
+                    if score is not None and float(score) >= threshold:
+                        detected_step = r["step"]
+                        break
+                if detected_step is not None:
+                    delay = max(0, detected_step - change_step)
+                    delays_by_detector[d].append(delay)
+                    wasted_by_detector[d].append(delay)
+                    detected_count[d] += 1
+                else:
+                    wasted_by_detector[d].append(max_wasted_for_ep)
+        else:
+            num_non_conflicting += 1
+            for d in detectors:
+                has_fp = False
+                for r in ep_records[change_idx:]:
+                    score = r.get("scores", {}).get(d)
+                    if score is not None and float(score) >= threshold:
+                        has_fp = True
+                        break
+                if has_fp:
+                    false_positives[d] += 1
+
+    summary: Dict[str, dict] = {}
+    for d in detectors:
+        delays = delays_by_detector[d]
+        wasted = wasted_by_detector[d]
+        summary[d] = {
+            "threshold": threshold,
+            "num_conflicting": num_conflicting,
+            "num_detected": detected_count[d],
+            "detection_rate": (detected_count[d] / num_conflicting) if num_conflicting > 0 else 0.0,
+            "detection_delay_mean": float(np.mean(delays)) if delays else None,
+            "detection_delay_std": float(np.std(delays)) if len(delays) > 1 else (0.0 if delays else None),
+            "detection_delay_median": float(np.median(delays)) if delays else None,
+            "wasted_steps_mean": float(np.mean(wasted)) if wasted else None,
+            "wasted_steps_std": float(np.std(wasted)) if len(wasted) > 1 else (0.0 if wasted else None),
+            "num_non_conflicting": num_non_conflicting,
+            "false_positive_count": false_positives[d],
+            "false_positive_rate": (false_positives[d] / num_non_conflicting) if num_non_conflicting > 0 else 0.0,
+        }
+
+    return summary, delays_by_detector
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="ROC / PR curves for the four mismatch detectors."
@@ -311,6 +418,8 @@ def main() -> None:
     parser.add_argument("--anchor_window", type=float, nargs=2, default=[0.25, 0.75],
                         help="Fraction window for --goal_change_mode anchored_random.")
     parser.add_argument("--decoy_duration", type=int, default=10)
+    parser.add_argument("--threshold", type=float, default=0.5,
+                        help="Operating threshold tau for detection delay, wasted steps, and FPR.")
     parser.add_argument("--order_length", type=int, default=3)
 
     # Multi-item checkpoints
@@ -371,6 +480,9 @@ def main() -> None:
         bootstrap_seed=args.seed,
     )
     curves = compute_detector_curves(all_records, detectors=detector_names)
+    detection_summary, delays_by_detector = compute_detection_and_delay_metrics(
+        all_records, detectors=detector_names, threshold=args.threshold
+    )
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -379,6 +491,7 @@ def main() -> None:
                     title=f"Mismatch Detector ROC ({track})")
     plot_pr_curves(curves, str(out_dir / "pr_curves.png"),
                    title=f"Mismatch Detector Precision-Recall ({track})")
+    plot_detection_delay_distribution(delays_by_detector, str(out_dir / "detection_delay_dist.png"))
 
     payload = {
         "track": track,
@@ -394,6 +507,7 @@ def main() -> None:
         "auc": summarize_auc(curves),
         "curves": curves_to_dict(curves),
         "by_statistical_unit": both,
+        "student_1_detection_metrics": detection_summary,
     }
     with open(out_dir / "roc_data.json", "w") as fp:
         json.dump(payload, fp, indent=2)
@@ -431,7 +545,37 @@ def main() -> None:
                 f"{auc['num_positive']:<6} | {auc['num_negative']:<6}"
             )
     print(f"\nAUPRC definition: {AUPRC_DEFINITION}")
-    print(f"Wrote roc_curves.png, pr_curves.png and roc_data.json to {out_dir}")
+
+    print(f"\nStudent 1 Detection Delay & Stability Summary (Threshold τ = {args.threshold}):")
+    det_header = (
+        f"{'Detector':<16} | {'Det Rate':<9} | {'Mean Delay ± SD':<18} | "
+        f"{'Median Delay':<13} | {'Mean Wasted ± SD':<18} | {'Decoy FPR':<9}"
+    )
+    print(det_header)
+    print("-" * len(det_header))
+    for name in detector_names:
+        m = detection_summary[name]
+        d_rate = f"{m['detection_rate']*100:.1f}%"
+        if m['detection_delay_mean'] is not None:
+            delay_str = f"{m['detection_delay_mean']:.2f} ± {m['detection_delay_std']:.2f}"
+            med_delay = f"{m['detection_delay_median']:.1f}"
+        else:
+            delay_str = "n/a"
+            med_delay = "n/a"
+        if m['wasted_steps_mean'] is not None:
+            wasted_str = f"{m['wasted_steps_mean']:.2f} ± {m['wasted_steps_std']:.2f}"
+        else:
+            wasted_str = "n/a"
+        fpr_str = f"{m['false_positive_rate']*100:.1f}%"
+        print(
+            f"{name:<16} | {d_rate:<9} | {delay_str:<18} | "
+            f"{med_delay:<13} | {wasted_str:<18} | {fpr_str:<9}"
+        )
+
+    print(
+        f"\nWrote roc_curves.png, pr_curves.png, detection_delay_dist.png "
+        f"and roc_data.json to {out_dir}"
+    )
 
 
 if __name__ == "__main__":

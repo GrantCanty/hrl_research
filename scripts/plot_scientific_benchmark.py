@@ -187,6 +187,111 @@ def _strategy_label(agent_key: str) -> str:
     return AGENT_LABELS.get(agent_key, agent_key).replace("HRL [", "").replace("]", "")
 
 
+def plot_strategy_success_and_return(metrics: dict, output_path: Path):
+    """Plot task success rate and mean environment return across termination strategies."""
+    agents = [k for k in metrics if k in AGENT_LABELS]
+    if not agents:
+        agents = [k for k in metrics if isinstance(metrics[k], dict)]
+
+    success_rates = [float(metrics[k].get("success_rate", 0.0)) for k in agents]
+    returns = [float(metrics[k].get("mean_env_reward", 0.0)) for k in agents]
+    labels = [_strategy_label(k) for k in agents]
+    colors = [_strategy_color(k) for k in agents]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.5))
+    x = np.arange(len(agents))
+
+    # Success rate
+    bars1 = ax1.bar(x, success_rates, color=colors, alpha=0.85, edgecolor="black", linewidth=0.8)
+    ax1.set_ylabel("Task Success Rate")
+    ax1.set_title("Post-Change Task Success Rate")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(labels, rotation=35, ha="right", fontsize=9)
+    ax1.set_ylim(0, 1.08)
+    ax1.grid(True, axis="y", linestyle="--")
+    for bar in bars1:
+        height = bar.get_height()
+        ax1.annotate(f"{height*100:.1f}%",
+                     xy=(bar.get_x() + bar.get_width() / 2, height),
+                     xytext=(0, 3), textcoords="offset points",
+                     ha="center", va="bottom", fontsize=8)
+
+    # Mean Return
+    bars2 = ax2.bar(x, returns, color=colors, alpha=0.85, edgecolor="black", linewidth=0.8)
+    ax2.set_ylabel("Mean Environmental Return")
+    ax2.set_title("Episodic Return (R_env)")
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(labels, rotation=35, ha="right", fontsize=9)
+    ax2.grid(True, axis="y", linestyle="--")
+    for bar in bars2:
+        height = bar.get_height()
+        ax2.annotate(f"{height:.2f}",
+                     xy=(bar.get_x() + bar.get_width() / 2, height),
+                     xytext=(0, 3), textcoords="offset points",
+                     ha="center", va="bottom", fontsize=8)
+
+    plt.suptitle("Strategy Performance Comparison (Student 2)", fontsize=14, y=1.02)
+    plt.tight_layout()
+    fig.savefig(output_path, dpi=300)
+    plt.close(fig)
+    print(f"Saved strategy success and return plot to: {output_path}")
+
+
+def plot_timing_sensitivity(timing_data: Dict[str, dict], output_path: Path):
+    """Plot Success rate and Mean steps across goal change timing regimes."""
+    if not timing_data:
+        return
+    regimes = list(timing_data.keys())
+    common_agents = []
+    first_metrics = next(iter(timing_data.values()))
+    for k in first_metrics:
+        if isinstance(first_metrics[k], dict) and all(k in timing_data[r] for r in regimes):
+            common_agents.append(k)
+
+    if not common_agents:
+        return
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.5))
+    x = np.arange(len(regimes))
+    width = 0.8 / max(1, len(common_agents))
+
+    for idx, agent in enumerate(common_agents):
+        color = _strategy_color(agent)
+        label = _strategy_label(agent)
+        offset = (idx - len(common_agents) / 2 + 0.5) * width
+
+        # Success rates
+        succs = [timing_data[r][agent].get("success_rate", 0.0) for r in regimes]
+        ax1.bar(x + offset, succs, width, label=label, color=color, alpha=0.85)
+
+        # Mean steps
+        steps = [timing_data[r][agent].get("mean_steps", 0.0) for r in regimes]
+        ax2.plot(x, steps, marker="o", linewidth=2.0, color=color, label=label)
+
+    ax1.set_xlabel("Goal Change Timing Regime")
+    ax1.set_ylabel("Task Success Rate")
+    ax1.set_title("Success Rate across Timing Regimes")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(regimes)
+    ax1.set_ylim(0, 1.08)
+    ax1.grid(True, axis="y", linestyle="--")
+    ax1.legend(loc="lower left", fontsize=8)
+
+    ax2.set_xlabel("Goal Change Timing Regime")
+    ax2.set_ylabel("Mean Steps to Completion")
+    ax2.set_title("Step Efficiency across Timing Regimes")
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(regimes)
+    ax2.grid(True, linestyle="--")
+    ax2.legend(loc="upper right", fontsize=8)
+
+    plt.suptitle("Timing Regime Sensitivity", fontsize=14, y=1.02)
+    plt.tight_layout()
+    fig.savefig(output_path, dpi=300)
+    plt.close(fig)
+    print(f"Saved timing sensitivity plot to: {output_path}")
+
+
 def plot_responsiveness_stability(metrics: dict, output_path: Path) -> bool:
     """Scatter regret against strategy-triggered switching, one point per strategy.
 
@@ -256,6 +361,8 @@ def main():
     parser = argparse.ArgumentParser(description="Generate publication-ready benchmark plots.")
     parser.add_argument("--benchmark_json", required=True, help="Path to benchmark results JSON")
     parser.add_argument("--output_dir", default="results/multi_item_benchmark/plots")
+    parser.add_argument("--timing_benchmarks", nargs="*", default=None,
+                        help="Optional list of benchmark JSON paths across timing regimes to generate timing_sensitivity.png")
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir)
@@ -273,7 +380,21 @@ def main():
     if metrics:
         plot_deliberation_sensitivity(metrics, out_dir / "deliberation_sensitivity.png")
         plot_percentile_latency_bars(metrics, out_dir / "percentile_latency_bars.png")
+        plot_strategy_success_and_return(metrics, out_dir / "strategy_success_and_return.png")
         plot_responsiveness_stability(metrics, out_dir / "responsiveness_stability.png")
+
+    if args.timing_benchmarks:
+        timing_data: Dict[str, dict] = {}
+        for path_str in args.timing_benchmarks:
+            p = Path(path_str)
+            if not p.exists():
+                continue
+            with open(p, "r") as fp:
+                t_json = json.load(fp)
+            t_label = t_json.get("timing_label") or t_json.get("goal_change_mode") or p.stem
+            timing_data[t_label] = t_json.get("metrics", {})
+        if timing_data:
+            plot_timing_sensitivity(timing_data, out_dir / "timing_sensitivity.png")
 
     print(f"\nAll publication plots successfully generated in: {out_dir}\n")
 
