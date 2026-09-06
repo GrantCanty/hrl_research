@@ -12,7 +12,11 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
+from hrl_termination.agents.goal_conditioned_dqn import (
+    GoalConditionedDQN,
+    checkpoint_goal_colors,
+)
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.envs.multi_item_env import MultiItemEnv
 from hrl_termination.options.meta_policy import SMDPMetaPolicyDQN
 from hrl_termination.options.navigate_to import NavigateToOption
@@ -33,7 +37,16 @@ def main() -> None:
     )
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument(
+        "--num_keys", type=int, default=None,
+        help="Defaults to the primitive DQN checkpoint's own palette size; "
+             "passing a value that disagrees with it is an error.",
+    )
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--order_length", type=int, default=3)
     parser.add_argument("--max_steps", type=int, default=250)
     parser.add_argument(
@@ -54,7 +67,13 @@ def main() -> None:
     if args.device == "mps" and not torch.backends.mps.is_available():
         parser.error("MPS was requested but is not available in this Python environment")
 
-    goal_colors = ["red", "blue", "green", "yellow"][:args.num_keys]
+    # The primitive checkpoint fixes the palette; the meta-policy is then
+    # checked against it when it loads.
+    primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
+    primitive_agent.eval_mode = True
+    goal_colors = checkpoint_goal_colors(primitive_agent, args.num_keys)
+    num_keys = len(goal_colors)
+
     meta_policy = SMDPMetaPolicyDQN(
         goal_colors=goal_colors, grid_size=args.grid_size, device=args.device
     )
@@ -63,8 +82,6 @@ def main() -> None:
     meta_policy.target_net.eval()
 
     if args.option_policy == "rl":
-        primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
-        primitive_agent.eval_mode = True
         options = {color: RLNavigateToOption(color, primitive_agent) for color in goal_colors}
     else:
         options = {color: NavigateToOption(color) for color in goal_colors}
@@ -73,7 +90,8 @@ def main() -> None:
     for episode in range(args.num_episodes):
         seed = args.base_seed + episode
         env = MultiItemEnv(
-            grid_size=args.grid_size, layout=args.layout, num_keys=args.num_keys,
+            grid_size=args.grid_size, layout=args.layout, num_keys=num_keys,
+            key_placement=args.key_placement,
             order_length=args.order_length, max_steps=args.max_steps, seed=seed,
         )
         env.reset(seed=seed)

@@ -29,6 +29,7 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
 from hrl_termination.agents.train_navigation import train_navigation_dqn
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 
 
 EXPERIMENTS = (
@@ -52,6 +53,7 @@ class PrimitiveDQNConfig:
     grid_size: int
     num_keys: int
     layout: str
+    key_placement: str
     max_steps: int
     seed: int
     learning_rate: float
@@ -59,6 +61,9 @@ class PrimitiveDQNConfig:
     hidden_dim: int
     decay_fraction: float
     auxiliary_oracle_loss_weight: float
+    auxiliary_margin: float
+    present_keys_min: int
+    interrupted_start_fraction: float
     min_epsilon: float
     replay_capacity: int
     replay_warmup: int
@@ -71,6 +76,7 @@ class PrimitiveDQNConfig:
     evaluation_seed: int
     consecutive_turn_penalty: float = 0.03
     include_previous_action: bool = True
+    report_clean_evaluation: bool = True
     checkpoint_path: str = ""
 
     @property
@@ -135,6 +141,14 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
             f"epsilon 0.00 | validation success {success:.1%} | "
             f"avg successful steps {steps(evaluation['mean_steps_on_success'])}{saved}"
         ]
+        clean = evaluation.get("clean_evaluation")
+        if clean is not None:
+            lines.append(
+                "    clean control      | all keys present, reset start | "
+                f"validation success {percentage(clean['success_rate'])} | "
+                f"avg successful steps {steps(clean['mean_steps_on_success'])} | "
+                f"oracle-optimal actions {percentage(clean['oracle_action_agreement_rate'])}"
+            )
         by_relation = evaluation["by_target_relation"]
         for relation in ("same_room", "adjacent_room", "diagonal_room", "doorway_start"):
             group = by_relation[relation]
@@ -188,6 +202,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         grid_size=config.grid_size,
         num_keys=config.num_keys,
         layout=config.layout,
+        key_placement=config.key_placement,
         episodes=config.episodes,
         max_steps=config.max_steps,
         seed=config.seed,
@@ -198,6 +213,9 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         learning_rate=config.learning_rate,
         gamma=config.gamma,
         auxiliary_oracle_loss_weight=config.auxiliary_oracle_loss_weight,
+        auxiliary_margin=config.auxiliary_margin,
+        present_keys_min=config.present_keys_min,
+        interrupted_start_fraction=config.interrupted_start_fraction,
         min_epsilon=config.min_epsilon,
         replay_capacity=config.replay_capacity,
         replay_warmup=config.replay_warmup,
@@ -219,6 +237,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         },
         consecutive_turn_penalty=config.consecutive_turn_penalty,
         include_previous_action=config.include_previous_action,
+        report_clean_evaluation=config.report_clean_evaluation,
     )
 
     elapsed_seconds = round(time.time() - started_at, 2)
@@ -256,8 +275,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--episodes", type=int, default=5_000)
     parser.add_argument("--grid_size", type=int, default=13)
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument("--num_keys", type=int, default=6)
     parser.add_argument("--layout", choices=("open", "four_rooms"), default="four_rooms")
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help=(
+            "'uniform' scatters every key over the free interior cells; "
+            "'rooms' reproduces the old one-key-per-room layout (max 4 keys)."
+        ),
+    )
     parser.add_argument("--max_steps", type=int, default=150)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--learning_rate", type=float, default=1e-4)
@@ -297,6 +323,47 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--auxiliary_margin",
+        type=float,
+        default=0.1,
+        help=(
+            "Q-value margin an oracle-optimal action must hold over every "
+            "non-optimal one in the auxiliary ranking loss. 0.1 is the "
+            "historical value and leaves the top actions nearly tied; 0.3 is "
+            "recommended for new runs."
+        ),
+    )
+    parser.add_argument(
+        "--present_keys_min",
+        type=int,
+        default=1,
+        help=(
+            "Fewest keys left on the floor after the per-episode random "
+            "deletion of non-target keys; the count is uniform in "
+            "[present_keys_min, num_keys] (default: 1)."
+        ),
+    )
+    parser.add_argument(
+        "--interrupted_start_fraction",
+        type=float,
+        default=0.3,
+        help=(
+            "Fraction of episodes that begin from a greedy rollout toward a "
+            "different key, so the policy is fitted on the mid-trajectory "
+            "states an option is really launched from (default: 0.3)."
+        ),
+    )
+    parser.add_argument(
+        "--no_clean_validation",
+        dest="report_clean_evaluation",
+        action="store_false",
+        default=True,
+        help=(
+            "Skip the extra all-keys / reset-start validation reported "
+            "alongside the deployment-distribution one."
+        ),
+    )
+    parser.add_argument(
         "--consecutive_turn_penalty",
         type=float,
         default=0.03,
@@ -333,6 +400,7 @@ def main() -> None:
             grid_size=args.grid_size,
             num_keys=args.num_keys,
             layout=args.layout,
+            key_placement=args.key_placement,
             max_steps=args.max_steps,
             seed=args.seed,
             learning_rate=args.learning_rate,
@@ -344,6 +412,9 @@ def main() -> None:
                 if (args.auxiliary_oracle_loss_weight is not None and auxiliary_oracle_loss_weight > 0.0)
                 else auxiliary_oracle_loss_weight
             ),
+            auxiliary_margin=args.auxiliary_margin,
+            present_keys_min=args.present_keys_min,
+            interrupted_start_fraction=args.interrupted_start_fraction,
             min_epsilon=args.min_epsilon,
             replay_capacity=args.replay_capacity,
             replay_warmup=args.replay_warmup,
@@ -356,6 +427,7 @@ def main() -> None:
             evaluation_seed=args.evaluation_seed,
             consecutive_turn_penalty=args.consecutive_turn_penalty,
             include_previous_action=not args.no_previous_action,
+            report_clean_evaluation=args.report_clean_evaluation,
             checkpoint_path=str(
                 Path(args.checkpoint_dir)
                 / (
@@ -444,8 +516,22 @@ def main() -> None:
         )
     )
     print(
+        f"Environment: {args.num_keys} keys, {args.key_placement} placement, "
+        f"{args.grid_size}x{args.grid_size} {args.layout}"
+    )
+    print(
+        f"Episode distribution: keys on the floor uniform in "
+        f"[{args.present_keys_min}, {args.num_keys}], interrupted starts "
+        f"{args.interrupted_start_fraction:.0%}, auxiliary margin "
+        f"{args.auxiliary_margin:g}"
+    )
+    print(
         f"Greedy evaluation: {args.evaluation_episodes} validation episodes every "
         f"{args.evaluation_interval} training episodes"
+        + (
+            " (plus an all-keys / reset-start control)"
+            if args.report_clean_evaluation else ""
+        )
     )
     print(f"Accelerator: {accelerator}")
     print(f"Parallel workers: {workers}")

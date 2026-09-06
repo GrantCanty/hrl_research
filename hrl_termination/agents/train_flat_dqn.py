@@ -27,7 +27,8 @@ from hrl_termination.envs.goal_change_generator import (
 
 
 def train_flat_dqn(
-    *, grid_size: int = 13, num_keys: int = 4, layout: str = "four_rooms",
+    *, grid_size: int = 13, num_keys: int = 6, layout: str = "four_rooms",
+    key_placement: str = "uniform",
     episodes: int = 5_000, max_steps: int = 150, seed: int = 42,
     goal_change_mode: str = "fixed_step", goal_change_step: int = 20,
     goal_change_window: Tuple[int, int] = (10, 50),
@@ -52,6 +53,7 @@ def train_flat_dqn(
         grid_size=grid_size,
         num_keys=num_keys,
         layout=layout,
+        key_placement=key_placement,
         max_steps=max_steps,
         goal_change_config=goal_change_config,
         seed=seed,

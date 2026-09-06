@@ -16,9 +16,10 @@ class ExperimentConfig:
 
     # Environment
     grid_size: int = 13
-    num_keys: int = 4
+    num_keys: int = 6
     key_positions: str = "random"       # or list of (x,y) tuples
     layout: str = "four_rooms"          # "open" | "four_rooms"
+    key_placement: str = "uniform"      # "uniform" | "rooms"
     max_steps: int = 150
 
     # Goal change
@@ -72,6 +73,7 @@ class ExperimentConfig:
             "num_keys": self.num_keys,
             "key_positions": self.key_positions,
             "layout": self.layout,
+            "key_placement": self.key_placement,
             "max_steps": self.max_steps,
             "goal_change_mode": self.goal_change_mode,
             "goal_change_step": self.goal_change_step,
@@ -125,8 +127,9 @@ class SweepConfig:
 
     # Fixed parameters (not swept)
     grid_size: int = 13
-    num_keys: int = 4
+    num_keys: int = 6
     layout: str = "four_rooms"
+    key_placement: str = "uniform"
     max_steps: int = 150
     goal_change_mode: str = "progress_conditioned"
     goal_change_step: int = 25
@@ -188,6 +191,7 @@ class SweepConfig:
                                 grid_size=self.grid_size,
                                 num_keys=self.num_keys,
                                 layout=self.layout,
+                                key_placement=self.key_placement,
                                 max_steps=self.max_steps,
                                 goal_change_mode=self.goal_change_mode,
                                 goal_change_step=self.goal_change_step,

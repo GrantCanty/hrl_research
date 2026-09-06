@@ -30,7 +30,7 @@ def main() -> None:
     )
     parser.add_argument("--gpus", default="0,1", help="Two physical GPU IDs, e.g. 0,1")
     parser.add_argument("--grid_size", type=int, default=13)
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument("--num_keys", type=int, default=6)
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
     parser.add_argument("--max_steps", type=int, default=150)
     parser.add_argument("--traversal_episodes", type=int, default=5_000)

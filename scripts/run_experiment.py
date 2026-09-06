@@ -16,6 +16,7 @@ from pathlib import Path
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.experiments.configs import ExperimentConfig
 from hrl_termination.experiments.runner import ExperimentRunner
 from hrl_termination.logging.plotting import (
@@ -38,7 +39,12 @@ def parse_args() -> argparse.Namespace:
 
     # Environment
     parser.add_argument("--grid_size", type=int, default=13)
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument("--num_keys", type=int, default=6)
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
     parser.add_argument("--max_steps", type=int, default=150)
 
@@ -153,6 +159,7 @@ def main():
                 grid_size=args.grid_size,
                 num_keys=args.num_keys,
                 layout=args.layout,
+                key_placement=args.key_placement,
                 max_steps=args.max_steps,
                 goal_change_mode=args.goal_change_mode,
                 goal_change_step=args.goal_change_step,
@@ -201,6 +208,7 @@ def main():
             grid_size=args.grid_size,
             num_keys=args.num_keys,
             layout=args.layout,
+            key_placement=args.key_placement,
             max_steps=args.max_steps,
             goal_change_mode=args.goal_change_mode,
             goal_change_step=args.goal_change_step,

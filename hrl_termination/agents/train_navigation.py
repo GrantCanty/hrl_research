@@ -4,10 +4,15 @@ from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
+import random
 from typing import Any, Callable, Deque
 
 import numpy as np
 
+from hrl_termination.agents.episode_sampling import (
+    interrupted_start,
+    sample_present_keys,
+)
 from hrl_termination.agents.goal_conditioned_dqn import (
     NAVIGATION_ACTIONS,
     GoalConditionedDQN,
@@ -62,12 +67,16 @@ def _evaluation_scores(
 
 
 def train_navigation_dqn(
-    *, grid_size: int = 8, num_keys: int = 4, episodes: int = 2_000,
-    layout: str = "open", max_steps: int = 100, seed: int = 42,
+    *, grid_size: int = 8, num_keys: int = 6, episodes: int = 2_000,
+    layout: str = "open", key_placement: str = "uniform",
+    max_steps: int = 100, seed: int = 42,
     feature_strategy: str = "none", reward_shaping_strategy: str = "manhattan",
     decay_fraction: float = 0.7,
     hidden_dim: int = 128, learning_rate: float = 1e-4, gamma: float = 0.95,
     auxiliary_oracle_loss_weight: float = 0.0,
+    auxiliary_margin: float = 0.1,
+    present_keys_min: int = 1,
+    interrupted_start_fraction: float = 0.3,
     min_epsilon: float = 0.30,
     replay_capacity: int = 250_000, replay_warmup: int = 5_000,
     successful_replay_fraction: float = 0.0,
@@ -82,12 +91,17 @@ def train_navigation_dqn(
     checkpoint_metadata: dict[str, Any] | None = None,
     consecutive_turn_penalty: float = 0.03,
     include_previous_action: bool = True,
+    report_clean_evaluation: bool = True,
 ) -> GoalConditionedDQN:
     """Train a goal-conditioned Double DQN on one fixed navigation condition."""
     if evaluation_interval <= 0:
         raise ValueError("evaluation_interval must be positive")
     if not 0.0 <= min_epsilon <= 1.0:
         raise ValueError("min_epsilon must be in [0, 1]")
+    if not 1 <= present_keys_min <= num_keys:
+        raise ValueError("present_keys_min must be between 1 and num_keys")
+    if not 0.0 <= interrupted_start_fraction <= 1.0:
+        raise ValueError("interrupted_start_fraction must be in [0, 1]")
     if train_frequency <= 0 or target_update_interval <= 0:
         raise ValueError("training and target-update intervals must be positive")
     if not 0.0 <= target_update_tau <= 1.0:
@@ -104,11 +118,15 @@ def train_navigation_dqn(
         grid_size=grid_size,
         num_keys=num_keys,
         layout=layout,
+        key_placement=key_placement,
         max_steps=max_steps,
         goal_change_config={"fixed_change_step": max_steps + 1},
         seed=seed,
     )
     goal_names = list(env.goal_colors)
+    # Independent of the agent's exploration RNG, so changing the episode-start
+    # distribution never shifts exploration or replay sampling.
+    distribution_rng = random.Random(seed + 2)
     agent = GoalConditionedDQN(
         goal_names,
         grid_size,
@@ -119,6 +137,7 @@ def train_navigation_dqn(
         device=device,
         feature_strategy=feature_strategy,
         auxiliary_oracle_loss_weight=auxiliary_oracle_loss_weight,
+        auxiliary_margin=auxiliary_margin,
         replay_capacity=replay_capacity,
         replay_warmup=replay_warmup,
         successful_replay_fraction=successful_replay_fraction,
@@ -158,14 +177,39 @@ def train_navigation_dqn(
     total_environment_return = 0.0
     total_shaped_return = 0.0
     base_metadata = dict(checkpoint_metadata or {})
-    base_metadata["reward_shaping_description"] = reward_shaping_description(
-        reward_shaping_strategy
-    )
+    base_metadata.update({
+        "num_keys": num_keys,
+        "goal_colors": list(goal_names),
+        "key_placement": key_placement,
+        "layout": layout,
+        "grid_size": grid_size,
+        "present_keys_min": present_keys_min,
+        "interrupted_start_fraction": interrupted_start_fraction,
+        "auxiliary_oracle_loss_weight": auxiliary_oracle_loss_weight,
+        "auxiliary_margin": auxiliary_margin,
+        "reward_shaping_strategy": reward_shaping_strategy,
+        "reward_shaping_description": reward_shaping_description(
+            reward_shaping_strategy
+        ),
+        "training_distribution": (
+            "each episode keeps a uniformly drawn number of keys on the floor "
+            f"in [{present_keys_min}, {num_keys}] (the target is always kept) "
+            f"and starts from an interrupted rollout toward another key with "
+            f"probability {interrupted_start_fraction:g}"
+        ),
+    })
     for episode in range(episodes):
         env.reset(seed=seed + episode)
         target = env.goal_colors[episode % len(env.goal_colors)]
         env.current_goal = target
         env.mission = f"pick up the {target} key"
+        sample_present_keys(env, target, present_keys_min, distribution_rng)
+        prev_action: int | None = None
+        if (
+            interrupted_start_fraction > 0.0
+            and distribution_rng.random() < interrupted_start_fraction
+        ):
+            prev_action = interrupted_start(env, agent, target, distribution_rng)
         state = env.get_grid_state()
         action_oracle = (
             ActionDistanceOracle(target)
@@ -179,7 +223,6 @@ def train_navigation_dqn(
         episode_steps = 0
         episode_replay_transitions: list[Transition] = []
         episode_transition_signatures: set[tuple] = set()
-        prev_action: int | None = None
         for _ in range(max_steps):
             state["prev_action"] = prev_action
             old_distance = (
@@ -336,16 +379,41 @@ def train_navigation_dqn(
             or episode + 1 == episodes
         )
         if should_evaluate:
+            # Selection is made under the deployment distribution: the option
+            # is launched mid-trajectory with keys already collected, so a
+            # checkpoint chosen on clean reset-start episodes would be chosen
+            # on a task it is never asked to do.
             evaluation = evaluate_navigation_policy(
                 agent,
                 grid_size=grid_size,
                 num_keys=num_keys,
                 layout=layout,
+                key_placement=key_placement,
                 max_steps=max_steps,
                 episodes=evaluation_episodes,
                 seed=evaluation_seed,
+                present_keys_min=present_keys_min,
+                interrupted_start_fraction=interrupted_start_fraction,
             )
             evaluation["training_updates"] = agent.updates
+            if report_clean_evaluation:
+                clean = evaluate_navigation_policy(
+                    agent,
+                    grid_size=grid_size,
+                    num_keys=num_keys,
+                    layout=layout,
+                    key_placement=key_placement,
+                    max_steps=max_steps,
+                    episodes=evaluation_episodes,
+                    seed=evaluation_seed,
+                )
+                evaluation["clean_evaluation"] = {
+                    "success_rate": clean["success_rate"],
+                    "mean_steps_on_success": clean["mean_steps_on_success"],
+                    "oracle_action_agreement_rate": (
+                        clean["diagnostics"]["oracle_action_agreement_rate"]
+                    ),
+                }
             evaluation_success = float(evaluation["success_rate"])
             primary_score, oracle_score = _evaluation_scores(evaluation)
             is_best = primary_score > best_selection_score
@@ -432,6 +500,12 @@ def train_navigation_dqn(
         "loss_updates": total_loss_updates,
         "auxiliary_updates": total_auxiliary_updates,
         "auxiliary_oracle_loss_weight": auxiliary_oracle_loss_weight,
+        "auxiliary_margin": auxiliary_margin,
+        "num_keys": num_keys,
+        "key_placement": key_placement,
+        "present_keys_min": present_keys_min,
+        "interrupted_start_fraction": interrupted_start_fraction,
+        "reward_shaping_strategy": reward_shaping_strategy,
         "gamma": gamma,
         "min_epsilon": min_epsilon,
         "replay_capacity": replay_capacity,

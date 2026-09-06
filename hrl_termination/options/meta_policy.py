@@ -10,7 +10,7 @@ option terminates. Includes:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 import random
 from collections import deque
 
@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 
+from hrl_termination.envs.dynamic_goal_env import GOAL_COLORS
 from hrl_termination.options.base_option import Option
 
 
@@ -66,7 +67,7 @@ class GreedyMetaPolicy(MetaPolicy):
         return first_option
 
 
-def extract_smdp_features(state: dict, goal_colors: List[str] = ("red", "blue", "green", "yellow"), grid_size: int = 13) -> np.ndarray:
+def extract_smdp_features(state: dict, goal_colors: Sequence[str] = GOAL_COLORS, grid_size: int = 13) -> np.ndarray:
     """Extract a compact normalised feature vector for the SMDP meta-policy."""
     agent_pos = state.get("agent_pos", (1, 1))
     norm = max(1, grid_size - 1)
@@ -111,7 +112,7 @@ def extract_smdp_features(state: dict, goal_colors: List[str] = ("red", "blue", 
 class SMDPMetaQNetwork(nn.Module):
     """Q-network over options Q(s, o)."""
 
-    def __init__(self, input_dim: int, num_options: int = 4, hidden_dim: int = 128):
+    def __init__(self, input_dim: int, num_options: int, hidden_dim: int = 128):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
@@ -132,7 +133,7 @@ class SMDPMetaPolicyDQN(MetaPolicy):
 
     def __init__(
         self,
-        goal_colors: List[str] = ("red", "blue", "green", "yellow"),
+        goal_colors: Sequence[str] = GOAL_COLORS,
         grid_size: int = 13,
         hidden_dim: int = 128,
         learning_rate: float = 3e-4,
@@ -289,5 +290,12 @@ class SMDPMetaPolicyDQN(MetaPolicy):
     def load(self, path: str) -> None:
         """Load model checkpoint."""
         data = torch.load(path, map_location=self.device)
+        saved_colors = data.get("goal_colors")
+        if saved_colors is not None and list(saved_colors) != self.goal_colors:
+            raise ValueError(
+                f"Meta-policy checkpoint {path} was trained on goal_colors="
+                f"{list(saved_colors)} but this policy uses {self.goal_colors}. "
+                "Retrain the meta-policy for the current palette."
+            )
         self.q_net.load_state_dict(data["q_net"])
         self.target_net.load_state_dict(data["target_net"])

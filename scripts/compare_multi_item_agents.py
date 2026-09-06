@@ -77,8 +77,12 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
+from hrl_termination.agents.goal_conditioned_dqn import (
+    GoalConditionedDQN,
+    checkpoint_goal_colors,
+)
 from hrl_termination.agents.shaping import ActionDistanceOracle
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.envs.multi_item_env import MultiItemEnv
 from hrl_termination.logging.roc import (
     AUPRC_DEFINITION,
@@ -1310,7 +1314,16 @@ def main() -> None:
     parser.add_argument("--learned_checkpoint", default=None)
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument(
+        "--num_keys", type=int, default=None,
+        help="Defaults to the primitive DQN checkpoint's own palette size; "
+             "passing a value that disagrees with it is an error.",
+    )
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--order_length", type=int, default=3)
     parser.add_argument("--max_steps", type=int, default=250)
     parser.add_argument(
@@ -1411,7 +1424,8 @@ def main() -> None:
     # affected identically and the strategy comparison stays paired.
     primitive_agent.set_tie_breaking(args.tie_margin, seed=args.seed)
 
-    goal_colors = ["red", "blue", "green", "yellow"][:args.num_keys]
+    goal_colors = checkpoint_goal_colors(primitive_agent, args.num_keys)
+    num_keys = len(goal_colors)
     options_dict = {
         color: RLNavigateToOption(color, primitive_agent)
         for color in goal_colors
@@ -1536,6 +1550,10 @@ def main() -> None:
 
     print("=" * 115)
     print(f"RUNNING MATCHED MULTI-ITEM BENCHMARK ({args.num_episodes} Episodes | Severity={args.change_severity.upper()} | Timing={timing_label})")
+    print(
+        f"  * Environment: {num_keys} keys ({', '.join(goal_colors)}), "
+        f"{args.key_placement} placement, order length {args.order_length}"
+    )
     if args.include_bfs:
         print(f"  * Including the {oracle_label} benchmark ceiling (--include_bfs)")
     print(f"  * Flat RL target: {args.flat_target} outstanding item")
@@ -1549,7 +1567,8 @@ def main() -> None:
             env = MultiItemEnv(
                 grid_size=args.grid_size,
                 layout=args.layout,
-                num_keys=args.num_keys,
+                num_keys=num_keys,
+                key_placement=args.key_placement,
                 order_length=args.order_length,
                 max_steps=args.max_steps,
                 goal_change_config=goal_change_config,
@@ -1576,7 +1595,8 @@ def main() -> None:
         env = MultiItemEnv(
             grid_size=args.grid_size,
             layout=args.layout,
-            num_keys=args.num_keys,
+            num_keys=num_keys,
+            key_placement=args.key_placement,
             order_length=args.order_length,
             max_steps=args.max_steps,
             goal_change_config=goal_change_config,
@@ -1596,7 +1616,8 @@ def main() -> None:
             env = MultiItemEnv(
                 grid_size=args.grid_size,
                 layout=args.layout,
-                num_keys=args.num_keys,
+                num_keys=num_keys,
+                key_placement=args.key_placement,
                 order_length=args.order_length,
                 max_steps=args.max_steps,
                 goal_change_config=goal_change_config,
@@ -2083,6 +2104,12 @@ def main() -> None:
     summary_data = {
         "num_episodes": args.num_episodes,
         "tie_margin": args.tie_margin,
+        "grid_size": args.grid_size,
+        "layout": args.layout,
+        "num_keys": num_keys,
+        "key_placement": args.key_placement,
+        "goal_colors": list(goal_colors),
+        "order_length": args.order_length,
         "change_severity": args.change_severity,
         "goal_change_mode": args.goal_change_mode,
         "goal_change_step": args.goal_change_step,

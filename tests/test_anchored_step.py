@@ -41,7 +41,7 @@ def _make_env(
 ) -> MultiItemEnv:
     return MultiItemEnv(
         grid_size=13,
-        num_keys=4,
+        num_keys=6,
         order_length=2,
         layout="four_rooms",
         max_steps=MAX_STEPS,
@@ -242,7 +242,7 @@ def _single_goal_env(
 ) -> DynamicGoalEnv:
     return DynamicGoalEnv(
         grid_size=13,
-        num_keys=4,
+        num_keys=6,
         layout="four_rooms",
         max_steps=MAX_STEPS,
         goal_change_config=dict(

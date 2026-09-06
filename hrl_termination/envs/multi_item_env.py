@@ -88,11 +88,13 @@ class MultiItemEnv(DynamicGoalEnv):
     grid_size : int
         Width and height of the grid (default 13).
     num_keys : int
-        Total number of keys to spawn in the environment (default 4).
+        Total number of keys to spawn in the environment (default 6).
     order_length : int
         Number of items in the initial target order (default 3).
     layout : str
         "four_rooms" or "open" (default "four_rooms").
+    key_placement : str
+        "uniform" (default) or "rooms"; see :class:`DynamicGoalEnv`.
     max_steps : int
         Maximum steps before timeout (default 250).
     goal_change_config : dict, optional
@@ -117,9 +119,10 @@ class MultiItemEnv(DynamicGoalEnv):
     def __init__(
         self,
         grid_size: int = 13,
-        num_keys: int = 4,
+        num_keys: int = 6,
         order_length: int = 3,
         layout: str = "four_rooms",
+        key_placement: str = "uniform",
         max_steps: int = 250,
         goal_change_config: Optional[dict] = None,
         render_mode: Optional[str] = None,
@@ -130,6 +133,7 @@ class MultiItemEnv(DynamicGoalEnv):
             grid_size=grid_size,
             num_keys=num_keys,
             layout=layout,
+            key_placement=key_placement,
             max_steps=max_steps,
             goal_change_config=None,  # Decouple: parent DynamicGoalEnv must not run single-goal changes
             render_mode=render_mode,

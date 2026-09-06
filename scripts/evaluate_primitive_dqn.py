@@ -18,9 +18,12 @@ from typing import Any
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
+from hrl_termination.agents.goal_conditioned_dqn import (
+    GoalConditionedDQN,
+    checkpoint_goal_colors,
+)
 from hrl_termination.agents.navigation_evaluation import target_relation
-from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS, DynamicGoalEnv
 
 
 ACTION_NAMES = ("left", "right", "forward", "pick_up", "drop")
@@ -28,16 +31,16 @@ ACTION_NAMES = ("left", "right", "forward", "pick_up", "drop")
 
 def evaluate_checkpoint(
     checkpoint_path: str, *, episodes: int, seed: int, grid_size: int,
-    num_keys: int, layout: str, max_steps: int, device: str,
-    progress_interval: int, epsilon: float, trace_failures: int,
+    num_keys: int | None, layout: str, key_placement: str, max_steps: int,
+    device: str, progress_interval: int, epsilon: float, trace_failures: int,
     trace_relation: str | None,
 ) -> dict[str, Any]:
     """Run one checkpoint greedily on a reproducible static held-out set."""
     agent = GoalConditionedDQN.load(checkpoint_path, device=device)
-    if agent.grid_size != grid_size or len(agent.goal_names) != num_keys:
+    num_keys = len(checkpoint_goal_colors(agent, num_keys))
+    if agent.grid_size != grid_size:
         raise ValueError(
-            f"Checkpoint {checkpoint_path} does not match grid_size={grid_size} "
-            f"and num_keys={num_keys}."
+            f"Checkpoint {checkpoint_path} does not match grid_size={grid_size}."
         )
 
     groups: dict[str, dict[str, float | int]] = {}
@@ -49,6 +52,7 @@ def evaluate_checkpoint(
         grid_size=grid_size,
         num_keys=num_keys,
         layout=layout,
+        key_placement=key_placement,
         max_steps=max_steps,
         goal_change_config={"fixed_change_step": max_steps + 1},
         seed=seed,
@@ -169,7 +173,16 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--grid_size", type=int, default=13)
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument(
+        "--num_keys", type=int, default=None,
+        help="Defaults to each checkpoint's own palette size; passing a value "
+             "that disagrees with it is an error.",
+    )
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--layout", choices=("open", "four_rooms"), default="four_rooms")
     parser.add_argument("--max_steps", type=int, default=150)
     parser.add_argument("--device", default="cpu")
@@ -207,6 +220,7 @@ def main() -> None:
             grid_size=args.grid_size,
             num_keys=args.num_keys,
             layout=args.layout,
+            key_placement=args.key_placement,
             max_steps=args.max_steps,
             device=args.device,
             progress_interval=args.progress_interval,

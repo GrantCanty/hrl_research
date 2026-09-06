@@ -51,7 +51,7 @@ def _multi_env(
 ) -> MultiItemEnv:
     return MultiItemEnv(
         grid_size=13,
-        num_keys=4,
+        num_keys=6,
         order_length=3,
         layout="four_rooms",
         max_steps=250,

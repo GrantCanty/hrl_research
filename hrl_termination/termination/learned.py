@@ -7,13 +7,14 @@ balancing task performance against explicit deliberation costs.
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 
+from hrl_termination.envs.dynamic_goal_env import GOAL_COLORS
 from hrl_termination.options.base_option import Option
 from hrl_termination.options.meta_policy import extract_smdp_features
 from hrl_termination.termination.base_termination import TerminationStrategy
@@ -73,7 +74,7 @@ class LearnedTermination(TerminationStrategy):
 
     def __init__(
         self,
-        goal_colors: List[str] = ("red", "blue", "green", "yellow"),
+        goal_colors: Sequence[str] = GOAL_COLORS,
         grid_size: int = 13,
         hidden_dim: int = 64,
         deliberation_cost: float = 2.0,
@@ -229,6 +230,13 @@ class LearnedTermination(TerminationStrategy):
         values.
         """
         data = torch.load(path, map_location=self.device)
+        saved_colors = data.get("goal_colors")
+        if saved_colors is not None and list(saved_colors) != self.goal_colors:
+            raise ValueError(
+                f"Learned-termination checkpoint {path} was trained on goal_colors="
+                f"{list(saved_colors)} but this strategy uses {self.goal_colors}. "
+                "Retrain the termination model for the current palette."
+            )
         self.network.load_state_dict(data["network"])
         saved_cost = data.get("deliberation_cost")
         if saved_cost is not None and abs(float(saved_cost) - float(self.deliberation_cost)) > 1e-9:

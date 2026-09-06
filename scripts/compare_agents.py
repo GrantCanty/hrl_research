@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from hrl_termination.experiments.comparison import AgentComparisonRunner
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.experiments.configs import ExperimentConfig
 
 
@@ -18,7 +19,12 @@ def main() -> None:
     parser.add_argument("--tie_margin", type=float, default=0.05,
                         help="Random tie-breaking among near-equal DQN Q-values (Q units); 0 = argmax.")
     parser.add_argument("--grid_size", type=int, default=13)
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument("--num_keys", type=int, default=6)
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
     parser.add_argument("--max_steps", type=int, default=150)
     parser.add_argument(
@@ -55,6 +61,7 @@ def main() -> None:
     config = ExperimentConfig(
         grid_size=args.grid_size,
         num_keys=args.num_keys,
+        key_placement=args.key_placement,
         layout=args.layout,
         max_steps=args.max_steps,
         goal_change_mode=args.goal_change_mode,

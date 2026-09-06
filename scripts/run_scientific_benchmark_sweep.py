@@ -61,6 +61,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from plot_scientific_benchmark import plot_responsiveness_stability
 
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.logging.plotting import plot_pr_curves, plot_roc_curves
 from hrl_termination.logging.roc import (
     AUPRC_DEFINITION,
@@ -126,6 +127,8 @@ class ConditionSpec:
     mismatch_thresholds: Tuple[float, ...]
     single_thread: bool
     repo_root: str
+    key_placement: str = "uniform"
+    num_keys: Optional[int] = None
     step: int = 35
     step_range: Tuple[int, int] = (10, 60)
     anchor_fraction: float = 0.5
@@ -215,7 +218,10 @@ def run_single_condition(spec: ConditionSpec, out_root: Path) -> Dict[str, Any]:
         "--device", spec.device,
         "--mismatch_type", *spec.mismatch_types,
         "--mismatch_thresholds", *[str(t) for t in spec.mismatch_thresholds],
+        "--key_placement", spec.key_placement,
     ]
+    if spec.num_keys is not None:
+        cmd.extend(["--num_keys", str(spec.num_keys)])
     if spec.include_bfs:
         cmd.append("--include_bfs")
     if spec.single_thread:
@@ -883,6 +889,15 @@ def main():
              "controller meets the same intervention on the same step; the "
              "legacy fixed_*/random entries stay selectable by name.",
     )
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="Key placement passed to every benchmark run.",
+    )
+    parser.add_argument(
+        "--num_keys", type=int, default=None,
+        help="Passed through to the benchmark; defaults to the primitive DQN "
+             "checkpoint's own palette size.",
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--include_bfs", action="store_true", default=False, help="Include BFS Action Oracle ceiling")
     parser.add_argument("--mismatch_type", nargs="+", default=["goal_identity", "geometric", "value_based", "predictive"],
@@ -944,6 +959,8 @@ def main():
                     mismatch_thresholds=tuple(args.mismatch_thresholds),
                     single_thread=args.single_thread,
                     repo_root=repo_root,
+                    key_placement=args.key_placement,
+                    num_keys=args.num_keys,
                 ))
 
     print(

@@ -39,9 +39,13 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from hrl_termination.agents.goal_conditioned_dqn import (  # noqa: E402
     GoalConditionedDQN,
+    checkpoint_goal_colors,
     valid_action_mask,
 )
-from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv  # noqa: E402
+from hrl_termination.envs.dynamic_goal_env import (  # noqa: E402
+    KEY_PLACEMENTS,
+    DynamicGoalEnv,
+)
 from hrl_termination.envs.multi_item_env import MultiItemEnv  # noqa: E402
 
 
@@ -49,6 +53,7 @@ def run_flat_multi(agent: GoalConditionedDQN, seed: int, args) -> Tuple[bool, in
     """Flat RL toward the first outstanding item; no order changes."""
     env = MultiItemEnv(
         grid_size=args.grid_size, layout=args.layout, num_keys=args.num_keys,
+        key_placement=args.key_placement,
         order_length=args.order_length, max_steps=args.multi_max_steps, seed=seed,
     )
     env.reset()
@@ -72,7 +77,7 @@ def run_single(agent: GoalConditionedDQN, seed: int, args) -> Tuple[bool, int]:
     """Single-goal navigation on the DQN's training task."""
     env = DynamicGoalEnv(
         grid_size=args.grid_size, layout=args.layout, num_keys=args.num_keys,
-        max_steps=args.single_max_steps, seed=seed,
+        key_placement=args.key_placement, max_steps=args.single_max_steps, seed=seed,
     )
     _, info = env.reset(seed=seed)
     goal = info["current_goal"]
@@ -101,6 +106,7 @@ def tie_frequency(agent: GoalConditionedDQN, margins: List[float], args) -> Dict
     for i in range(args.tie_freq_episodes):
         env = MultiItemEnv(
             grid_size=args.grid_size, layout=args.layout, num_keys=args.num_keys,
+            key_placement=args.key_placement,
             order_length=args.order_length, max_steps=args.multi_max_steps,
             seed=args.seed + 50_000 + i,
         )
@@ -135,7 +141,16 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--layout", default="four_rooms")
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument(
+        "--num_keys", type=int, default=None,
+        help="Defaults to the DQN checkpoint's own palette size; passing a "
+             "value that disagrees with it is an error.",
+    )
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--order_length", type=int, default=3)
     parser.add_argument("--multi_max_steps", type=int, default=250)
     parser.add_argument("--single_max_steps", type=int, default=150)
@@ -145,6 +160,7 @@ def main() -> None:
 
     agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
     agent.eval_mode = True
+    args.num_keys = len(checkpoint_goal_colors(agent, args.num_keys))
 
     rows = []
     for margin in args.margins:

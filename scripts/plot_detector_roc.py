@@ -52,7 +52,11 @@ matplotlib.use("Agg")
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
-from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
+from hrl_termination.envs.dynamic_goal_env import (
+    GOAL_COLORS,
+    KEY_PLACEMENTS,
+    DynamicGoalEnv,
+)
 from hrl_termination.envs.goal_change_generator import (
     ChangeFrequency,
     ChangeSeverity,
@@ -83,6 +87,7 @@ def collect_single_goal_records(
     grid_size: int,
     num_keys: int,
     layout: str,
+    key_placement: str,
     max_steps: int,
     goal_change_step: int,
     decoy_duration: int,
@@ -127,6 +132,7 @@ def collect_single_goal_records(
             grid_size=grid_size,
             num_keys=num_keys,
             layout=layout,
+            key_placement=key_placement,
             max_steps=max_steps,
             goal_change_config=goal_change_config,
             seed=ep_seed,
@@ -197,7 +203,10 @@ def collect_multi_item_records(
     args: argparse.Namespace,
 ) -> List[dict]:
     """Run seeded MultiItemEnv episodes with the trained meta-policy."""
-    from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
+    from hrl_termination.agents.goal_conditioned_dqn import (
+        GoalConditionedDQN,
+        checkpoint_goal_colors,
+    )
     from hrl_termination.envs.multi_item_env import MultiItemEnv
     from hrl_termination.options.meta_policy import SMDPMetaPolicyDQN
     from hrl_termination.options.rl_navigate_to import RLNavigateToOption
@@ -207,7 +216,7 @@ def collect_multi_item_records(
 
     primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
     primitive_agent.eval_mode = True
-    goal_colors = ["red", "blue", "green", "yellow"][: args.num_keys]
+    goal_colors = checkpoint_goal_colors(primitive_agent, args.num_keys)
     options_dict = {c: RLNavigateToOption(c, primitive_agent) for c in goal_colors}
 
     meta_policy = SMDPMetaPolicyDQN(
@@ -233,7 +242,8 @@ def collect_multi_item_records(
         env = MultiItemEnv(
             grid_size=args.grid_size,
             layout=args.layout,
-            num_keys=args.num_keys,
+            num_keys=len(goal_colors),
+            key_placement=args.key_placement,
             order_length=args.order_length,
             max_steps=args.max_steps,
             goal_change_config=goal_change_config,
@@ -272,7 +282,16 @@ def main() -> None:
 
     # Environment (defaults differ per track; multi-item overrides below)
     parser.add_argument("--grid_size", type=int, default=None)
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument(
+        "--num_keys", type=int, default=None,
+        help="Defaults to the whole palette, or to the primitive DQN "
+             "checkpoint's palette size under --multi_item.",
+    )
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--layout", default=None, choices=[None, "open", "four_rooms"])
     parser.add_argument("--max_steps", type=int, default=None)
     parser.add_argument("--goal_change_mode",
@@ -310,6 +329,7 @@ def main() -> None:
         args.grid_size = args.grid_size or 8
         args.layout = args.layout or "open"
         args.max_steps = args.max_steps or 100
+        args.num_keys = args.num_keys or len(GOAL_COLORS)
 
     detectors = make_detectors()
     all_records: List[dict] = []
@@ -330,6 +350,7 @@ def main() -> None:
                 grid_size=args.grid_size,
                 num_keys=args.num_keys,
                 layout=args.layout,
+                key_placement=args.key_placement,
                 max_steps=args.max_steps,
                 goal_change_step=args.goal_change_step,
                 decoy_duration=args.decoy_duration,
@@ -399,9 +420,14 @@ def main() -> None:
                 else f"[{ci['ci_lower']:.3f}, {ci['ci_upper']:.3f}]"
             )
             rank_text = "n/a" if rank is None else f"{rank:.3f}"
+
+            def number(value: object) -> str:
+                # A detector with no observations at this unit has no curve.
+                return "n/a" if value is None else f"{float(value):.3f}"
+
             print(
                 f"{name:<16} | {unit_label:<6} | {rank_text:<8} | {ci_text:<18} | "
-                f"{auc['auprc']:<8.3f} | {auc['average_precision']:<8.3f} | "
+                f"{number(auc['auprc']):<8} | {number(auc['average_precision']):<8} | "
                 f"{auc['num_positive']:<6} | {auc['num_negative']:<6}"
             )
     print(f"\nAUPRC definition: {AUPRC_DEFINITION}")

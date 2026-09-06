@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from hrl_termination.agents.train_flat_dqn import train_flat_dqn
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 
 
 def main() -> None:
@@ -16,7 +17,12 @@ def main() -> None:
     )
     parser.add_argument("--episodes", type=int, default=5_000)
     parser.add_argument("--grid_size", type=int, default=13)
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument("--num_keys", type=int, default=6)
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
     parser.add_argument("--max_steps", type=int, default=150)
     parser.add_argument("--goal_change_mode", choices=["fixed_step", "uniform_random", "progress_conditioned"], default="fixed_step")
@@ -36,6 +42,7 @@ def main() -> None:
         grid_size=args.grid_size,
         num_keys=args.num_keys,
         layout=args.layout,
+        key_placement=args.key_placement,
         max_steps=args.max_steps,
         goal_change_mode=args.goal_change_mode,
         goal_change_step=args.goal_change_step,

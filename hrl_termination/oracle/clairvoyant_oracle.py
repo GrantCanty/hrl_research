@@ -140,6 +140,7 @@ def run_clairvoyant_oracle(
         num_keys=config.num_keys,
         key_positions=config.key_positions,
         layout=config.layout,
+        key_placement=config.key_placement,
         max_steps=config.max_steps,
         goal_change_config=goal_change_config,
         seed=episode_seed,

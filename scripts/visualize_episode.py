@@ -15,7 +15,11 @@ from pathlib import Path
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv, GOAL_COLORS
+from hrl_termination.envs.dynamic_goal_env import (
+    GOAL_COLORS,
+    KEY_PLACEMENTS,
+    DynamicGoalEnv,
+)
 from hrl_termination.envs.goal_change_generator import (
     TriggerMode, ChangeSeverity, ChangeFrequency,
 )
@@ -33,7 +37,12 @@ def parse_args() -> argparse.Namespace:
         description="Visualize a single episode."
     )
     parser.add_argument("--grid_size", type=int, default=8)
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument("--num_keys", type=int, default=6)
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="open")
     parser.add_argument("--max_steps", type=int, default=100)
     parser.add_argument("--goal_change_step", type=int, default=25)
@@ -99,6 +108,7 @@ def main():
         grid_size=args.grid_size,
         num_keys=args.num_keys,
         layout=args.layout,
+        key_placement=args.key_placement,
         max_steps=args.max_steps,
         goal_change_mode="fixed_step",
         goal_change_step=args.goal_change_step,
@@ -124,6 +134,7 @@ def main():
         grid_size=args.grid_size,
         num_keys=args.num_keys,
         layout=args.layout,
+        key_placement=args.key_placement,
         max_steps=args.max_steps,
         goal_change_config=goal_change_config,
         render_mode=render_mode,
