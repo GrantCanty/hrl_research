@@ -62,6 +62,7 @@ class PrimitiveDQNConfig:
     decay_fraction: float
     auxiliary_oracle_loss_weight: float
     auxiliary_margin: float
+    auxiliary_gate_epsilon: float | None
     present_keys_min: int
     interrupted_start_fraction: float
     min_epsilon: float
@@ -115,7 +116,8 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
             f"mean total loss {format_loss(losses['mean_total_loss'])} | "
             f"TD {format_loss(losses['mean_td_loss'])} | "
             f"aux raw {format_loss(losses['mean_auxiliary_loss'])} | "
-            f"aux weighted {format_loss(losses['mean_weighted_auxiliary_loss'])}",
+            f"aux weighted {format_loss(losses['mean_weighted_auxiliary_loss'])} | "
+            f"aux {'on' if losses.get('auxiliary_active', True) else 'gated off'}",
             flush=True,
         )
 
@@ -214,6 +216,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         gamma=config.gamma,
         auxiliary_oracle_loss_weight=config.auxiliary_oracle_loss_weight,
         auxiliary_margin=config.auxiliary_margin,
+        auxiliary_gate_epsilon=config.auxiliary_gate_epsilon,
         present_keys_min=config.present_keys_min,
         interrupted_start_fraction=config.interrupted_start_fraction,
         min_epsilon=config.min_epsilon,
@@ -254,6 +257,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         "feature_strategy": config.feature_strategy,
         "reward_shaping_strategy": config.reward_shaping_strategy,
         "auxiliary_oracle_loss_weight": config.auxiliary_oracle_loss_weight,
+        "auxiliary_gate_epsilon": config.auxiliary_gate_epsilon,
         "device": device,
         "config": config_dict,
         "metrics": agent.training_metrics,
@@ -332,6 +336,12 @@ def parse_args() -> argparse.Namespace:
             "historical value and leaves the top actions nearly tied; 0.3 is "
             "recommended for new runs."
         ),
+    )
+    parser.add_argument(
+        "--auxiliary_gate_epsilon", type=float, default=0.3,
+        help="Apply the auxiliary ranking loss only while epsilon <= this value "
+             "(the schedule floors at min_epsilon, so 0.3 opens the gate at the floor). "
+             "Negative disables the gate.",
     )
     parser.add_argument(
         "--present_keys_min",
@@ -413,6 +423,7 @@ def main() -> None:
                 else auxiliary_oracle_loss_weight
             ),
             auxiliary_margin=args.auxiliary_margin,
+            auxiliary_gate_epsilon=(None if args.auxiliary_gate_epsilon < 0 else args.auxiliary_gate_epsilon),
             present_keys_min=args.present_keys_min,
             interrupted_start_fraction=args.interrupted_start_fraction,
             min_epsilon=args.min_epsilon,

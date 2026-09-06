@@ -128,6 +128,11 @@ class GoalConditionedDQN:
         if not 0.0 <= successful_replay_fraction < 1.0:
             raise ValueError("successful_replay_fraction must be in [0, 1)")
         self.auxiliary_oracle_loss_weight = auxiliary_oracle_loss_weight
+        # The trainer flips this off while exploration is still near-random:
+        # on random-walk data three headings in four label a turn as optimal,
+        # and the ranking loss then pins the greedy policy into turning in place.
+        self.auxiliary_active: bool = True
+        self.auxiliary_gate_epsilon: float | None = None
         # How far an oracle-optimal action must outrank every non-optimal one
         # in the ranking loss. Too small a margin leaves the top actions
         # effectively tied, which is what produces deterministic action cycles
@@ -337,7 +342,7 @@ class GoalConditionedDQN:
         td_loss = F.smooth_l1_loss(q_values, target)
         auxiliary_loss: torch.Tensor | None = None
         auxiliary_examples = 0
-        if self.auxiliary_oracle_loss_weight > 0.0:
+        if self.auxiliary_oracle_loss_weight > 0.0 and self.auxiliary_active:
             masks = torch.as_tensor(
                 np.stack([
                     item.optimal_action_mask
@@ -417,6 +422,7 @@ class GoalConditionedDQN:
             "auxiliary_oracle_loss_weight": self.auxiliary_oracle_loss_weight,
             "auxiliary_loss_type": "tie_aware_q_margin",
             "auxiliary_margin": self.auxiliary_margin,
+            "auxiliary_gate_epsilon": self.auxiliary_gate_epsilon,
             "replay_capacity": self.replay_capacity,
             "replay_warmup": self.replay_warmup,
             "successful_replay_fraction": self.successful_replay_fraction,
