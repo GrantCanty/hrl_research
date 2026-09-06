@@ -15,6 +15,7 @@ from hrl_termination.oracle.multi_item_oracle import (
     exact_collection_distance,
     item_in_front,
     plan_collect_all,
+    plan_collect_all_with_release,
 )
 
 __all__ = [
@@ -24,4 +25,5 @@ __all__ = [
     "exact_collection_distance",
     "item_in_front",
     "plan_collect_all",
+    "plan_collect_all_with_release",
 ]

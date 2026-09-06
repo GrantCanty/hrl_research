@@ -23,9 +23,16 @@ from hrl_termination.envs.goal_change_generator import (
     ChangeSeverity,
     GoalChangeEvent,
     TriggerMode,
+    action_distance,
+    anchored_random_step,
+    anchored_step,
     grid_distance,
     select_by_detour,
 )
+
+# Change-step modes whose fire step is fixed at reset rather than at fire time.
+SCHEDULED_STEP_MODES = ("fixed", "random", "anchored", "anchored_random")
+ANCHORED_STEP_MODES = ("anchored", "anchored_random")
 
 
 class MultiItemEnv(DynamicGoalEnv):
@@ -60,6 +67,22 @@ class MultiItemEnv(DynamicGoalEnv):
     lands still differs between controllers; ``intervention_is_matched`` in
     ``info`` says whether the intervention is fully matched.
 
+    Anchored timing
+    ---------------
+    A global fixed step is matched but not *exposing*: under matched planning
+    the replaced item is the one nearest the start, and a fast controller
+    collects it long before a step like 25 arrives, so the intervention is
+    skipped for that controller and the episode silently becomes a no-change
+    episode.  ``change_step_mode="anchored"`` schedules the fire step per seed
+    instead, at ``anchor_fraction`` of ``d0``, the primitive-action distance
+    from the reset pose to the planned replaced item.  No controller can collect
+    that item in fewer than ``d0`` actions — the optimal action planner is the
+    fastest there is — so for any fraction below one the change fires before
+    anyone has collected it: in essentially every episode, at the same step,
+    with the same items, for every controller on the seed.
+    ``anchored_random`` draws the fraction from ``anchor_window`` instead, once
+    per seed.
+
     Parameters
     ----------
     grid_size : int
@@ -74,11 +97,15 @@ class MultiItemEnv(DynamicGoalEnv):
         Maximum steps before timeout (default 250).
     goal_change_config : dict, optional
         Configuration for mid-episode order change events. Recognised keys:
-        ``change_step_mode`` ("fixed" | "random" | "progress_conditioned"),
+        ``change_step_mode`` ("fixed" | "random" | "progress_conditioned" |
+        "anchored" | "anchored_random"),
         ``fixed_change_step``, ``change_step_range``, ``severity``,
         ``decoy_duration``, ``progress_threshold`` (fraction of the BFS
         distance to the nearest outstanding item the agent must cover before a
         progress-conditioned change fires, default 0.5),
+        ``anchor_fraction`` (default 0.5) and ``anchor_window`` (default
+        ``(0.25, 0.75)``), the fraction of the action distance to the planned
+        replaced item at which an anchored change fires,
         ``compatible_max_detour`` (default 2) and ``conflicting_min_detour``
         (default 4), the detour tolerances used to pick the replacement item,
         and ``selection_reference`` ("initial_agent" | "current_agent",
@@ -145,6 +172,11 @@ class MultiItemEnv(DynamicGoalEnv):
         self.planned_severity: Optional[str] = None
         self._planned_skip_reason: Optional[str] = None
         self.intervention_is_matched: bool = False
+        # Anchored timing: the action distance from the reset pose to the
+        # planned replaced item, and the fraction of it the change fires at.
+        self.anchor_distance: Optional[int] = None
+        self.anchor_fraction_used: Optional[float] = None
+        self.anchor_fallback: bool = False
 
     @property
     def selection_reference(self) -> str:
@@ -186,6 +218,9 @@ class MultiItemEnv(DynamicGoalEnv):
         self.planned_severity = None
         self._planned_skip_reason = None
         self.intervention_is_matched = False
+        self.anchor_distance = None
+        self.anchor_fraction_used = None
+        self.anchor_fallback = False
 
         # Walls are static for the episode, so one snapshot serves every BFS
         # query made by the trigger and the severity selection.
@@ -205,7 +240,9 @@ class MultiItemEnv(DynamicGoalEnv):
                     self._scheduled_change_step = int(self.np_random.integers(low, high + 1))
                 else:
                     self._scheduled_change_step = random.randint(low, high)
-            elif mode == "progress_conditioned":
+            elif mode in ("progress_conditioned",) + ANCHORED_STEP_MODES:
+                # Anchored timing needs the planned replaced item, which is
+                # decided just below; progress timing has no scheduled step.
                 self._scheduled_change_step = None
             else:
                 self._scheduled_change_step = self._multi_goal_change_config.get("fixed_change_step", 35)
@@ -215,14 +252,20 @@ class MultiItemEnv(DynamicGoalEnv):
         if self._multi_goal_change_config and self.selection_reference == "initial_agent":
             self._plan_intervention(tuple(self.agent_pos))
             mode = self._multi_goal_change_config.get("change_step_mode", "fixed")
-            self.intervention_is_matched = mode in ("fixed", "random")
+            self.intervention_is_matched = mode in SCHEDULED_STEP_MODES
+
+        if (
+            self._multi_goal_change_config
+            and self._multi_goal_change_config.get("change_step_mode", "fixed")
+            in ANCHORED_STEP_MODES
+        ):
+            self._schedule_anchored_change()
 
         info["target_order"] = list(self.target_order)
         info["unfulfilled_order"] = list(self.unfulfilled_order)
         info["true_target_order"] = list(self.true_target_order)
         info["true_unfulfilled_order"] = list(self.true_unfulfilled_order)
         info["collected_items"] = list(self.collected_items)
-        info["scheduled_change_step"] = self._scheduled_change_step
         info["progress_target"] = self._progress_target
         info["progress_baseline"] = self._progress_baseline
         info.update(self._planned_intervention_info())
@@ -239,10 +282,75 @@ class MultiItemEnv(DynamicGoalEnv):
             "planned_detour": self.planned_detour,
             "planned_severity": self.planned_severity,
             "intervention_is_matched": self.intervention_is_matched,
+            "scheduled_change_step": self._scheduled_change_step,
+            "anchor_distance": self.anchor_distance,
+            "anchor_fraction_used": self.anchor_fraction_used,
+            "anchor_fallback": self.anchor_fallback,
+            "change_step_mode": (
+                (self._multi_goal_change_config or {}).get("change_step_mode", "fixed")
+                if self._multi_goal_change_config else None
+            ),
             "selection_reference": (
                 self.selection_reference if self._multi_goal_change_config else None
             ),
         }
+
+    def _anchor_item(self) -> Optional[str]:
+        """Item whose action distance anchors the fire step.
+
+        The planned replaced item under matched planning; otherwise the item a
+        controller would plausibly reach first, so the anchor still bounds how
+        soon the order can start emptying.
+        """
+        if self.planned_replaced_item is not None:
+            return self.planned_replaced_item
+        return self._progress_target
+
+    def _schedule_anchored_change(self) -> None:
+        """Fix the anchored fire step at reset from the anchor distance.
+
+        ``d0`` is measured in primitive actions from the reset pose, with the
+        keys treated as obstacles, exactly as every action-distance planner in
+        the codebase measures them.  A fraction below one therefore fires while
+        the anchor item is provably still on the floor.  An unreachable or
+        missing anchor falls back to ``fixed_change_step`` and sets
+        ``anchor_fallback``.
+        """
+        config = self._multi_goal_change_config or {}
+        mode = config.get("change_step_mode", "anchored")
+        anchor = self._anchor_item()
+        blocked = tuple(
+            (int(p[0]), int(p[1])) for p in self.key_positions.values()
+        )
+        distance = action_distance(
+            tuple(int(v) for v in self.agent_pos),
+            int(self.agent_dir),
+            self.key_positions.get(anchor) if anchor is not None else None,
+            self._walkable,
+            blocked,
+        )
+        self.anchor_distance = None if distance >= UNREACHABLE else int(distance)
+
+        if mode == "anchored":
+            fraction = float(config.get("anchor_fraction", 0.5))
+            scheduled = anchored_step(self.anchor_distance, fraction)
+            self.anchor_fraction_used = fraction
+        else:
+            window = tuple(config.get("anchor_window", (0.25, 0.75)))
+            scheduled = anchored_random_step(
+                self.anchor_distance, window, self.np_random
+            )
+            self.anchor_fraction_used = (
+                None if not self.anchor_distance
+                else scheduled / self.anchor_distance
+            )
+
+        if scheduled is None:
+            self.anchor_fallback = True
+            self.anchor_fraction_used = None
+            self._scheduled_change_step = config.get("fixed_change_step", 35)
+        else:
+            self._scheduled_change_step = scheduled
 
     def _plan_intervention(self, initial_agent_pos: Tuple[int, int]) -> None:
         """Fix the whole intervention at reset from seed-determined quantities.
@@ -396,7 +504,7 @@ class MultiItemEnv(DynamicGoalEnv):
         if self._multi_goal_change_config and not self._goal_change_triggered:
             mode = self._multi_goal_change_config.get("change_step_mode", "fixed")
             should_trigger = False
-            if mode in ("fixed", "random"):
+            if mode in SCHEDULED_STEP_MODES:
                 if self._scheduled_change_step is not None and self.step_count == self._scheduled_change_step:
                     should_trigger = True
             elif mode == "progress_conditioned":
@@ -584,5 +692,9 @@ class MultiItemEnv(DynamicGoalEnv):
             "planned_detour": self.planned_detour,
             "planned_severity": self.planned_severity,
             "intervention_is_matched": self.intervention_is_matched,
+            "scheduled_change_step": self._scheduled_change_step,
+            "anchor_distance": self.anchor_distance,
+            "anchor_fraction_used": self.anchor_fraction_used,
+            "anchor_fallback": self.anchor_fallback,
         })
         return state

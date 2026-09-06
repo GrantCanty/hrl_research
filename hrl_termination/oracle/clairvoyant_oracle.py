@@ -30,6 +30,19 @@ clairvoyant oracle therefore pursues ``true_goal`` throughout, and because a
 pickup of the true key is rewarded at every step of the decoy window, it never
 has to wait for the revert.
 
+Clairvoyance about a scheduled change
+-------------------------------------
+Under ``anchored`` / ``anchored_random`` timing with
+``selection_reference="initial_agent"`` the generator fixes the whole
+intervention at reset: the step it fires on and the goal it moves to. Pursuing
+the original goal until then would spend actions on a key that stops paying, so
+the oracle heads for the *post-change* goal from the first step. That key is not
+rewarded before the change fires, so a pickup of it would earn the wrong-key
+penalty rather than ending the episode; on those steps the oracle stands still
+(MiniGrid's ``done`` action is a no-op) and the wait is reported in
+``pre_change_waits``. A decoy never moves the rewarded goal, so nothing changes
+there.
+
 Known limitation
 ----------------
 Under ``progress_conditioned`` trigger timing the generator fires as a function
@@ -51,6 +64,11 @@ from typing import Dict, Optional
 
 from hrl_termination.agents.shaping import ActionDistanceOracle
 from hrl_termination.envs.dynamic_goal_env import DynamicGoalEnv
+from hrl_termination.envs.goal_change_generator import ANCHORED_MODES
+
+# MiniGrid's ``done`` action is a no-op; the oracle uses it to stand still.
+WAIT_ACTION = 6
+PICKUP_ACTION = 3
 
 
 @dataclass
@@ -61,6 +79,26 @@ class ClairvoyantOracleResult:
     change_step: Optional[int]
     success: bool
     final_goal: str
+    pre_change_waits: int = 0
+    clairvoyant_schedule: bool = False
+
+
+def _scheduled_final_goal(env: DynamicGoalEnv) -> Optional[str]:
+    """The goal the episode ends on, if the generator fixed it at reset.
+
+    ``None`` whenever there is no reset-time schedule to know: unscheduled
+    timing, a selection reference that depends on the acting agent, a decoy
+    (which never moves the rewarded goal) or a trigger that will find no
+    candidate.
+    """
+    generator = getattr(env, "_goal_generator", None)
+    if generator is None or generator.mode not in ANCHORED_MODES:
+        return None
+    if generator.selection_reference != "initial_agent":
+        return None
+    if generator.severity.value == "decoy":
+        return None
+    return generator.planned_new_goal
 
 
 def _effective_goal(env: DynamicGoalEnv) -> str:
@@ -110,7 +148,14 @@ def run_clairvoyant_oracle(
         obs, info = env.reset(seed=episode_seed)
         oracles: Dict[str, ActionDistanceOracle] = {}
 
+        scheduled_goal = _scheduled_final_goal(env)
+        scheduled_step = (
+            env._goal_generator.scheduled_step if scheduled_goal is not None else None
+        )
+        clairvoyant_schedule = scheduled_goal is not None and scheduled_step is not None
+
         steps = 0
+        pre_change_waits = 0
         first_real_change_step: Optional[int] = None
         success = False
         done = False
@@ -119,6 +164,8 @@ def run_clairvoyant_oracle(
         while not done:
             state = env.get_grid_state()
             goal = _effective_goal(env)
+            if clairvoyant_schedule and env.step_count < scheduled_step:
+                goal = scheduled_goal
             oracle = oracles.get(goal)
             if oracle is None:
                 oracle = ActionDistanceOracle(goal)
@@ -136,6 +183,11 @@ def run_clairvoyant_oracle(
             if not actions:
                 break
             action = actions[0]
+            if action == PICKUP_ACTION and goal != env.true_goal:
+                # The post-change key is not rewarded yet, so taking it would
+                # only earn the wrong-key penalty. Waiting keeps the plan.
+                action = WAIT_ACTION
+                pre_change_waits += 1
 
             obs, reward, terminated, truncated, info = env.step(action)
             steps += 1
@@ -159,6 +211,8 @@ def run_clairvoyant_oracle(
             change_step=first_real_change_step,
             success=success,
             final_goal=env.true_goal,
+            pre_change_waits=pre_change_waits,
+            clairvoyant_schedule=clairvoyant_schedule,
         )
     finally:
         env.close()

@@ -161,6 +161,8 @@ class ExperimentRunner:
             "fixed_change_step": config.goal_change_step,
             "random_window": config.goal_change_window,
             "progress_threshold": getattr(config, "progress_threshold", 0.5),
+            "anchor_fraction": getattr(config, "anchor_fraction", 0.5),
+            "anchor_window": getattr(config, "anchor_window", (0.25, 0.75)),
             "selection_reference": config.goal_selection_reference,
             "max_switches": config.num_switches,
             "decoy_duration": config.decoy_duration,

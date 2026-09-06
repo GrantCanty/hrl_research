@@ -21,8 +21,24 @@ def main() -> None:
     parser.add_argument("--num_keys", type=int, default=4)
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
     parser.add_argument("--max_steps", type=int, default=150)
-    parser.add_argument("--goal_change_mode", choices=["fixed_step", "uniform_random"], default="fixed_step")
+    parser.add_argument(
+        "--goal_change_mode",
+        choices=[
+            "fixed_step", "uniform_random", "progress_conditioned",
+            "anchored", "anchored_random",
+        ],
+        default="fixed_step",
+    )
     parser.add_argument("--goal_change_step", type=int, default=20)
+    parser.add_argument(
+        "--anchor_fraction", type=float, default=0.5,
+        help="Fraction of the reset action distance to the goal key at which "
+             "an --goal_change_mode anchored change fires.",
+    )
+    parser.add_argument(
+        "--anchor_window", type=float, nargs=2, default=[0.25, 0.75],
+        help="Fraction window an anchored_random change is drawn from.",
+    )
     parser.add_argument("--change_severity", choices=["conflicting", "compatible", "decoy"], default="conflicting")
     parser.add_argument("--num_switches", type=int, default=1)
     parser.add_argument("--termination_strategy", choices=["fixed_duration", "goal_reached", "immediate", "mismatch_threshold", "value_based", "learned", "deliberation_cost"], default="immediate")
@@ -43,6 +59,8 @@ def main() -> None:
         max_steps=args.max_steps,
         goal_change_mode=args.goal_change_mode,
         goal_change_step=args.goal_change_step,
+        anchor_fraction=args.anchor_fraction,
+        anchor_window=tuple(args.anchor_window),
         change_severity=args.change_severity,
         num_switches=args.num_switches,
         termination_strategy=args.termination_strategy,

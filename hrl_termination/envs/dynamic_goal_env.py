@@ -231,6 +231,7 @@ class DynamicGoalEnv(MiniGridEnv):
                 max_steps=self.max_steps,
                 initial_agent_pos=tuple(self.agent_pos),
                 walkable=self.get_grid_state()["walkable"],
+                initial_agent_dir=int(self.agent_dir),
             )
         else:
             self._goal_generator = None
@@ -249,7 +250,14 @@ class DynamicGoalEnv(MiniGridEnv):
         info["true_goal"] = self.true_goal
         info["key_positions"] = dict(self.key_positions)
         info["goal_rooms"] = dict(self.goal_rooms)
+        info.update(self.goal_change_schedule())
         return obs, info
+
+    def goal_change_schedule(self) -> dict:
+        """This episode's change schedule, as far as it is fixed at reset."""
+        if self._goal_generator is None:
+            return {"scheduled_change_step": None}
+        return self._goal_generator.schedule_info()
 
     # ------------------------------------------------------------------
     # Step

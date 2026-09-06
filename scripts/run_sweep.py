@@ -62,7 +62,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max_steps", type=int, default=150)
     parser.add_argument(
         "--goal_change_mode", type=str, default="progress_conditioned",
-        choices=["fixed_step", "uniform_random", "progress_conditioned"],
+        choices=[
+            "fixed_step", "uniform_random", "progress_conditioned",
+            "anchored", "anchored_random",
+        ],
     )
     parser.add_argument("--goal_change_step", type=int, default=25,
                         help="Change step for --goal_change_mode fixed_step.")
@@ -74,7 +77,19 @@ def parse_args() -> argparse.Namespace:
             "progress_conditioned change fires."
         ),
     )
-    parser.add_argument("--goal_selection_reference", choices=["current_agent", "initial_agent"], default="current_agent")
+    parser.add_argument(
+        "--anchor_fraction", type=float, default=0.5,
+        help=(
+            "Fraction of the primitive-action distance from the agent's reset "
+            "pose to the original goal key at which an --goal_change_mode "
+            "anchored change fires."
+        ),
+    )
+    parser.add_argument(
+        "--anchor_window", type=float, nargs=2, default=[0.25, 0.75],
+        help="Fraction window an anchored_random change is drawn from.",
+    )
+    parser.add_argument("--goal_selection_reference", choices=["current_agent", "initial_agent"], default="initial_agent")
     parser.add_argument("--num_episodes", type=int, default=500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output_dir", type=str, default="results/sweep")
@@ -108,6 +123,8 @@ def main():
         goal_change_mode=args.goal_change_mode,
         goal_change_step=args.goal_change_step,
         progress_threshold=args.progress_threshold,
+        anchor_fraction=args.anchor_fraction,
+        anchor_window=tuple(args.anchor_window),
         goal_selection_reference=args.goal_selection_reference,
         num_episodes=args.num_episodes,
         base_seed=args.seed,

@@ -31,17 +31,19 @@ is cheap even when it does happen.
 from __future__ import annotations
 
 from collections import deque
-from typing import Dict, FrozenSet, Iterable, Optional, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 import numpy as np
 
 from hrl_termination.mismatch.multi_item import DIRECTION_VECTORS, UNREACHABLE
 
-# MiniGrid primitive actions.
+# MiniGrid primitive actions.  ``done`` is a no-op and is how a plan stands
+# still while it waits for an item to become collectable.
 TURN_LEFT = 0
 TURN_RIGHT = 1
 FORWARD = 2
 PICKUP = 3
+WAIT = 6
 
 # Order in which equally optimal first actions are preferred.  Any of them lies
 # on a shortest plan, so this only fixes the tie-break; going straight before
@@ -260,6 +262,128 @@ def plan_collect_all(
 def exact_collection_distance(state: dict, items: Iterable[str]) -> int:
     """Optimal action count to collect ``items``, or :data:`UNREACHABLE`."""
     return plan_collect_all(state, items)[0]
+
+
+# ---------------------------------------------------------------------------
+# Collecting a set when one item is not collectable yet
+# ---------------------------------------------------------------------------
+
+
+def _forward_reach(
+    plan: "_CollectionPlan",
+    start: _Node,
+    released: str,
+) -> Dict[_Node, Tuple[int, Optional[Tuple[_Node, int]]]]:
+    """Cheapest way to reach every node without ever picking ``released`` up.
+
+    A plain forward BFS over the same augmented state as the backward sweep,
+    minus the one pickup that is not yet legal.  ``released`` therefore stays in
+    ``remaining`` throughout, which keeps the state space at the size of a
+    single unconstrained sweep — no clock has to be carried around.
+    """
+    reach: Dict[_Node, Tuple[int, Optional[Tuple[_Node, int]]]] = {start: (0, None)}
+    queue: deque = deque([start])
+    while queue:
+        node = queue.popleft()
+        cost = reach[node][0] + 1
+        for action in (TURN_LEFT, TURN_RIGHT, FORWARD, PICKUP):
+            successor = plan.successor(node, action)
+            if successor is None or successor in reach:
+                continue
+            if released in node[3] and released not in successor[3]:
+                continue  # that pickup is the one being deferred
+            reach[successor] = (cost, (node, action))
+            queue.append(successor)
+    return reach
+
+
+def plan_collect_all_with_release(
+    state: dict,
+    items: Iterable[str],
+    released: Optional[str],
+    release_step: int,
+) -> Tuple[int, List[int]]:
+    """Shortest plan for ``items`` when ``released`` is not collectable yet.
+
+    ``release_step`` is the step count (from the start of the episode, which is
+    where this plan is built) at which ``released`` joins the rewarded order; a
+    pickup executed on that step is accepted, because the environment applies
+    the order change before it credits a pickup.  Picking it up earlier would be
+    rejected, so a plan that arrives early must stand still.
+
+    The optimum decomposes cleanly.  Everything before the ``released`` pickup
+    is an ordinary unconstrained plan that simply never takes that item, and
+    everything after it is unconstrained too, so the only choice is the pose the
+    pickup happens from.  For each such pose the cost is "get there, wait if you
+    are early, take it, finish the rest", which is a forward reachability sweep
+    plus the backward map that :func:`plan_collect_all` already builds.  Waiting
+    is charged one action per step, exactly as the agent is charged.
+
+    Returns ``(total_actions, actions)``; ``actions`` is the full primitive-action
+    sequence, and ``total_actions`` is :data:`UNREACHABLE` with an empty sequence
+    when no plan exists.
+    """
+    plan, targets = _plan_for(state, items)
+    node: _Node = (
+        int(state["agent_pos"][0]),
+        int(state["agent_pos"][1]),
+        int(state["agent_dir"]),
+        targets,
+    )
+    if released is None or released not in targets or release_step <= 0:
+        return _follow(plan, node)
+
+    reach = _forward_reach(plan, node, released)
+    best_cost: Optional[int] = None
+    best_node: Optional[_Node] = None
+    for candidate, (cost, _parent) in reach.items():
+        x, y, direction, remaining = candidate
+        if released not in remaining:
+            continue
+        dx, dy = DIRECTION_VECTORS[direction]
+        if plan.cell_item.get((x + dx, y + dy)) != released:
+            continue
+        after = (x, y, direction, remaining - {released})
+        rest = plan.dist.get(after)
+        if rest is None:
+            continue
+        total = max(cost, release_step - 1) + 1 + rest
+        if best_cost is None or total < best_cost:
+            best_cost, best_node = total, candidate
+    if best_node is None:
+        return UNREACHABLE, []
+
+    actions: List[int] = []
+    cursor = best_node
+    while reach[cursor][1] is not None:
+        parent, action = reach[cursor][1]
+        actions.append(action)
+        cursor = parent
+    actions.reverse()
+    actions.extend([WAIT] * max(0, (release_step - 1) - reach[best_node][0]))
+    actions.append(PICKUP)
+
+    x, y, direction, remaining = best_node
+    tail_total, tail = _follow(plan, (x, y, direction, remaining - {released}))
+    if tail_total >= UNREACHABLE:
+        return UNREACHABLE, []
+    actions.extend(tail)
+    return len(actions), actions
+
+
+def _follow(plan: "_CollectionPlan", node: _Node) -> Tuple[int, List[int]]:
+    """Unroll the backward map into the action sequence it prescribes."""
+    total = plan.dist.get(node)
+    if total is None:
+        return UNREACHABLE, []
+    actions: List[int] = []
+    while plan.dist.get(node, 0) > 0:
+        action = plan.first_action(node)
+        if action is None:
+            return UNREACHABLE, []
+        actions.append(action)
+        node = plan.successor(node, action)
+    return total, actions
 
 
 def clear_plan_cache() -> None:

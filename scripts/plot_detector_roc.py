@@ -89,6 +89,8 @@ def collect_single_goal_records(
     goal_change_mode: str = "progress_conditioned",
     goal_change_range: Tuple[int, int] = (10, 35),
     progress_threshold: float = 0.5,
+    anchor_fraction: float = 0.5,
+    anchor_window: Tuple[float, float] = (0.25, 0.75),
 ) -> List[dict]:
     """Run seeded DynamicGoalEnv episodes and log per-step detector scores.
 
@@ -99,6 +101,8 @@ def collect_single_goal_records(
         "fixed": TriggerMode.FIXED_STEP,
         "random": TriggerMode.UNIFORM_RANDOM,
         "progress_conditioned": TriggerMode.PROGRESS_CONDITIONED,
+        "anchored": TriggerMode.ANCHORED,
+        "anchored_random": TriggerMode.ANCHORED_RANDOM,
     }[goal_change_mode]
     goal_change_config = {
         "mode": trigger,
@@ -107,6 +111,8 @@ def collect_single_goal_records(
         "fixed_change_step": goal_change_step,
         "random_window": tuple(goal_change_range),
         "progress_threshold": progress_threshold,
+        "anchor_fraction": anchor_fraction,
+        "anchor_window": tuple(anchor_window),
         "decoy_duration": decoy_duration,
         "selection_reference": "initial_agent",
         "max_switches": 1,
@@ -215,6 +221,8 @@ def collect_multi_item_records(
         "fixed_change_step": args.goal_change_step,
         "change_step_range": tuple(args.goal_change_range),
         "progress_threshold": args.progress_threshold,
+        "anchor_fraction": args.anchor_fraction,
+        "anchor_window": tuple(args.anchor_window),
         "severity": severity,
         "decoy_duration": args.decoy_duration,
     }
@@ -267,7 +275,9 @@ def main() -> None:
     parser.add_argument("--num_keys", type=int, default=4)
     parser.add_argument("--layout", default=None, choices=[None, "open", "four_rooms"])
     parser.add_argument("--max_steps", type=int, default=None)
-    parser.add_argument("--goal_change_mode", choices=["fixed", "random", "progress_conditioned"],
+    parser.add_argument("--goal_change_mode",
+                        choices=["fixed", "random", "progress_conditioned",
+                                 "anchored", "anchored_random"],
                         default="progress_conditioned",
                         help="When the change fires; mirrors the benchmark. progress_conditioned fires "
                              "in nearly every episode, a fixed step only in those still running.")
@@ -276,6 +286,11 @@ def main() -> None:
                         help="Window for --goal_change_mode random.")
     parser.add_argument("--progress_threshold", type=float, default=0.5,
                         help="Progress fraction for --goal_change_mode progress_conditioned.")
+    parser.add_argument("--anchor_fraction", type=float, default=0.5,
+                        help="Fraction of the reset action distance to the "
+                             "target item at which an anchored change fires.")
+    parser.add_argument("--anchor_window", type=float, nargs=2, default=[0.25, 0.75],
+                        help="Fraction window for --goal_change_mode anchored_random.")
     parser.add_argument("--decoy_duration", type=int, default=10)
     parser.add_argument("--order_length", type=int, default=3)
 
@@ -321,6 +336,8 @@ def main() -> None:
                 goal_change_mode=args.goal_change_mode,
                 goal_change_range=tuple(args.goal_change_range),
                 progress_threshold=args.progress_threshold,
+                anchor_fraction=args.anchor_fraction,
+                anchor_window=tuple(args.anchor_window),
             )
         per_severity_counts[severity] = len(recs)
         all_records.extend(recs)

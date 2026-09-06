@@ -5,11 +5,15 @@ Scientific Multi-Item HRL Benchmark Sweep Runner.
 Orchestrates comprehensive multi-seed, multi-timing, multi-severity benchmarks:
 1. Sweeps across severities: 'conflicting', 'compatible', 'decoy'
 2. Sweeps across timing regimes:
-   - Fixed early (tau=15)
-   - Fixed mid (tau=35)
-   - Fixed late (tau=55)
-   - Random interval [10, 60]
-   - Progress-conditioned (triggers on item 1 pickup)
+   - Anchored early / mid / late (fires at 0.25 / 0.5 / 0.75 of the action
+     distance from the reset pose to the item the change removes)
+   - Anchored random (that fraction drawn per seed from [0.25, 0.75])
+   - Progress-conditioned (fires on the agent's own progress)
+   The legacy fixed_early/fixed_mid/fixed_late/random regimes remain selectable
+   by name via --timing_modes but are no longer run by default: under matched
+   planning the replaced item is the one nearest the start, so a global fixed
+   step arrives after the faster controllers have already collected it and the
+   intervention is skipped for them.
 3. Evaluates paired episodes across multiple seed blocks.
 4. Computes paired statistical tests (Wilcoxon signed-rank & paired t-test) and 95% bootstrap CIs.
 5. Aggregates the detection (Student 1) vs decision (Student 2) false-positive
@@ -113,8 +117,6 @@ class ConditionSpec:
     severity: str
     timing_key: str
     mode: str
-    step: int
-    step_range: Tuple[int, int]
     dqn_checkpoint: str
     num_episodes: int
     seed: int
@@ -124,6 +126,10 @@ class ConditionSpec:
     mismatch_thresholds: Tuple[float, ...]
     single_thread: bool
     repo_root: str
+    step: int = 35
+    step_range: Tuple[int, int] = (10, 60)
+    anchor_fraction: float = 0.5
+    anchor_window: Tuple[float, float] = (0.25, 0.75)
 
     @property
     def name(self) -> str:
@@ -131,9 +137,29 @@ class ConditionSpec:
 
     def cond_dir(self, out_root: Path) -> Path:
         root = self.variant.output_root(out_root)
+        if self.timing_key in LEGACY_TIMING_KEYS:
+            if self.mode == "fixed":
+                return root / f"{self.severity}_fixed_{self.step}"
+            return root / f"{self.severity}_{self.mode}"
+        return root / f"{self.severity}_{self.timing_key}"
+
+    def timing_args(self) -> List[str]:
+        """The mode-specific flags this condition passes to the benchmark."""
         if self.mode == "fixed":
-            return root / f"{self.severity}_fixed_{self.step}"
-        return root / f"{self.severity}_{self.mode}"
+            return ["--goal_change_step", str(self.step)]
+        if self.mode == "random":
+            return [
+                "--goal_change_range",
+                str(self.step_range[0]), str(self.step_range[1]),
+            ]
+        if self.mode == "anchored":
+            return ["--anchor_fraction", str(self.anchor_fraction)]
+        if self.mode == "anchored_random":
+            return [
+                "--anchor_window",
+                str(self.anchor_window[0]), str(self.anchor_window[1]),
+            ]
+        return []
 
 
 def load_variants(path: Optional[str]) -> List[Variant]:
@@ -194,10 +220,7 @@ def run_single_condition(spec: ConditionSpec, out_root: Path) -> Dict[str, Any]:
         cmd.append("--include_bfs")
     if spec.single_thread:
         cmd.append("--single_thread")
-    if spec.mode == "fixed":
-        cmd.extend(["--goal_change_step", str(spec.step)])
-    elif spec.mode == "random":
-        cmd.extend(["--goal_change_range", str(spec.step_range[0]), str(spec.step_range[1])])
+    cmd.extend(spec.timing_args())
 
     env = dict(os.environ)
     if spec.single_thread:
@@ -384,9 +407,27 @@ def _condition_sections(severity: str, timing: str, payload: Dict[str, Any]) -> 
     if not decision and not detection and not auc:
         return lines
 
-    lines.append(f"### {severity} / {timing}")
-    lines.append("")
     exposure = payload.get("exposure") or {}
+    scheduled_means = [
+        e["scheduled_change_step_mean"] for e in exposure.values()
+        if e.get("scheduled_change_step_mean") is not None
+    ]
+    header = f"### {severity} / {timing}"
+    if scheduled_means:
+        header += f" — scheduled change step (mean) {np.mean(scheduled_means):.2f}"
+    anchor_means = [
+        e["anchor_distance_mean"] for e in exposure.values()
+        if e.get("anchor_distance_mean") is not None
+    ]
+    if anchor_means:
+        header += f", anchor distance d0 (mean) {np.mean(anchor_means):.2f}"
+    clairvoyance = payload.get("oracle_clairvoyance")
+    if clairvoyance:
+        header += f", oracle clairvoyance: {clairvoyance}"
+        if payload.get("oracle_clairvoyant") is False:
+            header += " (no schedule available; ran as none)"
+    lines.append(header)
+    lines.append("")
     if exposure:
         reasons = sorted({r for e in exposure.values() for r in (e.get("skipped") or {})})
         lines.append(
@@ -779,6 +820,14 @@ def aggregate_condition(data: Dict[str, Any]) -> Dict[str, Any]:
         ),
         "detector_auc": normalize_auc(roc.get("auc", {})),
         "roc_reference_strategy": roc.get("reference_strategy"),
+        "timing_label": data.get("timing_label"),
+        "oracle_clairvoyance": data.get("oracle_clairvoyance"),
+        "oracle_clairvoyant": (
+            (data["metrics"].get("oracle_exact") or {}).get("oracle_clairvoyant")
+        ),
+        "pre_change_waits_total": (
+            (data["metrics"].get("oracle_exact") or {}).get("pre_change_waits_total")
+        ),
         "mismatch_types": data.get("mismatch_types"),
         "strategy_detectors": data.get("strategy_detectors"),
         "switching_frequency_definition": data.get(
@@ -788,13 +837,34 @@ def aggregate_condition(data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-TIMING_CONFIGS = {
-    "fixed_early": ("fixed", 15, (10, 60)),
-    "fixed_mid": ("fixed", 25, (10, 60)),
-    "fixed_late": ("fixed", 35, (10, 60)),
-    "random": ("random", 35, (10, 35)),
-    "progress_conditioned": ("progress_conditioned", 35, (10, 60)),
+# Each entry is a mode plus the parameters that mode reads.  The anchored modes
+# schedule the change per seed at a fraction of the action distance from the
+# reset pose to the item the intervention removes, so it fires before any
+# controller can have collected that item: the same intervention on the same
+# step for every controller.  A global fixed step cannot do that — a fast
+# controller collects the (nearest) planned item long before step 15 — and
+# progress-conditioned timing fires at a different step per controller.  The
+# legacy entries stay selectable by name for reproducing the earlier sweeps.
+TIMING_CONFIGS: Dict[str, Dict[str, Any]] = {
+    "anchored_early": {"mode": "anchored", "anchor_fraction": 0.25},
+    "anchored_mid": {"mode": "anchored", "anchor_fraction": 0.5},
+    "anchored_late": {"mode": "anchored", "anchor_fraction": 0.75},
+    "anchored_random": {"mode": "anchored_random", "anchor_window": (0.25, 0.75)},
+    "progress_conditioned": {"mode": "progress_conditioned"},
+    "fixed_early": {"mode": "fixed", "step": 15},
+    "fixed_mid": {"mode": "fixed", "step": 25},
+    "fixed_late": {"mode": "fixed", "step": 35},
+    "random": {"mode": "random", "step_range": (10, 35)},
 }
+
+DEFAULT_TIMING_MODES = [
+    "anchored_early", "anchored_mid", "anchored_late", "anchored_random",
+    "progress_conditioned",
+]
+
+# Conditions from these keys keep their historical directory names so old
+# result trees stay readable; the new ones are named by their timing key.
+LEGACY_TIMING_KEYS = frozenset({"fixed_early", "fixed_mid", "fixed_late", "random"})
 
 
 def main():
@@ -805,7 +875,14 @@ def main():
     parser.add_argument("--num_episodes", type=int, default=100, help="Episodes per condition")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--severities", nargs="+", default=["conflicting", "compatible", "decoy"])
-    parser.add_argument("--timing_modes", nargs="+", default=["fixed_early", "fixed_mid", "fixed_late", "random", "progress_conditioned"])
+    parser.add_argument(
+        "--timing_modes", nargs="+", default=list(DEFAULT_TIMING_MODES),
+        choices=sorted(TIMING_CONFIGS),
+        help="Timing regimes to run. The anchored ones fire at a fraction of "
+             "the action distance to the item the change removes, so every "
+             "controller meets the same intervention on the same step; the "
+             "legacy fixed_*/random entries stay selectable by name.",
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--include_bfs", action="store_true", default=False, help="Include BFS Action Oracle ceiling")
     parser.add_argument("--mismatch_type", nargs="+", default=["goal_identity", "geometric", "value_based", "predictive"],
@@ -848,14 +925,16 @@ def main():
             for t_key in args.timing_modes:
                 if t_key not in TIMING_CONFIGS:
                     continue
-                mode, step, s_range = TIMING_CONFIGS[t_key]
+                timing = TIMING_CONFIGS[t_key]
                 specs.append(ConditionSpec(
                     variant=variant,
                     severity=severity,
                     timing_key=t_key,
-                    mode=mode,
-                    step=step,
-                    step_range=s_range,
+                    mode=timing["mode"],
+                    step=timing.get("step", 35),
+                    step_range=tuple(timing.get("step_range", (10, 60))),
+                    anchor_fraction=timing.get("anchor_fraction", 0.5),
+                    anchor_window=tuple(timing.get("anchor_window", (0.25, 0.75))),
                     dqn_checkpoint=args.dqn_checkpoint,
                     num_episodes=args.num_episodes,
                     seed=args.seed,

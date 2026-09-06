@@ -98,7 +98,11 @@ from hrl_termination.mismatch.multi_item import (
 )
 from hrl_termination.mismatch.predictive import PredictiveMismatch
 from hrl_termination.mismatch.value_based import ValueBasedMismatch
-from hrl_termination.oracle.multi_item_oracle import item_in_front, plan_collect_all
+from hrl_termination.oracle.multi_item_oracle import (
+    item_in_front,
+    plan_collect_all,
+    plan_collect_all_with_release,
+)
 from hrl_termination.options.meta_policy import SMDPMetaPolicyDQN
 from hrl_termination.options.rl_navigate_to import RLNavigateToOption
 from hrl_termination.termination.fixed_duration import FixedDurationTermination
@@ -292,27 +296,111 @@ def _exposure(env: MultiItemEnv) -> Dict[str, object]:
     planned item was already collected by this controller, or no unused item met
     the severity's detour rule).  A skipped episode is a no-change episode, so
     paired comparisons need to know per controller how many there were.
+
+    The scheduled step and the anchor distance travel alongside: under anchored
+    timing they are the same for every controller on a seed, so a disagreement
+    between the rows of the exposure table is itself the diagnostic.
     """
     fired = len(getattr(env, "order_change_history", []) or []) > 0
     return {
         "change_fired": fired,
         "skip_reason": None if fired else getattr(env, "order_change_skip_reason", None),
+        "scheduled_change_step": getattr(env, "_scheduled_change_step", None),
+        "anchor_distance": getattr(env, "anchor_distance", None),
     }
 
 
-def _exposure_summary(change_fired: List[bool], skip_reasons: List[Optional[str]]) -> Dict[str, object]:
+def _record_exposure(series: Dict[str, Any], env: MultiItemEnv) -> None:
+    """Append this controller's exposure to its raw series."""
+    exposure = _exposure(env)
+    for key, value in exposure.items():
+        series[key].append(value)
+
+
+def _exposure_summary(
+    change_fired: List[bool],
+    skip_reasons: List[Optional[str]],
+    scheduled_steps: Optional[List[Optional[int]]] = None,
+    anchor_distances: Optional[List[Optional[int]]] = None,
+) -> Dict[str, object]:
     """Per-agent exposure counts for the metrics block and the sweep."""
     skipped: Dict[str, int] = {}
     for fired, reason in zip(change_fired, skip_reasons):
         if not fired:
             skipped[reason or "not_triggered"] = skipped.get(reason or "not_triggered", 0) + 1
     n = len(change_fired)
-    return {
+    summary: Dict[str, object] = {
         "episodes": n,
         "episodes_with_change": int(sum(change_fired)),
         "change_rate": (float(sum(change_fired)) / n) if n else 0.0,
         "skipped": skipped,
     }
+    for key, values in (
+        ("scheduled_change_step_mean", scheduled_steps),
+        ("anchor_distance_mean", anchor_distances),
+    ):
+        present = [v for v in (values or []) if v is not None]
+        summary[key] = float(np.mean(present)) if present else None
+    return summary
+
+
+# Change-step modes whose schedule is not merely fixed at reset but *binding*:
+# the fire step is below the action distance to the item being removed, so no
+# controller can collect it first and the intervention lands in every episode.
+CLAIRVOYANT_MODES = ("anchored", "anchored_random")
+
+
+def _change_schedule(env: MultiItemEnv) -> Optional[Dict[str, Any]]:
+    """The whole intervention, as known at reset, or ``None`` if it is not.
+
+    Under an anchored mode with ``selection_reference="initial_agent"`` the
+    environment decides at reset which item leaves the order, what replaces it
+    and on which step, all from seed-determined quantities — and the step is
+    early enough that the intervention is guaranteed to happen.
+
+    Fixed and random timing fix the schedule at reset too, but do not make it
+    binding, so they are deliberately excluded.  A controller that collects the
+    planned item before the step gets no change at all, and measured against an
+    oracle that planned for the change it never had, it beats the ceiling by a
+    wide margin: at ``fixed_change_step=25`` the agents skipped the change in
+    every episode while the oracle waited for a replacement that only its own
+    episode ever saw.  Progress-conditioned timing has no reset-time schedule at
+    all.  Both fall back to the non-clairvoyant controller.
+    """
+    config = getattr(env, "_multi_goal_change_config", None) or {}
+    if not config:
+        return None
+    mode = config.get("change_step_mode", "fixed")
+    if mode not in CLAIRVOYANT_MODES:
+        return None
+    if getattr(env, "selection_reference", "initial_agent") != "initial_agent":
+        return None
+    step = getattr(env, "_scheduled_change_step", None)
+    replaced = getattr(env, "planned_replaced_item", None)
+    replacement = getattr(env, "planned_replacement", None)
+    if step is None or replaced is None or replacement is None:
+        return None
+    return {
+        "mode": mode,
+        "step": int(step),
+        "replaced": replaced,
+        "replacement": replacement,
+        "severity": getattr(env, "planned_severity", None),
+    }
+
+
+def _final_true_order(env: MultiItemEnv, schedule: Dict[str, Any]) -> List[str]:
+    """The rewarded order the schedule ends at, in the order's own listing.
+
+    A decoy only ever moves the *announced* order, so the rewarded set it ends
+    at is the one it started from.  Conflicting and compatible changes swap the
+    planned item for its planned replacement.
+    """
+    order = list(getattr(env, "true_target_order", None) or env.target_order)
+    if schedule["severity"] != "decoy" and schedule["replaced"] in order:
+        order[order.index(schedule["replaced"])] = schedule["replacement"]
+    collected = set(getattr(env, "collected_items", []) or [])
+    return [c for c in order if c not in collected]
 
 
 def _greedy_oracle_action(
@@ -361,7 +449,8 @@ def run_bfs_oracle_episode(
     env: MultiItemEnv,
     max_steps: int,
     mode: str = "exact",
-) -> Tuple[bool, int, int, float, int, int]:
+    clairvoyance: str = "schedule",
+) -> Tuple[bool, int, int, float, int, int, int, bool]:
     """Run one matched episode for the action-oracle ceiling baseline.
 
     Both controllers plan over primitive actions (position *and* heading, so
@@ -387,6 +476,30 @@ def run_bfs_oracle_episode(
     therefore never waits out a decoy window (an earlier version did, and lost up
     to ``decoy_duration`` steps to any agent that simply kept going).
 
+    Clairvoyance about the schedule
+    ------------------------------
+    ``clairvoyance="schedule"`` (the default) hands the ceiling controller what
+    anchored timing already fixed at reset: at step T the item X leaves the
+    rewarded order and Y enters, and T is early enough that this is going to
+    happen whatever the controller does.  It then plans, once at
+    reset, the shortest sequence that collects the order the episode *ends*
+    with, so it never spends actions walking toward an item that is about to be
+    taken off the order — which is exactly how an exact planner ended up beaten
+    by ordinary agents, since it is the controller that commits hardest to the
+    item the intervention removes.  Y is not rewarded before T, so the plan is
+    the release-constrained optimum
+    (:func:`~hrl_termination.oracle.multi_item_oracle.plan_collect_all_with_release`),
+    not the unconstrained one with the illegal pickups patched out: deferring or
+    waiting on the spot are both sometimes worse than a different visiting order,
+    so a patched plan is not a ceiling.  Any waits the optimum does contain are
+    counted in ``pre_change_waits``.  For a decoy the rewarded order never moves,
+    so the plan is the ordinary one and clairvoyance changes nothing.  Fixed,
+    random and progress-conditioned timing fall back to ``clairvoyance="none"``,
+    which plans over the current rewarded set at every step exactly as before
+    (see :func:`_change_schedule` for why the first two are excluded).
+    ``--oracle greedy`` is left non-clairvoyant either way: it is kept only as
+    the historical nearest-item comparison, not as a ceiling.
+
     A no-op guard covers the case where no outstanding item has a labellable
     plan at all (for example the agent shares a cell with a key, which the
     action-distance planner treats as impassable).  Ending the episode there
@@ -394,13 +507,15 @@ def run_bfs_oracle_episode(
     a step instead; the count of such steps is returned so a non-zero value shows
     up as the anomaly it is.
 
-    Returns ``(success, steps, items, reward, steps_after_change, stalled_steps)``.
-    ``steps_after_change`` is the number of primitive actions the oracle still
-    needed once the order change had been announced, and is the denominator of
-    ``wasted_steps_ratio``.  As in the single-goal clairvoyant oracle, decoy
-    announcements do not count as a change, and an episode the oracle finishes
-    before any change contributes its whole length.  ``stalled_steps`` counts
-    the no-ops issued by the guard above.
+    Returns ``(success, steps, items, reward, steps_after_change, stalled_steps,
+    pre_change_waits, clairvoyant)``.  ``steps_after_change`` is the number of
+    primitive actions the oracle still needed once the order change had been
+    announced, and is the denominator of ``wasted_steps_ratio``.  As in the
+    single-goal clairvoyant oracle, decoy announcements do not count as a change,
+    and an episode the oracle finishes before any change contributes its whole
+    length.  ``stalled_steps`` counts the no-ops issued by the guard above,
+    ``pre_change_waits`` the ones spent waiting for Y to become rewarded, and
+    ``clairvoyant`` says whether the schedule was actually available.
     """
     obs, info = env.reset()
     state = env.get_grid_state()
@@ -409,23 +524,48 @@ def run_bfs_oracle_episode(
     done = False
     change_step: Optional[int] = None
     stalled_steps = 0
+    pre_change_waits = 0
     oracles: Dict[str, ActionDistanceOracle] = {}
+
+    schedule = (
+        _change_schedule(env)
+        if clairvoyance == "schedule" and mode != "greedy" else None
+    )
+    clairvoyant = schedule is not None
+    scripted: List[int] = []
+    if clairvoyant:
+        final_order = _final_true_order(env, schedule)
+        released = (
+            schedule["replacement"]
+            if schedule["replacement"] not in _true_order(env) else None
+        )
+        total, scripted = plan_collect_all_with_release(
+            state, final_order, released, schedule["step"]
+        )
+        if total >= UNREACHABLE:
+            # No plan for the final order: fall back to replanning each step.
+            clairvoyant, scripted = False, []
 
     while not done and ep_steps < max_steps:
         targets = _true_order(env)
         if not targets:
             break
 
-        if mode == "greedy":
-            action, pickup_color = _greedy_oracle_action(state, targets, oracles)
+        if scripted:
+            action = scripted.pop(0)
+            if action == WAIT_ACTION:
+                pre_change_waits += 1
         else:
-            action, pickup_color = _exact_oracle_action(state, targets)
+            if mode == "greedy":
+                action, _pickup_color = _greedy_oracle_action(state, targets, oracles)
+            else:
+                action, _pickup_color = _exact_oracle_action(state, targets)
 
-        if action is None:
-            if not _true_order(env):
-                break
-            action = WAIT_ACTION
-            stalled_steps += 1
+            if action is None:
+                if not _true_order(env):
+                    break
+                action = WAIT_ACTION
+                stalled_steps += 1
 
         obs, reward, terminated, truncated, info = env.step(action)
         ep_reward += reward
@@ -446,7 +586,10 @@ def run_bfs_oracle_episode(
     steps_after_change = (
         ep_steps if change_step is None else max(0, ep_steps - change_step)
     )
-    return success, ep_steps, items, ep_reward, steps_after_change, stalled_steps
+    return (
+        success, ep_steps, items, ep_reward, steps_after_change, stalled_steps,
+        pre_change_waits, clairvoyant,
+    )
 
 
 def run_flat_rl_episode(
@@ -1170,9 +1313,22 @@ def main() -> None:
     parser.add_argument("--num_keys", type=int, default=4)
     parser.add_argument("--order_length", type=int, default=3)
     parser.add_argument("--max_steps", type=int, default=250)
-    parser.add_argument("--goal_change_mode", choices=["fixed", "random", "progress_conditioned"], default="fixed")
+    parser.add_argument(
+        "--goal_change_mode",
+        choices=["fixed", "random", "progress_conditioned", "anchored", "anchored_random"],
+        default="fixed",
+    )
     parser.add_argument("--goal_change_step", type=int, default=35)
     parser.add_argument("--goal_change_range", type=int, nargs=2, default=[10, 60], help="Range for random change step [min, max]")
+    parser.add_argument(
+        "--anchor_fraction", type=float, default=0.5,
+        help="Fraction of the action distance to the planned replaced item at "
+             "which an --goal_change_mode anchored change fires.",
+    )
+    parser.add_argument(
+        "--anchor_window", type=float, nargs=2, default=[0.25, 0.75],
+        help="Fraction window an anchored_random change is drawn from.",
+    )
     parser.add_argument("--change_severity", choices=["conflicting", "compatible", "decoy"], default="conflicting")
     parser.add_argument("--decoy_duration", type=int, default=10)
     parser.add_argument("--num_episodes", type=int, default=100)
@@ -1190,6 +1346,18 @@ def main() -> None:
         help="Ceiling controller: 'exact' plans the whole outstanding set "
              "optimally; 'greedy' chains nearest-item legs (not optimal, kept "
              "for comparison).",
+    )
+    parser.add_argument(
+        "--oracle_clairvoyance", choices=["schedule", "none"], default="schedule",
+        help="'schedule' tells the exact oracle the intervention the environment "
+             "fixed at reset under anchored timing with "
+             "selection_reference=initial_agent, so it plans over the order the "
+             "episode ends with instead of walking toward the item that is about "
+             "to be removed. 'none' keeps the older behaviour. Fixed, random and "
+             "progress-conditioned timing fall back to 'none': their change is "
+             "not guaranteed to fire for every controller, so an oracle that "
+             "planned for it would not be a ceiling. --oracle greedy is never "
+             "clairvoyant.",
     )
     parser.add_argument(
         "--flat_target", choices=["nearest", "first"], default="nearest",
@@ -1315,19 +1483,24 @@ def main() -> None:
         "change_step_mode": args.goal_change_mode,
         "fixed_change_step": args.goal_change_step,
         "change_step_range": tuple(args.goal_change_range),
+        "anchor_fraction": args.anchor_fraction,
+        "anchor_window": tuple(args.anchor_window),
         "severity": args.change_severity,
         "decoy_duration": args.decoy_duration,
     }
 
     results = {
         "flat_rl": {"successes": 0, "steps": [], "items": [], "rewards": [],
-                    "change_fired": [], "skip_reason": []}
+                    "change_fired": [], "skip_reason": [],
+                    "scheduled_change_step": [], "anchor_distance": []}
     }
     if args.include_bfs:
         results[ORACLE_KEY] = {
             "successes": 0, "steps": [], "items": [], "rewards": [],
-            "steps_after_change": [], "stalled": [],
+            "steps_after_change": [], "stalled": [], "pre_change_waits": [],
+            "clairvoyant": [],
             "change_fired": [], "skip_reason": [],
+            "scheduled_change_step": [], "anchor_distance": [],
         }
         # ``oracle_bfs`` is the historical name and is still what
         # run_scientific_benchmark_sweep.py / plot_scientific_benchmark.py read,
@@ -1336,18 +1509,23 @@ def main() -> None:
 
     for name in strategies:
         results[name] = {"successes": 0, "steps": [], "items": [], "switches": [], "natural": [], "wasted": [], "chatter": [], "rewards": [],
-                         "change_fired": [], "skip_reason": []}
+                         "change_fired": [], "skip_reason": [],
+                         "scheduled_change_step": [], "anchor_distance": []}
 
     # Per-strategy episode diagnostics (detection / decision timing) and the
     # step-level detector scores used for the ROC/PR curves.
     episode_diagnostics: Dict[str, List[dict]] = {name: [] for name in strategies}
     roc_step_records: List[dict] = []
 
-    timing_label = (
-        f"Step={args.goal_change_step}" if args.goal_change_mode == "fixed"
-        else f"Random [{args.goal_change_range[0]}-{args.goal_change_range[1]}]" if args.goal_change_mode == "random"
-        else "Progress-Conditioned"
-    )
+    timing_label = {
+        "fixed": f"Step={args.goal_change_step}",
+        "random": f"Random [{args.goal_change_range[0]}-{args.goal_change_range[1]}]",
+        "anchored": f"Anchored (fraction {args.anchor_fraction:g} of d0)",
+        "anchored_random": (
+            f"Anchored random [{args.anchor_window[0]:g}-{args.anchor_window[1]:g}] of d0"
+        ),
+        "progress_conditioned": "Progress-Conditioned",
+    }[args.goal_change_mode]
     oracle_label = (
         "Oracle (exact)" if args.oracle == "exact" else "Oracle (greedy nearest)"
     )
@@ -1377,8 +1555,12 @@ def main() -> None:
                 goal_change_config=goal_change_config,
                 seed=ep_seed,
             )
-            b_succ, b_steps, b_items, b_rew, b_after, b_stalled = run_bfs_oracle_episode(
-                env, args.max_steps, mode=args.oracle
+            (
+                b_succ, b_steps, b_items, b_rew, b_after, b_stalled,
+                b_waits, b_clair,
+            ) = run_bfs_oracle_episode(
+                env, args.max_steps, mode=args.oracle,
+                clairvoyance=args.oracle_clairvoyance,
             )
             results[ORACLE_KEY]["successes"] += int(b_succ)
             results[ORACLE_KEY]["steps"].append(b_steps)
@@ -1386,9 +1568,9 @@ def main() -> None:
             results[ORACLE_KEY]["rewards"].append(b_rew)
             results[ORACLE_KEY]["steps_after_change"].append(b_after)
             results[ORACLE_KEY]["stalled"].append(b_stalled)
-            b_exp = _exposure(env)
-            results[ORACLE_KEY]["change_fired"].append(b_exp["change_fired"])
-            results[ORACLE_KEY]["skip_reason"].append(b_exp["skip_reason"])
+            results[ORACLE_KEY]["pre_change_waits"].append(b_waits)
+            results[ORACLE_KEY]["clairvoyant"].append(bool(b_clair))
+            _record_exposure(results[ORACLE_KEY], env)
 
         # 1. Evaluate Flat RL on this seed
         env = MultiItemEnv(
@@ -1407,9 +1589,7 @@ def main() -> None:
         results["flat_rl"]["steps"].append(f_steps)
         results["flat_rl"]["items"].append(f_items)
         results["flat_rl"]["rewards"].append(f_rew)
-        f_exp = _exposure(env)
-        results["flat_rl"]["change_fired"].append(f_exp["change_fired"])
-        results["flat_rl"]["skip_reason"].append(f_exp["skip_reason"])
+        _record_exposure(results["flat_rl"], env)
 
         # 2. Evaluate all HRL strategies on the EXACT SAME seed
         for strat_name, strat_obj in strategies.items():
@@ -1445,9 +1625,7 @@ def main() -> None:
             results[strat_name]["wasted"].append(outcome["wasted_steps"])
             results[strat_name]["chatter"].append(outcome["chatter"])
             results[strat_name]["rewards"].append(outcome["reward"])
-            h_exp = _exposure(env)
-            results[strat_name]["change_fired"].append(h_exp["change_fired"])
-            results[strat_name]["skip_reason"].append(h_exp["skip_reason"])
+            _record_exposure(results[strat_name], env)
             episode_diagnostics[strat_name].append({
                 "episode": ep,
                 "change_step": outcome["change_step"],
@@ -1479,7 +1657,19 @@ def main() -> None:
         b_stats["oracle_stalled_steps_total"] = int(
             sum(results[ORACLE_KEY]["stalled"])
         )
+        b_stats["pre_change_waits_total"] = int(
+            sum(results[ORACLE_KEY]["pre_change_waits"])
+        )
         b_stats["oracle_mode"] = args.oracle
+        b_stats["oracle_clairvoyance"] = args.oracle_clairvoyance
+        # Whether any schedule was actually available; progress-conditioned
+        # timing has none, so a 'schedule' request silently degrades there. An
+        # episode whose severity found no valid replacement has no intervention
+        # to know about either, which is why this is not an all-or-nothing flag.
+        b_stats["oracle_clairvoyant"] = any(results[ORACLE_KEY]["clairvoyant"])
+        b_stats["oracle_clairvoyant_episodes"] = int(
+            sum(results[ORACLE_KEY]["clairvoyant"])
+        )
         computed_stats[ORACLE_KEY] = b_stats
         computed_stats[ORACLE_ALIAS_KEY] = b_stats
 
@@ -1614,9 +1804,16 @@ def main() -> None:
         print(format_row(
             main_columns, _main_row(oracle_label, computed_stats[ORACLE_KEY])
         ))
+        o_stats = computed_stats[ORACLE_KEY]
         print(
             "  Oracle no-op steps forced by an unlabellable state: "
-            f"{computed_stats[ORACLE_KEY]['oracle_stalled_steps_total']}"
+            f"{o_stats['oracle_stalled_steps_total']}"
+        )
+        print(
+            f"  Oracle clairvoyance: {o_stats['oracle_clairvoyance']} "
+            f"(schedule available in {o_stats['oracle_clairvoyant_episodes']}/"
+            f"{args.num_episodes} episodes); pre_change_waits_total: "
+            f"{o_stats['pre_change_waits_total']}"
         )
         print("-" * len(header))
 
@@ -1807,7 +2004,8 @@ def main() -> None:
         if agent_key == ORACLE_ALIAS_KEY or agent_key not in computed_stats:
             continue
         computed_stats[agent_key]["exposure"] = _exposure_summary(
-            series["change_fired"], series["skip_reason"]
+            series["change_fired"], series["skip_reason"],
+            series.get("scheduled_change_step"), series.get("anchor_distance"),
         )
     skip_reasons_seen = sorted({
         r for series in results.values() for f, r in zip(series["change_fired"], series["skip_reason"]) if not f
@@ -1830,6 +2028,19 @@ def main() -> None:
         ] + [exp["skipped"].get(reason or "not_triggered", 0) for reason in skip_reasons_seen]))
     if not skip_reasons_seen:
         print("  (the change fired in every episode for every controller)")
+    ref_exposure = computed_stats[
+        ORACLE_KEY if args.include_bfs else "flat_rl"
+    ]["exposure"]
+    if ref_exposure.get("scheduled_change_step_mean") is not None:
+        print(
+            "  Scheduled change step (mean): "
+            f"{ref_exposure['scheduled_change_step_mean']:.2f}"
+            + (
+                f"; anchor distance d0 (mean): "
+                f"{ref_exposure['anchor_distance_mean']:.2f}"
+                if ref_exposure.get("anchor_distance_mean") is not None else ""
+            )
+        )
 
     if args.include_bfs:
         print(
@@ -1876,10 +2087,26 @@ def main() -> None:
         "goal_change_mode": args.goal_change_mode,
         "goal_change_step": args.goal_change_step,
         "goal_change_range": args.goal_change_range,
+        "anchor_fraction": args.anchor_fraction,
+        "anchor_window": list(args.anchor_window),
         "timing_label": timing_label,
         "include_bfs": args.include_bfs,
         "oracle_mode": args.oracle,
         "oracle_label": oracle_label,
+        "oracle_clairvoyance": args.oracle_clairvoyance,
+        "oracle_clairvoyance_definition": (
+            "'schedule' plans the ceiling controller over the rewarded order the "
+            "episode ends with, which anchored timing with "
+            "selection_reference=initial_agent fixes at reset and guarantees to "
+            "deliver; the replacement is not rewarded before the scheduled step, "
+            "so the plan is the release-constrained optimum and any waits it "
+            "contains are counted in pre_change_waits. 'none' plans over the "
+            "current rewarded order at every step. Fixed, random and "
+            "progress-conditioned timing run as 'none': their change can be "
+            "skipped for a controller that collected the planned item first, so "
+            "an oracle told about it would not be a ceiling. --oracle greedy is "
+            "never clairvoyant"
+        ),
         "flat_target": args.flat_target,
         "flat_label": flat_label,
         "regret_definition": (
@@ -1980,9 +2207,13 @@ def main() -> None:
             "rewards": results[ORACLE_KEY]["rewards"],
             "steps_after_change": results[ORACLE_KEY]["steps_after_change"],
             "stalled_steps": results[ORACLE_KEY]["stalled"],
+            "pre_change_waits": results[ORACLE_KEY]["pre_change_waits"],
+            "clairvoyant": results[ORACLE_KEY]["clairvoyant"],
             "change_fired": results[ORACLE_KEY]["change_fired"],
             "skip_reason": results[ORACLE_KEY]["skip_reason"],
+            "scheduled_change_step": results[ORACLE_KEY]["scheduled_change_step"],
             "oracle_mode": args.oracle,
+            "oracle_clairvoyance": args.oracle_clairvoyance,
             **({"regret": results[ORACLE_KEY]["regret"]} if "regret" in results[ORACLE_KEY] else {}),
         }
         summary_data["raw_series"][ORACLE_KEY] = oracle_series
