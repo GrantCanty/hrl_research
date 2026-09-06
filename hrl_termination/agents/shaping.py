@@ -267,6 +267,81 @@ def get_room_for_pos(pos: Tuple[int, int], grid_size: int = 13) -> Optional[str]
     return None  # On a wall or doorway
 
 
+def _cell_bfs_avoiding(
+    start: Tuple[int, int],
+    goal: Tuple[int, int],
+    walkable: np.ndarray,
+    blocked: set,
+) -> int:
+    """Grid-cell BFS that treats ``blocked`` cells (keys on the floor) as walls.
+
+    Returns 9999 when the goal cannot be reached without crossing a key.
+    """
+    if start == goal:
+        return 0
+    if goal in blocked:
+        return 9999
+    width, height = walkable.shape
+    queue = deque([(start, 0)])
+    visited = {start}
+    while queue:
+        (x, y), distance = queue.popleft()
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nxt = (x + dx, y + dy)
+            if (
+                0 <= nxt[0] < width and 0 <= nxt[1] < height
+                and nxt not in visited and walkable[nxt] and nxt not in blocked
+            ):
+                if nxt == goal:
+                    return distance + 1
+                visited.add(nxt)
+                queue.append((nxt, distance + 1))
+    return 9999
+
+
+_WAYPOINT_ORACLES: Dict[str, "ActionDistanceOracle"] = {}
+
+
+def select_correct_door(
+    state: Dict,
+    agent_pos: Tuple[int, int],
+    key_pos: Tuple[int, int],
+    candidate_doors: List[Tuple[int, int]],
+    target_goal: str,
+) -> Optional[Tuple[int, int]]:
+    """Pick the doorway that actually lies on the shortest open route to the key.
+
+    Keys on the floor block movement, so a doorway whose approach cell holds a
+    key is a dead end even when it is the nearest by Manhattan distance.  Each
+    door is scored as the cell distance from the agent to the door, avoiding
+    keys, plus the primitive-action distance from the door to the target key
+    with keys as obstacles (the same planner that produces the shaping
+    reward), taking the best heading at the door.  Doors with an unreachable
+    leg are skipped; ``None`` means no door leads to the key.
+    """
+    walkable = state["walkable"]
+    key_cells = state.get("key_cells", state["key_positions"])
+    blocked = {tuple(pos) for pos in key_cells.values()}
+    oracle = _WAYPOINT_ORACLES.setdefault(target_goal, ActionDistanceOracle(target_goal))
+    table = oracle._distances if oracle._ensure_distances(state) else {}
+
+    best: Optional[Tuple[int, int]] = None
+    best_score: Optional[int] = None
+    for door in candidate_doors:
+        door = tuple(door)
+        to_door = _cell_bfs_avoiding(tuple(agent_pos), door, walkable, blocked)
+        if to_door >= 9999:
+            continue
+        legs = [table.get((door[0], door[1], heading)) for heading in range(4)]
+        legs = [leg for leg in legs if leg is not None]
+        if not legs:
+            continue
+        score = to_door + min(legs)
+        if best_score is None or score < best_score:
+            best, best_score = door, score
+    return best
+
+
 def compute_navigation_features(
     state: Dict,
     target_goal: str,
@@ -322,10 +397,10 @@ def compute_navigation_features(
             candidate_doors = get_room_door_map(grid_size).get(
                 agent_room, get_four_room_doors(grid_size)
             )
-            waypoint = min(
-                candidate_doors,
-                key=lambda door: _manhattan(agent_pos, door) + _manhattan(door, key_pos),
-            )
+            # Blocked-aware: a key in front of the nearer door must not win.
+            waypoint = select_correct_door(
+                state, agent_pos, key_pos, candidate_doors, target_goal
+            ) or key_pos
         return np.asarray([
             (waypoint[0] - agent_pos[0]) / normalizer,
             (waypoint[1] - agent_pos[1]) / normalizer,
@@ -352,10 +427,10 @@ def compute_navigation_features(
             candidate_doors = get_room_door_map(grid_size).get(
                 agent_room, get_four_room_doors(grid_size)
             )
-            waypoint = min(
-                candidate_doors,
-                key=lambda door: _manhattan(agent_pos, door) + _manhattan(door, key_pos),
-            )
+            # Blocked-aware: a key in front of the nearer door must not win.
+            waypoint = select_correct_door(
+                state, agent_pos, key_pos, candidate_doors, target_goal
+            ) or key_pos
         return np.asarray([
             _manhattan(agent_pos, waypoint) / max(1, 2 * (grid_size - 1))
         ], dtype=np.float32)
