@@ -792,7 +792,7 @@ TIMING_CONFIGS = {
     "fixed_early": ("fixed", 15, (10, 60)),
     "fixed_mid": ("fixed", 25, (10, 60)),
     "fixed_late": ("fixed", 35, (10, 60)),
-    "random": ("random", 35, (10, 60)),
+    "random": ("random", 35, (10, 35)),
     "progress_conditioned": ("progress_conditioned", 35, (10, 60)),
 }
 
