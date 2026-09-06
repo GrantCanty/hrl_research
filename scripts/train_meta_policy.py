@@ -18,7 +18,11 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
+from hrl_termination.agents.goal_conditioned_dqn import (
+    GoalConditionedDQN,
+    checkpoint_goal_colors,
+)
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.envs.multi_item_env import MultiItemEnv
 from hrl_termination.options.meta_policy import SMDPMetaPolicyDQN
 from hrl_termination.options.rl_navigate_to import RLNavigateToOption
@@ -30,6 +34,7 @@ def evaluate_meta_policy(
     grid_size: int,
     layout: str,
     num_keys: int,
+    key_placement: str,
     order_length: int,
     max_steps: int,
     num_eval_episodes: int = 50,
@@ -46,6 +51,7 @@ def evaluate_meta_policy(
             grid_size=grid_size,
             layout=layout,
             num_keys=num_keys,
+            key_placement=key_placement,
             order_length=order_length,
             max_steps=max_steps,
             seed=seed,
@@ -71,7 +77,7 @@ def evaluate_meta_policy(
                 if active_option.termination(state) >= 1.0:
                     break
 
-        if len(state.get("unfulfilled_order", [])) == 0:
+        if len(state.get("true_unfulfilled_order", state.get("unfulfilled_order", []))) == 0:
             successes += 1
         total_steps_list.append(ep_steps)
         items_collected_list.append(len(state.get("collected_items", [])))
@@ -100,7 +106,16 @@ def main() -> None:
     parser.add_argument("--episodes", type=int, default=3000)
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument(
+        "--num_keys", type=int, default=None,
+        help="Defaults to the primitive DQN checkpoint's own palette size; "
+             "passing a value that disagrees with it is an error.",
+    )
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--order_length", type=int, default=3)
     parser.add_argument("--max_steps", type=int, default=250)
     parser.add_argument("--lr", type=float, default=3e-4)
@@ -131,7 +146,8 @@ def main() -> None:
     primitive_agent.eval_mode = True
 
     # Build options dictionary
-    goal_colors = ["red", "blue", "green", "yellow"][:args.num_keys]
+    goal_colors = checkpoint_goal_colors(primitive_agent, args.num_keys)
+    num_keys = len(goal_colors)
     options_dict = {
         color: RLNavigateToOption(color, primitive_agent)
         for color in goal_colors
@@ -165,7 +181,8 @@ def main() -> None:
         env = MultiItemEnv(
             grid_size=args.grid_size,
             layout=args.layout,
-            num_keys=args.num_keys,
+            num_keys=num_keys,
+            key_placement=args.key_placement,
             order_length=args.order_length,
             max_steps=args.max_steps,
             seed=args.seed + episode,
@@ -230,7 +247,8 @@ def main() -> None:
                 options_dict=options_dict,
                 grid_size=args.grid_size,
                 layout=args.layout,
-                num_keys=args.num_keys,
+                num_keys=num_keys,
+                key_placement=args.key_placement,
                 order_length=args.order_length,
                 max_steps=args.max_steps,
                 num_eval_episodes=50,

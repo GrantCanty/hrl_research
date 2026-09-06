@@ -41,6 +41,7 @@ class FlatExperimentRunner:
             raise FileNotFoundError(f"Flat DQN checkpoint not found: {checkpoint}")
         self.checkpoint_path = checkpoint
         self.agent = GoalConditionedDQN.load(checkpoint)
+        self.agent.set_tie_breaking(config.tie_margin, seed=config.seed)
         if self.agent.grid_size != config.grid_size or len(self.agent.goal_names) != config.num_keys:
             raise ValueError("Flat DQN checkpoint grid_size/num_keys does not match the experiment config.")
         self.logger = EpisodeLogger(output_dir=config.output_dir)
@@ -85,6 +86,7 @@ class FlatExperimentRunner:
             num_keys=config.num_keys,
             key_positions=config.key_positions,
             layout=config.layout,
+            key_placement=config.key_placement,
             max_steps=config.max_steps,
             goal_change_config=self._goal_change_config,
             seed=episode_seed,

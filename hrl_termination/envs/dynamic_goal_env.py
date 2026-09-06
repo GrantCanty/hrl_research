@@ -31,8 +31,16 @@ from hrl_termination.envs.goal_change_generator import (
 )
 
 
-# Colour palette for keys — matches MiniGrid's built-in colour names
-GOAL_COLORS = ["red", "blue", "green", "yellow"]
+# Colour palette for keys — matches MiniGrid's built-in colour names.
+# Six colours leave several unused ones outside any three-item order, which is
+# what makes a "compatible" replacement (an unused key already close to the
+# running path) available in most episodes.
+GOAL_COLORS = ["red", "blue", "green", "yellow", "purple", "grey"]
+
+KEY_PLACEMENTS = ("uniform", "rooms")
+
+# Uniform draws that would cut the grid in two are rejected and redrawn.
+UNIFORM_PLACEMENT_ATTEMPTS = 200
 
 
 class DynamicGoalEnv(MiniGridEnv):
@@ -43,6 +51,17 @@ class DynamicGoalEnv(MiniGridEnv):
     navigate to and pick up the key matching the *current* goal. The goal
     can change mid-episode via the GoalChangeGenerator.
 
+    Announced vs. rewarded objective
+    --------------------------------
+    ``current_goal`` is what the environment *announces*: it drives the
+    observation, the mission string, the mismatch detectors and the
+    termination strategies. ``true_goal`` is the objective the environment
+    actually *rewards*. Conflicting and compatible changes move both. A decoy
+    is a false announcement: it moves ``current_goal`` only, so picking up the
+    announced decoy key earns the ordinary wrong-key penalty and does not end
+    the episode, while picking up ``true_goal`` is rewarded throughout. On the
+    decoy's revert the two coincide again.
+
     Parameters
     ----------
     grid_size : int
@@ -50,12 +69,18 @@ class DynamicGoalEnv(MiniGridEnv):
         layout requires at least 9 cells per side.
     layout : str
         ``"open"`` for the original empty room or ``"four_rooms"`` for four
-        rooms joined by narrow doorways. With random key placement, the latter
-        places one key in each room (up to four keys).
+        rooms joined by narrow doorways.
     num_keys : int
-        Number of coloured keys to place (default 4, max 4).
+        Number of coloured keys to place (default 6, max ``len(GOAL_COLORS)``).
     key_positions : list of (int, int) or "random"
         Fixed positions for each key, or "random" for randomised placement.
+    key_placement : str
+        How random placement spreads the keys. ``"uniform"`` (default) draws a
+        uniformly random free interior cell for each key, so several keys can
+        share a room and keys land on the routes between other keys.
+        ``"rooms"`` reproduces the older one-key-per-room layout and therefore
+        supports at most one key per room under ``four_rooms``; the ``open``
+        layout has no rooms, so it always places uniformly.
     max_steps : int
         Maximum steps before the episode times out.
     goal_change_config : dict
@@ -69,9 +94,10 @@ class DynamicGoalEnv(MiniGridEnv):
     def __init__(
         self,
         grid_size: int = 8,
-        num_keys: int = 4,
+        num_keys: int = 6,
         key_positions: Any = "random",
         layout: str = "four_rooms",
+        key_placement: str = "uniform",
         max_steps: int = 100,
         goal_change_config: Optional[dict] = None,
         render_mode: Optional[str] = None,
@@ -88,7 +114,12 @@ class DynamicGoalEnv(MiniGridEnv):
             raise ValueError("layout must be 'open' or 'four_rooms'")
         if layout == "four_rooms" and grid_size < 9:
             raise ValueError("four_rooms layout requires grid_size >= 9")
+        if key_placement not in KEY_PLACEMENTS:
+            raise ValueError(
+                f"key_placement must be one of {KEY_PLACEMENTS}, got {key_placement!r}"
+            )
         self.layout = layout
+        self.key_placement = key_placement
         self.goal_colors = GOAL_COLORS[:num_keys]
         self._goal_change_config = goal_change_config or {}
         self._seed = seed
@@ -97,7 +128,11 @@ class DynamicGoalEnv(MiniGridEnv):
         self.key_positions: Dict[str, Tuple[int, int]] = {}
         self.goal_rooms: Dict[str, Optional[str]] = {}
         self.room_bounds: Dict[str, Tuple[int, int, int, int]] = {}
-        self.current_goal: str = ""
+        # Free cells joining two rooms. A key occupies its cell, so a key
+        # dropped in a one-cell doorway would seal a room off entirely.
+        self.doorway_cells: set[Tuple[int, int]] = set()
+        self._announced_goal: str = ""
+        self.true_goal: str = ""
         self.goal_changed_this_step: bool = False
         self.goal_change_event: Optional[GoalChangeEvent] = None
         self.goal_change_history: List[GoalChangeEvent] = []
@@ -128,6 +163,27 @@ class DynamicGoalEnv(MiniGridEnv):
         )
 
     # ------------------------------------------------------------------
+    # Announced vs. rewarded objective
+    # ------------------------------------------------------------------
+
+    @property
+    def current_goal(self) -> str:
+        """The announced objective: what observations and strategies see."""
+        return self._announced_goal
+
+    @current_goal.setter
+    def current_goal(self, value: str) -> None:
+        """Set the objective outright.
+
+        Assigning ``current_goal`` moves the rewarded objective as well, so
+        callers that retarget the environment directly (navigation training and
+        evaluation) keep working. Only a decoy announcement writes
+        ``_announced_goal`` on its own, leaving ``true_goal`` untouched.
+        """
+        self._announced_goal = value
+        self.true_goal = value
+
+    # ------------------------------------------------------------------
     # Grid generation
     # ------------------------------------------------------------------
 
@@ -147,11 +203,25 @@ class DynamicGoalEnv(MiniGridEnv):
         self.key_positions = {}
         self.goal_rooms = {}
         if self._key_positions_config == "random":
-            for index, color in enumerate(self.goal_colors):
-                room = self._room_names()[index] if self.layout == "four_rooms" else None
-                pos = self._place_key(color, room)
-                self.key_positions[color] = pos
-                self.goal_rooms[color] = room
+            if self.key_placement == "rooms" and self.layout == "four_rooms":
+                rooms = self._room_names()
+                if self.num_keys > len(rooms):
+                    raise ValueError(
+                        f"key_placement='rooms' places one key per room, so it "
+                        f"supports at most {len(rooms)} keys under the four_rooms "
+                        f"layout; got num_keys={self.num_keys}. Use "
+                        "key_placement='uniform'."
+                    )
+                for index, color in enumerate(self.goal_colors):
+                    room = rooms[index]
+                    pos = self._place_key(color, room)
+                    self.key_positions[color] = pos
+                    self.goal_rooms[color] = room
+            else:
+                for color, pos in self._draw_uniform_key_cells().items():
+                    self.put_obj(Key(color), *pos)
+                    self.key_positions[color] = pos
+                    self.goal_rooms[color] = self.room_for_position(pos)
         else:
             # Fixed positions
             for color, pos in zip(self.goal_colors, self._key_positions_config):
@@ -198,6 +268,7 @@ class DynamicGoalEnv(MiniGridEnv):
                 max_steps=self.max_steps,
                 initial_agent_pos=tuple(self.agent_pos),
                 walkable=self.get_grid_state()["walkable"],
+                initial_agent_dir=int(self.agent_dir),
             )
         else:
             self._goal_generator = None
@@ -212,9 +283,18 @@ class DynamicGoalEnv(MiniGridEnv):
         # Build extended observation
         obs = self._make_obs(obs)
         info["current_goal"] = self.current_goal
+        info["announced_goal"] = self.current_goal
+        info["true_goal"] = self.true_goal
         info["key_positions"] = dict(self.key_positions)
         info["goal_rooms"] = dict(self.goal_rooms)
+        info.update(self.goal_change_schedule())
         return obs, info
+
+    def goal_change_schedule(self) -> dict:
+        """This episode's change schedule, as far as it is fixed at reset."""
+        if self._goal_generator is None:
+            return {"scheduled_change_step": None}
+        return self._goal_generator.schedule_info()
 
     # ------------------------------------------------------------------
     # Step
@@ -235,7 +315,7 @@ class DynamicGoalEnv(MiniGridEnv):
         # so the generator is not consulted once the goal has been reached.
         goal_reached = (
             self.carrying is not None
-            and getattr(self.carrying, "color", None) == self.current_goal
+            and getattr(self.carrying, "color", None) == self.true_goal
         )
 
         if self._goal_generator is not None and not terminated and not goal_reached:
@@ -245,19 +325,24 @@ class DynamicGoalEnv(MiniGridEnv):
                 current_goal=self.current_goal,
             )
             if event is not None:
-                self.current_goal = event.new_goal
+                if event.announced_only:
+                    # Decoy: only the announcement moves.
+                    self._announced_goal = event.new_goal
+                else:
+                    self.current_goal = event.new_goal
                 self.goal_changed_this_step = True
                 self.goal_change_event = event
                 self.goal_change_history.append(event)
                 self.mission = f"pick up the {self.current_goal} key"
             self.goal_change_skip_reason = self._goal_generator.last_skip_reason
 
-        # Reward: +1 only when agent picks up the key matching current goal.
-        # MiniGrid's default step() handles pick_up action and sets
-        # self.carrying. We override the reward logic.
+        # Reward: +1 only when the agent carries the key matching the *true*
+        # goal.  MiniGrid's default step() handles pick_up and sets
+        # self.carrying; we override the reward logic.  A decoy only changes
+        # the announcement, so the announced decoy key counts as a wrong key.
         reward = 0.0
         if self.carrying is not None:
-            if hasattr(self.carrying, "color") and self.carrying.color == self.current_goal:
+            if hasattr(self.carrying, "color") and self.carrying.color == self.true_goal:
                 reward = 1.0
                 terminated = True
             else:
@@ -267,6 +352,8 @@ class DynamicGoalEnv(MiniGridEnv):
         # Build extended observation
         obs = self._make_obs(obs)
         info["current_goal"] = self.current_goal
+        info["announced_goal"] = self.current_goal
+        info["true_goal"] = self.true_goal
         info["goal_changed"] = self.goal_changed_this_step
         info["goal_change_event"] = self.goal_change_event
         # Reason the most recent trigger attempt produced no change (e.g.
@@ -318,6 +405,12 @@ class DynamicGoalEnv(MiniGridEnv):
             if x not in {left_door_x, right_door_x}:
                 self.put_obj(Wall(), x, mid_y)
 
+        self.doorway_cells = {
+            (mid_x, upper_door_y),
+            (mid_x, lower_door_y),
+            (left_door_x, mid_y),
+            (right_door_x, mid_y),
+        }
         self.room_bounds = {
             "top_left": (1, mid_x - 1, 1, mid_y - 1),
             "top_right": (mid_x + 1, width - 2, 1, mid_y - 1),
@@ -328,21 +421,87 @@ class DynamicGoalEnv(MiniGridEnv):
     def _room_names(self) -> List[str]:
         return ["top_left", "top_right", "bottom_left", "bottom_right"]
 
-    def _place_key(self, color: str, room: Optional[str]) -> Tuple[int, int]:
-        """Place a key in a designated room, never on the agent's cell."""
-        if room is None:
-            candidates = [
-                (x, y) for x in range(1, self.grid.width - 1)
-                for y in range(1, self.grid.height - 1)
-                if self.grid.get(x, y) is None and (x, y) != tuple(self.agent_pos)
+    def _free_interior_cells(self) -> List[Tuple[int, int]]:
+        """Every unoccupied interior cell, in a fixed order."""
+        return [
+            (x, y) for x in range(1, self.grid.width - 1)
+            for y in range(1, self.grid.height - 1)
+            if self.grid.get(x, y) is None
+        ]
+
+    def _draw_uniform_key_cells(self) -> Dict[str, Tuple[int, int]]:
+        """Draw one uniformly random cell per colour, keeping the grid open.
+
+        Keys block movement, so a draw is rejected and repeated when it would
+        cut the grid: a key in a doorway, or beside one, can seal a room, and a
+        cluster of keys can fence off a corner. Only draws that leave every
+        free cell reachable from the agent and every key approachable are used.
+        """
+        candidates = [
+            cell for cell in self._free_interior_cells()
+            if cell != tuple(self.agent_pos) and cell not in self.doorway_cells
+        ]
+        if len(candidates) < self.num_keys:
+            raise RuntimeError(
+                f"Only {len(candidates)} free cells for {self.num_keys} keys"
+            )
+        for _ in range(UNIFORM_PLACEMENT_ATTEMPTS):
+            pool = list(candidates)
+            chosen = [
+                pool.pop(self._rand_int(0, len(pool))) for _ in range(self.num_keys)
             ]
-        else:
-            min_x, max_x, min_y, max_y = self.room_bounds[room]
-            candidates = [
-                (x, y) for x in range(min_x, max_x + 1)
-                for y in range(min_y, max_y + 1)
-                if self.grid.get(x, y) is None and (x, y) != tuple(self.agent_pos)
-            ]
+            if self._placement_keeps_grid_open(set(chosen)):
+                return dict(zip(self.goal_colors, chosen))
+        raise RuntimeError(
+            f"No key placement in {UNIFORM_PLACEMENT_ATTEMPTS} draws left the "
+            "grid fully connected; the layout is too cramped for this many keys."
+        )
+
+    def _placement_keeps_grid_open(self, key_cells: set) -> bool:
+        """True when no key cuts the grid off from itself.
+
+        Keys are impassable, so the test is on the graph they leave behind:
+        every remaining free cell must be reachable from the agent, and every
+        key must have at least one reachable neighbour to be picked up from.
+        """
+        free = set(self._free_interior_cells())
+        walkable = free - key_cells
+        start = tuple(int(v) for v in self.agent_pos)
+        if start not in walkable:
+            return False
+        seen = {start}
+        queue = [start]
+        while queue:
+            x, y = queue.pop()
+            for neighbour in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if neighbour in walkable and neighbour not in seen:
+                    seen.add(neighbour)
+                    queue.append(neighbour)
+        if seen != walkable:
+            return False
+        return all(
+            any(
+                neighbour in seen
+                for neighbour in (
+                    (x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)
+                )
+            )
+            for x, y in key_cells
+        )
+
+    def _place_key(self, color: str, room: str) -> Tuple[int, int]:
+        """Place a key uniformly over the free cells of one room.
+
+        This is the ``key_placement="rooms"`` path and is deliberately left as
+        it was, so a given seed still yields the layout it did before uniform
+        placement existed.
+        """
+        min_x, max_x, min_y, max_y = self.room_bounds[room]
+        candidates = [
+            (x, y) for x in range(min_x, max_x + 1)
+            for y in range(min_y, max_y + 1)
+            if self.grid.get(x, y) is None and (x, y) != tuple(self.agent_pos)
+        ]
         if not candidates:
             raise RuntimeError(f"No free cell available for {color} key in {room}")
         pos = candidates[self._rand_int(0, len(candidates))]
@@ -386,7 +545,11 @@ class DynamicGoalEnv(MiniGridEnv):
             "goal_rooms": dict(self.goal_rooms),
             "agent_room": self.room_for_position(tuple(self.agent_pos)),
             "layout": self.layout,
+            # ``current_goal`` stays the announced goal so options, detectors
+            # and termination strategies keep their existing contract.
             "current_goal": self.current_goal,
+            "announced_goal": self.current_goal,
+            "true_goal": self.true_goal,
             "carrying": self.carrying.color if self.carrying is not None else None,
             "width": w,
             "height": h,

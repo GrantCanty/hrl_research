@@ -5,11 +5,15 @@ Scientific Multi-Item HRL Benchmark Sweep Runner.
 Orchestrates comprehensive multi-seed, multi-timing, multi-severity benchmarks:
 1. Sweeps across severities: 'conflicting', 'compatible', 'decoy'
 2. Sweeps across timing regimes:
-   - Fixed early (tau=15)
-   - Fixed mid (tau=35)
-   - Fixed late (tau=55)
-   - Random interval [10, 60]
-   - Progress-conditioned (triggers on item 1 pickup)
+   - Anchored early / mid / late (fires at 0.25 / 0.5 / 0.75 of the action
+     distance from the reset pose to the item the change removes)
+   - Anchored random (that fraction drawn per seed from [0.25, 0.75])
+   - Progress-conditioned (fires on the agent's own progress)
+   The legacy fixed_early/fixed_mid/fixed_late/random regimes remain selectable
+   by name via --timing_modes but are no longer run by default: under matched
+   planning the replaced item is the one nearest the start, so a global fixed
+   step arrives after the faster controllers have already collected it and the
+   intervention is skipped for them.
 3. Evaluates paired episodes across multiple seed blocks.
 4. Computes paired statistical tests (Wilcoxon signed-rank & paired t-test) and 95% bootstrap CIs.
 5. Aggregates the detection (Student 1) vs decision (Student 2) false-positive
@@ -57,8 +61,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from plot_scientific_benchmark import plot_responsiveness_stability
 
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.logging.plotting import plot_pr_curves, plot_roc_curves
 from hrl_termination.logging.roc import (
+    AUPRC_DEFINITION,
+    aggregate_event_scores,
     compute_detector_curves,
     curves_to_dict,
     summarize_auc,
@@ -111,8 +118,6 @@ class ConditionSpec:
     severity: str
     timing_key: str
     mode: str
-    step: int
-    step_range: Tuple[int, int]
     dqn_checkpoint: str
     num_episodes: int
     seed: int
@@ -122,6 +127,12 @@ class ConditionSpec:
     mismatch_thresholds: Tuple[float, ...]
     single_thread: bool
     repo_root: str
+    key_placement: str = "uniform"
+    num_keys: Optional[int] = None
+    step: int = 35
+    step_range: Tuple[int, int] = (10, 60)
+    anchor_fraction: float = 0.5
+    anchor_window: Tuple[float, float] = (0.25, 0.75)
 
     @property
     def name(self) -> str:
@@ -129,9 +140,29 @@ class ConditionSpec:
 
     def cond_dir(self, out_root: Path) -> Path:
         root = self.variant.output_root(out_root)
+        if self.timing_key in LEGACY_TIMING_KEYS:
+            if self.mode == "fixed":
+                return root / f"{self.severity}_fixed_{self.step}"
+            return root / f"{self.severity}_{self.mode}"
+        return root / f"{self.severity}_{self.timing_key}"
+
+    def timing_args(self) -> List[str]:
+        """The mode-specific flags this condition passes to the benchmark."""
         if self.mode == "fixed":
-            return root / f"{self.severity}_fixed_{self.step}"
-        return root / f"{self.severity}_{self.mode}"
+            return ["--goal_change_step", str(self.step)]
+        if self.mode == "random":
+            return [
+                "--goal_change_range",
+                str(self.step_range[0]), str(self.step_range[1]),
+            ]
+        if self.mode == "anchored":
+            return ["--anchor_fraction", str(self.anchor_fraction)]
+        if self.mode == "anchored_random":
+            return [
+                "--anchor_window",
+                str(self.anchor_window[0]), str(self.anchor_window[1]),
+            ]
+        return []
 
 
 def load_variants(path: Optional[str]) -> List[Variant]:
@@ -187,15 +218,15 @@ def run_single_condition(spec: ConditionSpec, out_root: Path) -> Dict[str, Any]:
         "--device", spec.device,
         "--mismatch_type", *spec.mismatch_types,
         "--mismatch_thresholds", *[str(t) for t in spec.mismatch_thresholds],
+        "--key_placement", spec.key_placement,
     ]
+    if spec.num_keys is not None:
+        cmd.extend(["--num_keys", str(spec.num_keys)])
     if spec.include_bfs:
         cmd.append("--include_bfs")
     if spec.single_thread:
         cmd.append("--single_thread")
-    if spec.mode == "fixed":
-        cmd.extend(["--goal_change_step", str(spec.step)])
-    elif spec.mode == "random":
-        cmd.extend(["--goal_change_range", str(spec.step_range[0]), str(spec.step_range[1])])
+    cmd.extend(spec.timing_args())
 
     env = dict(os.environ)
     if spec.single_thread:
@@ -274,9 +305,16 @@ def extract_fp_summary(
     decision FP is a property of beta (per strategy).  Reporting them side by
     side is the point: a detector may fire on a benign change without the
     strategy acting on it, and a strategy may interrupt without M having fired.
+
+    The primary rates are keyed on option validity — a positive is a change
+    event that actually took the running option's target off the true objective
+    — and the older severity-name rates travel alongside under ``*_by_severity``
+    with the crosstab that shows how far the two disagree.
     """
     decision: Dict[str, Any] = {}
     detection: Dict[str, Any] = {}
+    detection_by_severity: Dict[str, Any] = {}
+    crosstab: Dict[str, Any] = {}
     for agent, stats in metrics.items():
         diag = stats.get("diagnostics")
         if not diag:
@@ -284,11 +322,19 @@ def extract_fp_summary(
         decision[agent] = {
             "decision_false_positive_rate": diag.get("decision_false_positive_rate"),
             "decision_true_positive_rate": diag.get("decision_true_positive_rate"),
+            "decision_false_positive_rate_by_severity": diag.get(
+                "decision_false_positive_rate_by_severity"
+            ),
+            "decision_true_positive_rate_by_severity": diag.get(
+                "decision_true_positive_rate_by_severity"
+            ),
             "decision_delay_mean": diag.get("decision_delay_mean"),
             "decision_delay_std": diag.get("decision_delay_std"),
             "mean_switches": stats.get("mean_switches"),
             "mean_natural_completions": stats.get("mean_natural_completions"),
             "mean_total_terminations": stats.get("mean_total_terminations"),
+            "num_invalidating_events": diag.get("num_invalidating_events"),
+            "num_non_invalidating_events": diag.get("num_non_invalidating_events"),
             "num_benign_episodes": diag.get("num_benign_episodes"),
             "num_conflicting_episodes": diag.get("num_conflicting_episodes"),
         }
@@ -297,13 +343,22 @@ def extract_fp_summary(
         # since under it the option keeps targeting the superseded objective.
         if agent == reference_strategy or (not detection and agent == "goal_reached"):
             detection = diag.get("detection", {})
+            detection_by_severity = diag.get("detection_by_severity", {})
+            crosstab = diag.get("severity_validity_crosstab", {})
     if not detection:
         for agent, stats in metrics.items():
             diag = stats.get("diagnostics") or {}
             if diag.get("detection"):
                 detection = diag["detection"]
+                detection_by_severity = diag.get("detection_by_severity", {})
+                crosstab = diag.get("severity_validity_crosstab", {})
                 break
-    return {"decision": decision, "detection": detection}
+    return {
+        "decision": decision,
+        "detection": detection,
+        "detection_by_severity": detection_by_severity,
+        "severity_validity_crosstab": crosstab,
+    }
 
 
 def load_step_records(path: Path) -> List[Dict[str, Any]]:
@@ -340,6 +395,9 @@ def normalize_auc(auc_summary: Dict[str, Any]) -> Dict[str, Any]:
         if not entry.get("num_positive") or not entry.get("num_negative"):
             item["auroc"] = None
             item["auprc"] = None
+            item["auroc_rank"] = None
+            item["average_precision"] = None
+            item["auroc_ci"] = None
         out[name] = item
     return out
 
@@ -355,14 +413,78 @@ def _condition_sections(severity: str, timing: str, payload: Dict[str, Any]) -> 
     if not decision and not detection and not auc:
         return lines
 
-    lines.append(f"### {severity} / {timing}")
+    exposure = payload.get("exposure") or {}
+    scheduled_means = [
+        e["scheduled_change_step_mean"] for e in exposure.values()
+        if e.get("scheduled_change_step_mean") is not None
+    ]
+    header = f"### {severity} / {timing}"
+    if scheduled_means:
+        header += f" — scheduled change step (mean) {np.mean(scheduled_means):.2f}"
+    anchor_means = [
+        e["anchor_distance_mean"] for e in exposure.values()
+        if e.get("anchor_distance_mean") is not None
+    ]
+    if anchor_means:
+        header += f", anchor distance d0 (mean) {np.mean(anchor_means):.2f}"
+    clairvoyance = payload.get("oracle_clairvoyance")
+    if clairvoyance:
+        header += f", oracle clairvoyance: {clairvoyance}"
+        if payload.get("oracle_clairvoyant") is False:
+            header += " (no schedule available; ran as none)"
+    lines.append(header)
     lines.append("")
+    if exposure:
+        reasons = sorted({r for e in exposure.values() for r in (e.get("skipped") or {})})
+        lines.append(
+            "Exposure: episodes in which the order change actually fired, per controller. "
+            "A skipped episode contains no change; `planned_item_already_collected` means "
+            "this controller collected the planned item before the trigger, `no_*_candidate` "
+            "means no unused item met the detour rule (identical for every controller)."
+        )
+        lines.append("")
+        lines.append("| Controller | Changed / total | " + " | ".join(reasons) + (" |" if reasons else ""))
+        lines.append("|---|---|" + "---|" * len(reasons))
+        for agent, e in exposure.items():
+            if agent == "oracle_bfs" and "oracle_exact" in exposure:
+                continue
+            row = f"| {agent} | {e.get('episodes_with_change', 0)} / {e.get('episodes', 0)} |"
+            row += "".join(f" {(e.get('skipped') or {}).get(r, 0)} |" for r in reasons)
+            lines.append(row)
+        lines.append("")
+        changed_only = payload.get("statistical_tests_changed_only") or {}
+        if changed_only:
+            lines.append(
+                "Paired tests restricted to episodes where both controllers experienced the change: "
+                + "; ".join(
+                    f"{k}: n={v.get('n_episodes')}, mean diff {v.get('mean_diff', 0):.2f}"
+                    + (f", Wilcoxon p={v['wilcoxon_signed_rank']['p_value']:.3f}" if v.get('wilcoxon_signed_rank') else "")
+                    for k, v in changed_only.items()
+                )
+            )
+            lines.append("")
+    crosstab = fp.get("severity_validity_crosstab") or {}
+    if crosstab:
+        lines.append(
+            "Severity name vs option validity (on the reference trajectory): "
+            f"{crosstab.get('conflicting_not_invalidating', 0)} of "
+            f"{crosstab.get('conflicting_invalidating', 0) + crosstab.get('conflicting_not_invalidating', 0)}"
+            " 'conflicting' events left the running option valid; "
+            f"{crosstab.get('compatible_invalidating', 0)} of "
+            f"{crosstab.get('compatible_invalidating', 0) + crosstab.get('compatible_not_invalidating', 0)}"
+            " 'compatible' events removed the pursued item; "
+            f"{crosstab.get('decoy_announced_invalidating', 0)} decoy "
+            "announcements hid the pursued item without changing what is "
+            "rewarded."
+        )
+        lines.append("")
     if decision:
         lines.append(
-            "| Strategy | Decision FP | Decision TP | Decision delay | "
-            "Switches/ep (beta) | Natural/ep | Total term/ep |"
+            "| Strategy | Decision FP | Decision TP | Decision FP (severity) | "
+            "Decision TP (severity) | Decision delay | Switches/ep (beta) | "
+            "Natural/ep | Total term/ep |"
         )
-        lines.append("|---|---|---|---|---|---|---|")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
         for name, d in decision.items():
             delay = (
                 f"{d['decision_delay_mean']:.2f} ± {d['decision_delay_std']:.2f}"
@@ -370,7 +492,9 @@ def _condition_sections(severity: str, timing: str, payload: Dict[str, Any]) -> 
             )
             lines.append(
                 f"| {name} | {_fmt(d.get('decision_false_positive_rate'))} | "
-                f"{_fmt(d.get('decision_true_positive_rate'))} | {delay} | "
+                f"{_fmt(d.get('decision_true_positive_rate'))} | "
+                f"{_fmt(d.get('decision_false_positive_rate_by_severity'))} | "
+                f"{_fmt(d.get('decision_true_positive_rate_by_severity'))} | {delay} | "
                 f"{_fmt(d.get('mean_switches'), '.2f')} | "
                 f"{_fmt(d.get('mean_natural_completions'), '.2f')} | "
                 f"{_fmt(d.get('mean_total_terminations'), '.2f')} |"
@@ -405,20 +529,25 @@ def _condition_sections(severity: str, timing: str, payload: Dict[str, Any]) -> 
         lines.append("")
 
     if detection:
+        detection_sev = fp.get("detection_by_severity") or {}
         lines.append(
-            "| Detector | tau | Detection FP | Detection TP | Detection delay |"
+            "| Detector | tau | Detection FP | Detection TP | "
+            "Detection FP (severity) | Detection TP (severity) | Detection delay |"
         )
-        lines.append("|---|---|---|---|---|")
+        lines.append("|---|---|---|---|---|---|---|")
         for det_name, per_tau in sorted(detection.items()):
             for tau_key, s in per_tau.items():
                 delay = (
                     f"{s['detection_delay_mean']:.2f} ± {s['detection_delay_std']:.2f}"
                     if s.get("detection_delay_mean") is not None else "n/a"
                 )
+                sev = (detection_sev.get(det_name) or {}).get(tau_key, {})
                 lines.append(
                     f"| {det_name} | {tau_key.replace('tau_', '')} | "
                     f"{_fmt(s.get('detection_false_positive_rate'))} | "
-                    f"{_fmt(s.get('detection_true_positive_rate'))} | {delay} |"
+                    f"{_fmt(s.get('detection_true_positive_rate'))} | "
+                    f"{_fmt(sev.get('detection_false_positive_rate'))} | "
+                    f"{_fmt(sev.get('detection_true_positive_rate'))} | {delay} |"
                 )
         lines.append("")
 
@@ -456,19 +585,52 @@ def _pooled_section(pooled: Dict[str, Any], severities: List[str]) -> List[str]:
         "Figures live in `detector_roc_<timing>/`."
     )
     lines.append("")
+    lines.append(
+        "Steps inside one episode are correlated and long episodes dominate a "
+        "step-pooled curve, so each timing mode is also reported with the "
+        "change event as the unit (one observation per event, scored by the "
+        "maximum M over the event's window). CIs are episode-clustered "
+        "bootstraps (500 resamples) of the rank AUROC."
+    )
+    lines.append("")
     for timing, payload in pooled.items():
-        lines.append(f"### {timing} ({payload.get('num_steps')} steps)")
+        lines.append(
+            f"### {timing} ({payload.get('num_steps')} steps, "
+            f"{payload.get('num_events')} events)"
+        )
         lines.append("")
-        lines.append("| Detector | AUROC | AUPRC | #pos steps | #neg steps |")
-        lines.append("|---|---|---|---|---|")
-        for det_name, a in sorted((payload.get("auc") or {}).items()):
-            auroc = "undefined (single class)" if a.get("auroc") is None else f"{a['auroc']:.3f}"
-            auprc = "undefined (single class)" if a.get("auprc") is None else f"{a['auprc']:.3f}"
-            lines.append(
-                f"| {det_name} | {auroc} | {auprc} | {a.get('num_positive')} | "
-                f"{a.get('num_negative')} |"
-            )
+        lines.append(
+            "| Detector | Unit | AUROC (rank) | AUROC 95% CI | AUROC (tau grid) | "
+            "AUPRC | AP | #pos | #neg |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|---|")
+        for unit_label, key in (("step", "auc"), ("event", "event_auc")):
+            for det_name, a in sorted((payload.get(key) or {}).items()):
+                undefined = a.get("auroc") is None
+                rank = (
+                    "undefined (single class)" if a.get("auroc_rank") is None
+                    else f"{a['auroc_rank']:.3f}"
+                )
+                ci = a.get("auroc_ci") or {}
+                ci_text = (
+                    "n/a" if ci.get("ci_lower") is None
+                    else f"[{ci['ci_lower']:.3f}, {ci['ci_upper']:.3f}]"
+                )
+                auroc = "n/a" if undefined else f"{a['auroc']:.3f}"
+                auprc = "n/a" if undefined else f"{a['auprc']:.3f}"
+                ap = (
+                    "n/a" if a.get("average_precision") is None
+                    else f"{a['average_precision']:.3f}"
+                )
+                lines.append(
+                    f"| {det_name} | {unit_label} | {rank} | {ci_text} | {auroc} | "
+                    f"{auprc} | {ap} | {a.get('num_positive')} | "
+                    f"{a.get('num_negative')} |"
+                )
         lines.append("")
+        if payload.get("auprc_definition"):
+            lines.append(f"AUPRC definition: {payload['auprc_definition']}")
+            lines.append("")
     return lines
 
 
@@ -497,9 +659,26 @@ def build_markdown_summary(
     lines.append("## Detection (Student 1) vs Decision (Student 2) false positives")
     lines.append("")
     lines.append(
-        "Detection FP = fraction of benign (compatible/decoy) episodes in which "
-        "M crossed tau after t*. Decision FP = fraction of those episodes in "
-        "which the termination strategy actually fired a non-natural switch. "
+        "Primary rates use the change EVENT as the unit and option validity as "
+        "the ground truth: a positive is an event that took the running "
+        "option's target off the objective that actually earns reward, so "
+        "Detection TP = fraction of those events at which M crossed tau while "
+        "the option was invalidated, and Detection FP = fraction of the "
+        "remaining events at which M crossed tau while the option was still "
+        "valid. Decision TP/FP are the same for beta firing a non-natural "
+        "switch."
+    )
+    lines.append("")
+    lines.append(
+        "The columns marked *(severity)* keep the older accounting, which "
+        "called every conflicting episode a positive and every "
+        "compatible/decoy one a negative. The two disagree because severity is "
+        "defined against a list position while the meta-policy may pursue any "
+        "outstanding colour; the per-condition line above each table counts the "
+        "disagreements."
+    )
+    lines.append("")
+    lines.append(
         "Detection rows are measured on the reference trajectory reported by "
         "the per-condition benchmark."
     )
@@ -531,12 +710,22 @@ def _pool_detector_roc(
         if not records:
             continue
         detector_names = sorted({d for r in records for d in r.get("scores", {})})
-        curves = compute_detector_curves(records, detectors=detector_names)
+        curves = compute_detector_curves(
+            records, detectors=detector_names, bootstrap_resamples=500,
+        )
         auc = normalize_auc(summarize_auc(curves))
+        event_records = aggregate_event_scores(records, detectors=detector_names)
+        event_curves = compute_detector_curves(
+            event_records, detectors=detector_names, bootstrap_resamples=500,
+        )
+        event_auc = normalize_auc(summarize_auc(event_curves))
         pooled_roc[t_key] = {
             "num_steps": len(records),
+            "num_events": len(event_records),
             "severities_pooled": list(severities),
+            "auprc_definition": AUPRC_DEFINITION,
             "auc": auc,
+            "event_auc": event_auc,
         }
         roc_dir = out_root / f"detector_roc_{t_key}"
         roc_dir.mkdir(parents=True, exist_ok=True)
@@ -545,8 +734,16 @@ def _pool_detector_roc(
                 "timing_mode": t_key,
                 "severities_pooled": list(severities),
                 "num_steps": len(records),
+                "num_events": len(event_records),
+                "auprc_definition": AUPRC_DEFINITION,
                 "auc": auc,
                 "curves": curves_to_dict(curves),
+                "event_level": {
+                    "unit": "change_event",
+                    "num_observations": len(event_records),
+                    "auc": event_auc,
+                    "curves": curves_to_dict(event_curves),
+                },
             }, fp, indent=2)
         try:
             plot_roc_curves(curves, str(roc_dir / "roc_curves.png"),
@@ -581,6 +778,28 @@ def aggregate_condition(data: Dict[str, Any]) -> Dict[str, Any]:
             raw["learned"]["rewards"], raw["oracle_bfs"]["rewards"]
         )
 
+    # The same paired tests restricted to episodes in which BOTH controllers
+    # actually experienced the change (a skipped intervention is a no-change
+    # episode, so the all-episode tests above compare mixed populations).
+    stat_tests_changed_only: Dict[str, Any] = {}
+
+    def _both_changed(a: str, b: str, field: str):
+        fa = raw[a].get("change_fired"); fb = raw[b].get("change_fired")
+        if fa is None or fb is None:
+            return None, None, 0
+        idx = [i for i, (x, y) in enumerate(zip(fa, fb)) if x and y]
+        return ([raw[a][field][i] for i in idx], [raw[b][field][i] for i in idx], len(idx))
+
+    for key, (a, b, field) in {
+        "learned_vs_fixed_steps": ("learned", "fixed_duration", "steps"),
+        "learned_vs_flat_steps": ("learned", "flat_rl", "steps"),
+        "learned_vs_oracle_steps": ("learned", "oracle_bfs", "steps"),
+    }.items():
+        if a in raw and b in raw:
+            xa, xb, n = _both_changed(a, b, field)
+            if xa is not None and n > 1:
+                stat_tests_changed_only[key] = {**compute_paired_statistics(xa, xb), "n_episodes": n}
+
     ci_data: Dict[str, Any] = {}
     for agent, sdict in raw.items():
         ci_data[agent] = {
@@ -591,15 +810,30 @@ def aggregate_condition(data: Dict[str, Any]) -> Dict[str, Any]:
             ci_data[agent]["regret_ci"] = bootstrap_ci(sdict["regret"])
 
     roc = data.get("detector_roc") or {}
+    exposure = {
+        agent: (data["metrics"].get(agent) or {}).get("exposure")
+        for agent in data["metrics"]
+        if (data["metrics"].get(agent) or {}).get("exposure") is not None
+    }
     return {
         "metrics": data["metrics"],
+        "exposure": exposure,
         "statistical_tests": stat_tests,
+        "statistical_tests_changed_only": stat_tests_changed_only,
         "confidence_intervals": ci_data,
         "false_positive_summary": extract_fp_summary(
             data["metrics"], data.get("roc_strategy", "goal_reached")
         ),
         "detector_auc": normalize_auc(roc.get("auc", {})),
         "roc_reference_strategy": roc.get("reference_strategy"),
+        "timing_label": data.get("timing_label"),
+        "oracle_clairvoyance": data.get("oracle_clairvoyance"),
+        "oracle_clairvoyant": (
+            (data["metrics"].get("oracle_exact") or {}).get("oracle_clairvoyant")
+        ),
+        "pre_change_waits_total": (
+            (data["metrics"].get("oracle_exact") or {}).get("pre_change_waits_total")
+        ),
         "mismatch_types": data.get("mismatch_types"),
         "strategy_detectors": data.get("strategy_detectors"),
         "switching_frequency_definition": data.get(
@@ -609,13 +843,34 @@ def aggregate_condition(data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-TIMING_CONFIGS = {
-    "fixed_early": ("fixed", 15, (10, 60)),
-    "fixed_mid": ("fixed", 35, (10, 60)),
-    "fixed_late": ("fixed", 55, (10, 60)),
-    "random": ("random", 35, (10, 60)),
-    "progress_conditioned": ("progress_conditioned", 35, (10, 60)),
+# Each entry is a mode plus the parameters that mode reads.  The anchored modes
+# schedule the change per seed at a fraction of the action distance from the
+# reset pose to the item the intervention removes, so it fires before any
+# controller can have collected that item: the same intervention on the same
+# step for every controller.  A global fixed step cannot do that — a fast
+# controller collects the (nearest) planned item long before step 15 — and
+# progress-conditioned timing fires at a different step per controller.  The
+# legacy entries stay selectable by name for reproducing the earlier sweeps.
+TIMING_CONFIGS: Dict[str, Dict[str, Any]] = {
+    "anchored_early": {"mode": "anchored", "anchor_fraction": 0.25},
+    "anchored_mid": {"mode": "anchored", "anchor_fraction": 0.5},
+    "anchored_late": {"mode": "anchored", "anchor_fraction": 0.75},
+    "anchored_random": {"mode": "anchored_random", "anchor_window": (0.25, 0.75)},
+    "progress_conditioned": {"mode": "progress_conditioned"},
+    "fixed_early": {"mode": "fixed", "step": 15},
+    "fixed_mid": {"mode": "fixed", "step": 25},
+    "fixed_late": {"mode": "fixed", "step": 35},
+    "random": {"mode": "random", "step_range": (10, 35)},
 }
+
+DEFAULT_TIMING_MODES = [
+    "anchored_early", "anchored_mid", "anchored_late", "anchored_random",
+    "progress_conditioned",
+]
+
+# Conditions from these keys keep their historical directory names so old
+# result trees stay readable; the new ones are named by their timing key.
+LEGACY_TIMING_KEYS = frozenset({"fixed_early", "fixed_mid", "fixed_late", "random"})
 
 
 def main():
@@ -626,7 +881,23 @@ def main():
     parser.add_argument("--num_episodes", type=int, default=100, help="Episodes per condition")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--severities", nargs="+", default=["conflicting", "compatible", "decoy"])
-    parser.add_argument("--timing_modes", nargs="+", default=["fixed_early", "fixed_mid", "fixed_late", "random", "progress_conditioned"])
+    parser.add_argument(
+        "--timing_modes", nargs="+", default=list(DEFAULT_TIMING_MODES),
+        choices=sorted(TIMING_CONFIGS),
+        help="Timing regimes to run. The anchored ones fire at a fraction of "
+             "the action distance to the item the change removes, so every "
+             "controller meets the same intervention on the same step; the "
+             "legacy fixed_*/random entries stay selectable by name.",
+    )
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="Key placement passed to every benchmark run.",
+    )
+    parser.add_argument(
+        "--num_keys", type=int, default=None,
+        help="Passed through to the benchmark; defaults to the primitive DQN "
+             "checkpoint's own palette size.",
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--include_bfs", action="store_true", default=False, help="Include BFS Action Oracle ceiling")
     parser.add_argument("--mismatch_type", nargs="+", default=["goal_identity", "geometric", "value_based", "predictive"],
@@ -669,14 +940,16 @@ def main():
             for t_key in args.timing_modes:
                 if t_key not in TIMING_CONFIGS:
                     continue
-                mode, step, s_range = TIMING_CONFIGS[t_key]
+                timing = TIMING_CONFIGS[t_key]
                 specs.append(ConditionSpec(
                     variant=variant,
                     severity=severity,
                     timing_key=t_key,
-                    mode=mode,
-                    step=step,
-                    step_range=s_range,
+                    mode=timing["mode"],
+                    step=timing.get("step", 35),
+                    step_range=tuple(timing.get("step_range", (10, 60))),
+                    anchor_fraction=timing.get("anchor_fraction", 0.5),
+                    anchor_window=tuple(timing.get("anchor_window", (0.25, 0.75))),
                     dqn_checkpoint=args.dqn_checkpoint,
                     num_episodes=args.num_episodes,
                     seed=args.seed,
@@ -686,6 +959,8 @@ def main():
                     mismatch_thresholds=tuple(args.mismatch_thresholds),
                     single_thread=args.single_thread,
                     repo_root=repo_root,
+                    key_placement=args.key_placement,
+                    num_keys=args.num_keys,
                 ))
 
     print(

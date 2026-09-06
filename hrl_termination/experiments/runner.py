@@ -41,6 +41,7 @@ from hrl_termination.logging.episode_logger import (
     StepRecord,
 )
 from hrl_termination.logging.metrics import AggregateMetrics, MetricsComputer
+from hrl_termination.logging.roc import option_invalidation_flags
 from hrl_termination.mismatch.base_mismatch import MismatchDetector
 from hrl_termination.mismatch.geometric import GeometricMismatch
 from hrl_termination.mismatch.goal_identity import GoalIdentityMismatch
@@ -160,6 +161,8 @@ class ExperimentRunner:
             "fixed_change_step": config.goal_change_step,
             "random_window": config.goal_change_window,
             "progress_threshold": getattr(config, "progress_threshold", 0.5),
+            "anchor_fraction": getattr(config, "anchor_fraction", 0.5),
+            "anchor_window": getattr(config, "anchor_window", (0.25, 0.75)),
             "selection_reference": config.goal_selection_reference,
             "max_switches": config.num_switches,
             "decoy_duration": config.decoy_duration,
@@ -180,6 +183,7 @@ class ExperimentRunner:
                     "or explicitly use --intra_option_policy bfs for the diagnostic baseline."
                 )
             self.navigation_agent = GoalConditionedDQN.load(config.dqn_checkpoint)
+            self.navigation_agent.set_tie_breaking(config.tie_margin, seed=config.seed)
             if self.navigation_agent.grid_size != config.grid_size or len(self.navigation_agent.goal_names) != config.num_keys:
                 raise ValueError("DQN checkpoint grid_size/num_keys does not match the experiment config.")
         elif config.intra_option_policy != "bfs":
@@ -242,10 +246,14 @@ class ExperimentRunner:
     def _print_detection_delay_by_severity(
         by_severity: Dict[str, AggregateMetrics],
     ) -> None:
-        """Print detection delay split by change severity"""
+        """Print detection delay and both false-positive views per severity."""
         if not by_severity:
             return
-        print("\n  Detection delay by change severity (mean ± std, steps after t*):")
+        print(
+            "\n  Detection delay by change severity (mean ± std, steps after t*). "
+            "Rates are option-validity based; the severity-name view follows in "
+            "brackets:"
+        )
         for severity in ("conflicting", "compatible", "decoy", "no_change"):
             m = by_severity.get(severity)
             if m is None:
@@ -253,9 +261,36 @@ class ExperimentRunner:
             print(
                 f"    {severity:<12} n={m.num_episodes:<5} "
                 f"delay={m.detection_delay_mean:6.2f} ± {m.detection_delay_std:<6.2f} "
-                f"detected={m.detection_rate:6.1%}  "
-                f"decision_fp={m.decision_false_positive_rate:6.1%}"
+                f"detected={m.detection_rate:6.1%} "
+                f"[{m.detection_rate_by_severity:6.1%}]  "
+                f"detection_fp={m.detection_false_positive_rate:6.1%} "
+                f"[{m.detection_false_positive_rate_by_severity:6.1%}]  "
+                f"decision_fp={m.decision_false_positive_rate:6.1%} "
+                f"[{m.decision_false_positive_rate_by_severity:6.1%}]  "
+                f"invalidated={m.num_invalidating_episodes}/"
+                f"{m.num_invalidating_episodes + m.num_non_invalidating_episodes}"
             )
+        conflicting = by_severity.get("conflicting")
+        compatible = by_severity.get("compatible")
+        decoy = by_severity.get("decoy")
+        notes = []
+        if conflicting is not None:
+            notes.append(
+                f"{conflicting.num_conflicting_not_invalidating} 'conflicting' "
+                "changes left the running option valid"
+            )
+        if compatible is not None:
+            notes.append(
+                f"{compatible.num_compatible_invalidating} 'compatible' changes "
+                "removed the pursued goal"
+            )
+        if decoy is not None:
+            notes.append(
+                f"{decoy.num_decoy_announced_invalidating} decoy announcements "
+                "hid the pursued goal without changing what is rewarded"
+            )
+        if notes:
+            print("    Severity vs validity: " + "; ".join(notes))
 
     def _run_episode(self, episode_id: int) -> EpisodeRecord:
         """Run a single episode following the proposal's structure."""
@@ -268,6 +303,7 @@ class ExperimentRunner:
             num_keys=config.num_keys,
             key_positions=config.key_positions,
             layout=config.layout,
+            key_placement=config.key_placement,
             max_steps=config.max_steps,
             goal_change_config=self._goal_change_config,
             seed=episode_seed,
@@ -306,11 +342,24 @@ class ExperimentRunner:
         total_reward = 0.0
         option_step_count = 0
         first_goal_change_step = None
+        change_severity: Optional[str] = None
+        change_is_decoy = False
+        change_detour: Optional[int] = None
         deliberation_cost_paid = 0.0
 
         while not done:
             grid_state = env.get_grid_state()
             current_goal = env.current_goal
+
+            # Ground truth for the labels, taken on the option that is running
+            # when M is computed (before any switch this step): whether its
+            # target still serves the objective that earns reward, and the one
+            # the environment announces.  A decoy moves only the announcement,
+            # so the two disagree inside a decoy window.
+            after_change = first_goal_change_step is not None
+            invalidated_true, invalidated_announced = option_invalidation_flags(
+                active_option.target_goal, grid_state, env
+            )
 
             # Compute mismatch
             mismatch = self.mismatch_detector.compute(
@@ -318,7 +367,8 @@ class ExperimentRunner:
             )
 
             # Check if mismatch crosses threshold
-            if mismatch > config.mismatch_threshold:
+            mismatch_above_threshold = mismatch > config.mismatch_threshold
+            if mismatch_above_threshold:
                 self.logger.log_mismatch_detection(env.step_count)
 
             # --- Termination logic ---
@@ -384,9 +434,13 @@ class ExperimentRunner:
                         new_goal=event.new_goal,
                         severity=event.severity.value,
                         is_decoy=event.is_decoy,
+                        detour=getattr(event, "detour", None),
                     ))
                     if first_goal_change_step is None:
                         first_goal_change_step = env.step_count
+                        change_severity = event.severity.value
+                        change_is_decoy = bool(event.is_decoy)
+                        change_detour = getattr(event, "detour", None)
 
             # Log step
             self.logger.log_step(StepRecord(
@@ -403,6 +457,14 @@ class ExperimentRunner:
                 action_taken=action,
                 reward=reward,
                 done=done,
+                after_change=after_change,
+                option_invalidated_true=invalidated_true,
+                option_invalidated_announced=invalidated_announced,
+                severity=change_severity if after_change else None,
+                is_decoy=change_is_decoy if after_change else False,
+                detour=change_detour if after_change else None,
+                mismatch_above_threshold=mismatch_above_threshold,
+                strategy_termination=(switch_reason == "termination_strategy"),
             ))
 
         # Oracle steps for regret, in *primitive agent actions*: a clairvoyant

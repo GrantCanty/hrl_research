@@ -30,6 +30,21 @@ class StepRecord:
     action_taken: int = 0
     reward: float = 0.0
     done: bool = False
+    # Ground truth the detection/decision labels are keyed on: whether the
+    # option running at this step still serves the objective that actually
+    # earns reward (``_true``) and the one the environment announces
+    # (``_announced``).  The two differ inside a decoy window, where only the
+    # announcement moved.
+    after_change: bool = False
+    option_invalidated_true: bool = False
+    option_invalidated_announced: bool = False
+    severity: Optional[str] = None
+    is_decoy: bool = False
+    detour: Optional[int] = None
+    # M crossed the calibrated threshold on this step.
+    mismatch_above_threshold: bool = False
+    # The termination on this step came from beta, not from natural completion.
+    strategy_termination: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -43,6 +58,9 @@ class GoalChangeRecord:
     new_goal: str
     severity: str
     is_decoy: bool = False
+    # Extra grid steps the new goal costs relative to the shortest path to the
+    # old one; ``None`` when the generator had no geometry to measure it with.
+    detour: Optional[int] = None
 
 
 @dataclass
@@ -71,11 +89,28 @@ class EpisodeRecord:
     # denominator for ``wasted_steps_ratio`` (proposal §9.1: wasted steps are
     # "measured against the BFS-optimal step count for comparison").
     oracle_steps_after_change: int = 0
+    # Signed: ``total_steps - oracle_steps``.  Clamping this at zero would hide
+    # episodes the agent finished faster than the oracle, which is exactly the
+    # evidence that the oracle is not optimal.
     regret: int = 0
     detection_delay: Optional[int] = None
     termination_strategy: str = ""
     mismatch_type: str = ""
     deliberation_cost_paid: float = 0.0
+    # Whether the episode's change actually invalidated the option that was
+    # running, judged against the objective that earns reward.  This, not the
+    # generator's severity name, is what makes a firing a true or a false
+    # positive.
+    option_invalidated_true: bool = False
+    option_invalidated_announced: bool = False
+    # Detection delay restricted to crossings that happened while the option
+    # really was invalidated; ``None`` when there was no such crossing.
+    detection_delay_invalidated: Optional[int] = None
+    # M crossed tau after t* while the option was still valid.
+    detection_while_valid: bool = False
+    # beta fired after t* while the option was invalidated / while it was valid.
+    decision_while_invalidated: bool = False
+    decision_while_valid: bool = False
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -214,6 +249,28 @@ class EpisodeLogger:
         ):
             detection_delay = self._first_mismatch_after_change - self._goal_change_step
 
+        # Option-validity accounting, read back off the step records: a firing
+        # while the option was invalidated is a true positive, one while it was
+        # still serving the true objective is a false positive.  Whether the
+        # episode itself counts as a positive is decided at the change, on the
+        # option that was running then — later steps reflect the agent's own
+        # reaction (chasing a decoy makes its new option invalid, which must not
+        # turn a benign change into a positive).
+        post_change = [rec for rec in self._step_records if rec.after_change]
+        at_change = post_change[0] if post_change else None
+        invalidated_steps = [
+            rec for rec in post_change if rec.option_invalidated_true
+        ]
+        valid_steps = [
+            rec for rec in post_change if not rec.option_invalidated_true
+        ]
+        detection_delay_invalidated = None
+        crossings = [
+            rec.step for rec in invalidated_steps if rec.mismatch_above_threshold
+        ]
+        if crossings and self._goal_change_step is not None:
+            detection_delay_invalidated = min(crossings) - self._goal_change_step
+
         record = EpisodeRecord(
             episode_id=self._episode_id,
             total_steps=total_steps,
@@ -226,11 +283,27 @@ class EpisodeLogger:
             wasted_steps=self._wasted_steps,
             oracle_steps=oracle_steps,
             oracle_steps_after_change=oracle_steps_after_change,
-            regret=max(0, total_steps - oracle_steps),
+            regret=total_steps - oracle_steps,
             detection_delay=detection_delay,
             termination_strategy=self._termination_strategy,
             mismatch_type=self._mismatch_type,
             deliberation_cost_paid=deliberation_cost_paid,
+            option_invalidated_true=bool(
+                at_change is not None and at_change.option_invalidated_true
+            ),
+            option_invalidated_announced=bool(
+                at_change is not None and at_change.option_invalidated_announced
+            ),
+            detection_delay_invalidated=detection_delay_invalidated,
+            detection_while_valid=any(
+                rec.mismatch_above_threshold for rec in valid_steps
+            ),
+            decision_while_invalidated=any(
+                rec.strategy_termination for rec in invalidated_steps
+            ),
+            decision_while_valid=any(
+                rec.strategy_termination for rec in valid_steps
+            ),
         )
 
         self._all_episodes.append(record)

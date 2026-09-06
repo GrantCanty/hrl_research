@@ -61,6 +61,26 @@ class Transition:
     next_valid_action_mask: np.ndarray | None = None
 
 
+def checkpoint_goal_colors(
+    agent: "GoalConditionedDQN", requested_num_keys: int | None = None
+) -> list[str]:
+    """Return the palette a primitive checkpoint was trained on.
+
+    The checkpoint is the authority: its ``goal_names`` fix both the colours
+    and how many keys the environment must contain. ``requested_num_keys`` is
+    accepted only when it agrees, so an old four-colour checkpoint cannot be
+    silently run on a six-key environment it has no inputs for.
+    """
+    colors = list(agent.goal_names)
+    if requested_num_keys is not None and requested_num_keys != len(colors):
+        raise ValueError(
+            f"--num_keys {requested_num_keys} disagrees with the DQN checkpoint, "
+            f"which was trained on {len(colors)} keys ({colors}). Drop --num_keys "
+            "to use the checkpoint's palette, or load a matching checkpoint."
+        )
+    return colors
+
+
 def valid_action_mask(state: Dict) -> np.ndarray:
     """Return legal primitive actions using only observable grid state."""
     mask = np.zeros(len(NAVIGATION_ACTIONS), dtype=bool)
@@ -88,6 +108,7 @@ class GoalConditionedDQN:
         learning_rate: float = 1e-3, gamma: float = 0.99, seed: int = 0,
         device: str | None = None, feature_strategy: str = "none",
         auxiliary_oracle_loss_weight: float = 0.0,
+        auxiliary_margin: float = 0.1,
         replay_capacity: int = 50_000, replay_warmup: int = 64,
         successful_replay_fraction: float = 0.0,
         include_previous_action: bool = True,
@@ -98,6 +119,8 @@ class GoalConditionedDQN:
         self.include_previous_action = include_previous_action
         if auxiliary_oracle_loss_weight < 0.0:
             raise ValueError("auxiliary_oracle_loss_weight must be non-negative")
+        if auxiliary_margin < 0.0:
+            raise ValueError("auxiliary_margin must be non-negative")
         if replay_capacity <= 0:
             raise ValueError("replay_capacity must be positive")
         if replay_warmup < 0 or replay_warmup > replay_capacity:
@@ -105,6 +128,11 @@ class GoalConditionedDQN:
         if not 0.0 <= successful_replay_fraction < 1.0:
             raise ValueError("successful_replay_fraction must be in [0, 1)")
         self.auxiliary_oracle_loss_weight = auxiliary_oracle_loss_weight
+        # How far an oracle-optimal action must outrank every non-optimal one
+        # in the ranking loss. Too small a margin leaves the top actions
+        # effectively tied, which is what produces deterministic action cycles
+        # at doorways.
+        self.auxiliary_margin = auxiliary_margin
         self.replay_capacity = replay_capacity
         self.replay_warmup = replay_warmup
         self.successful_replay_fraction = successful_replay_fraction
@@ -116,6 +144,20 @@ class GoalConditionedDQN:
         self.feature_strategy = feature_strategy
         self.rng = random.Random(seed)
         torch.manual_seed(seed)
+        # Greedy action selection resolves near-ties randomly when
+        # ``tie_margin`` > 0: every legal action whose Q-value lies within
+        # ``tie_margin`` of the best one is an equally acceptable choice.  With
+        # a plain argmax the lowest action index always wins, so a state whose
+        # top actions are (nearly) tied yields the same action every visit and
+        # the policy can circle for ever at a doorway.  The tie RNG is separate
+        # from the training RNG so enabling it never changes exploration or
+        # replay sampling.
+        # Measured on the 13x13 four-rooms multi-item task: 0.05 cuts flat-RL
+        # timeouts 25% -> 9.5% and mean steps 95 -> 75 with no change on the
+        # single-goal task; 0.2 and above swallow real preferences and collapse
+        # success.  Callers enable it via set_tie_breaking().
+        self.tie_margin: float = 0.0
+        self.tie_rng = random.Random(seed + 1)
         # These tiny MLP batches run substantially faster and reproducibly on
         # one CPU thread than under a large BLAS thread pool.
         torch.set_num_threads(1)
@@ -211,7 +253,27 @@ class GoalConditionedDQN:
         with torch.no_grad():
             q_values = self.online(features).cpu().numpy()
         q_values[~valid_mask] = -1e9
+        if self.tie_margin > 0.0:
+            best = float(np.max(q_values))
+            tied = [
+                action for action in valid_actions
+                if q_values[action] >= best - self.tie_margin
+            ]
+            if len(tied) > 1:
+                return int(self.tie_rng.choice(tied))
         return int(np.argmax(q_values))
+
+    def set_tie_breaking(self, margin: float, seed: int | None = None) -> None:
+        """Enable random tie-breaking among near-equal Q-values.
+
+        ``margin`` is in Q-value units; 0 restores the deterministic argmax.
+        Passing ``seed`` reseeds the tie RNG so paired evaluations reproduce.
+        """
+        if margin < 0.0:
+            raise ValueError("tie margin must be non-negative")
+        self.tie_margin = float(margin)
+        if seed is not None:
+            self.tie_rng = random.Random(seed)
 
     def action_values(self, state: Dict, target_goal: str) -> np.ndarray:
         """Return unmasked online-network Q-values without advancing RNG state."""
@@ -301,7 +363,7 @@ class GoalConditionedDQN:
                     labelled_masks, float("-inf")
                 ).max(dim=1).values
                 auxiliary_loss = F.relu(
-                    best_non_optimal + 0.1 - best_optimal
+                    best_non_optimal + self.auxiliary_margin - best_optimal
                 ).mean()
         loss = td_loss
         if auxiliary_loss is not None:
@@ -354,7 +416,7 @@ class GoalConditionedDQN:
             "feature_strategy": self.feature_strategy,
             "auxiliary_oracle_loss_weight": self.auxiliary_oracle_loss_weight,
             "auxiliary_loss_type": "tie_aware_q_margin",
-            "auxiliary_margin": 0.1,
+            "auxiliary_margin": self.auxiliary_margin,
             "replay_capacity": self.replay_capacity,
             "replay_warmup": self.replay_warmup,
             "successful_replay_fraction": self.successful_replay_fraction,
@@ -410,6 +472,7 @@ class GoalConditionedDQN:
             auxiliary_oracle_loss_weight=checkpoint.get(
                 "auxiliary_oracle_loss_weight", 0.0
             ),
+            auxiliary_margin=checkpoint.get("auxiliary_margin", 0.1),
             replay_capacity=checkpoint.get("replay_capacity", 50_000),
             replay_warmup=checkpoint.get("replay_warmup", 64),
             successful_replay_fraction=checkpoint.get(

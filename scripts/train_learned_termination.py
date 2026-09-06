@@ -41,7 +41,11 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
+from hrl_termination.agents.goal_conditioned_dqn import (
+    GoalConditionedDQN,
+    checkpoint_goal_colors,
+)
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.envs.multi_item_env import MultiItemEnv
 from hrl_termination.options.meta_policy import SMDPMetaPolicyDQN, extract_smdp_features
 from hrl_termination.options.rl_navigate_to import RLNavigateToOption
@@ -110,9 +114,9 @@ def evaluate_learned_termination(
     grid_size: int,
     layout: str,
     num_keys: int,
+    key_placement: str,
     order_length: int,
     max_steps: int,
-    deliberation_cost: float,
     num_eval_episodes: int = 40,
     base_seed: int = 300_000,
 ) -> tuple[float, float, float]:
@@ -132,6 +136,7 @@ def evaluate_learned_termination(
             grid_size=grid_size,
             layout=layout,
             num_keys=num_keys,
+            key_placement=key_placement,
             order_length=order_length,
             max_steps=max_steps,
             goal_change_config=goal_change_config,
@@ -177,7 +182,9 @@ def evaluate_learned_termination(
                     switches += 1
                     break
 
-        if len(state.get("unfulfilled_order", [])) == 0:
+        # Success is the rewarded order being complete; the announced order can
+        # differ from it inside a decoy window.
+        if len(state.get("true_unfulfilled_order", state.get("unfulfilled_order", []))) == 0:
             successes += 1
         total_steps_list.append(ep_steps)
         switches_list.append(switches)
@@ -202,22 +209,49 @@ def main() -> None:
     parser.add_argument("--episodes", type=int, default=2000)
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument(
+        "--num_keys", type=int, default=None,
+        help="Defaults to the primitive DQN checkpoint's own palette size; "
+             "passing a value that disagrees with it is an error.",
+    )
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--order_length", type=int, default=3)
     parser.add_argument("--max_steps", type=int, default=250)
     parser.add_argument("--eval_interval", type=int, default=200)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Seeds every RNG this script uses; same arguments => identical checkpoint.")
+    parser.add_argument("--tie_margin", type=float, default=0.05,
+                        help="Primitive DQN near-tie margin (Q units), as in the benchmarks; 0 = argmax.")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--checkpoint_out", default="checkpoints/learned_termination.pt")
     args = parser.parse_args()
+
+    # Every source of randomness in this script derives from --seed: the
+    # per-episode change schedule and severity, the exploration coin flips and
+    # the Bernoulli termination sample, replay-batch sampling, and the
+    # termination network's initial weights.  Environments and the primitive's
+    # tie-breaking are seeded separately below.  Two runs with the same
+    # arguments therefore produce identical checkpoints.
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
 
     # 1. Load low-level navigation DQN
     print(f"[1/3] Loading low-level primitive DQN from {args.dqn_checkpoint}...")
     primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
     primitive_agent.eval_mode = True
+    # Same near-tie handling as evaluation, so the option behaviour the
+    # termination model learns against is the one it will be evaluated with.
+    primitive_agent.set_tie_breaking(args.tie_margin, seed=args.seed)
 
-    goal_colors = ["red", "blue", "green", "yellow"][:args.num_keys]
+    goal_colors = checkpoint_goal_colors(primitive_agent, args.num_keys)
+    num_keys = len(goal_colors)
     options_dict = {
         color: RLNavigateToOption(color, primitive_agent)
         for color in goal_colors
@@ -235,7 +269,10 @@ def main() -> None:
     else:
         print("[2/3] Using initialized Meta-Policy...")
 
-    # 3. Initialize Learned Termination model
+    # 3. Initialize Learned Termination model.  Loading the primitive DQN
+    # reseeds torch's global generator with its own seed, so reseed here to put
+    # the termination network's initial weights under --seed.
+    torch.manual_seed(args.seed)
     termination_model = LearnedTermination(
         goal_colors=goal_colors,
         grid_size=args.grid_size,
@@ -243,6 +280,8 @@ def main() -> None:
         lr=args.lr,
         device=args.device,
         advantage_type=args.advantage,
+        seed=args.seed,
+        tie_margin=args.tie_margin,
     )
 
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -265,14 +304,15 @@ def main() -> None:
 
     for episode in range(1, args.episodes + 1):
         goal_change_config = {
-            "fixed_change_step": random.randint(25, 45),
-            "severity": random.choice(["conflicting", "compatible", "decoy"]),
+            "fixed_change_step": rng.randint(25, 45),
+            "severity": rng.choice(["conflicting", "compatible", "decoy"]),
             "decoy_duration": 10,
         }
         env = MultiItemEnv(
             grid_size=args.grid_size,
             layout=args.layout,
-            num_keys=args.num_keys,
+            num_keys=num_keys,
+            key_placement=args.key_placement,
             order_length=args.order_length,
             max_steps=args.max_steps,
             goal_change_config=goal_change_config,
@@ -320,13 +360,13 @@ def main() -> None:
 
                 # Exploration: explore termination on mismatch; maintain option persistence otherwise
                 eps = max(0.05, 0.4 * (1.0 - (episode / (args.episodes * 0.7))))
-                if random.random() < eps:
+                if rng.random() < eps:
                     if mismatch == 1.0:
-                        term_action = 1 if random.random() < 0.7 else 0
+                        term_action = 1 if rng.random() < 0.7 else 0
                     else:
-                        term_action = 1 if random.random() < 0.02 else 0
+                        term_action = 1 if rng.random() < 0.02 else 0
                 else:
-                    term_action = 1 if random.random() < prob else 0
+                    term_action = 1 if rng.random() < prob else 0
 
                 # Switching advantage in primitive actions.
                 adv_switch = switching_advantage(
@@ -355,8 +395,8 @@ def main() -> None:
 
         # Policy-gradient update using balanced replay buffer or episode trajectory
         if len(buffer_mismatch) >= 5 and len(buffer_nomismatch) >= 5:
-            batch_m = random.sample(buffer_mismatch, min(24, len(buffer_mismatch)))
-            batch_nm = random.sample(buffer_nomismatch, min(24, len(buffer_nomismatch)))
+            batch_m = rng.sample(buffer_mismatch, min(24, len(buffer_mismatch)))
+            batch_nm = rng.sample(buffer_nomismatch, min(24, len(buffer_nomismatch)))
             batch = batch_m + batch_nm
             b_feat = [b[0] for b in batch]
             b_act = [b[1] for b in batch]
@@ -374,10 +414,10 @@ def main() -> None:
                 options_dict=options_dict,
                 grid_size=args.grid_size,
                 layout=args.layout,
-                num_keys=args.num_keys,
+                num_keys=num_keys,
+                key_placement=args.key_placement,
                 order_length=args.order_length,
                 max_steps=args.max_steps,
-                deliberation_cost=args.deliberation_cost,
                 num_eval_episodes=40,
             )
 

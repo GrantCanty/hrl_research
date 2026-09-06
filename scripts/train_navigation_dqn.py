@@ -8,13 +8,19 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from hrl_termination.agents.train_navigation import train_navigation_dqn
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train goal-conditioned DQN navigation options.")
     parser.add_argument("--episodes", type=int, default=2000)
     parser.add_argument("--grid_size", type=int, default=8)
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument("--num_keys", type=int, default=6)
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="open")
     parser.add_argument("--max_steps", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
@@ -72,7 +78,7 @@ def main() -> None:
 
     train_navigation_dqn(
         episodes=args.episodes, grid_size=args.grid_size, num_keys=args.num_keys,
-        layout=args.layout,
+        layout=args.layout, key_placement=args.key_placement,
         max_steps=args.max_steps, seed=args.seed, checkpoint_path=args.checkpoint,
         device=args.device,
         learning_rate=args.learning_rate,

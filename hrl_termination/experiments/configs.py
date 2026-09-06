@@ -16,19 +16,25 @@ class ExperimentConfig:
 
     # Environment
     grid_size: int = 13
-    num_keys: int = 4
+    num_keys: int = 6
     key_positions: str = "random"       # or list of (x,y) tuples
     layout: str = "four_rooms"          # "open" | "four_rooms"
+    key_placement: str = "uniform"      # "uniform" | "rooms"
     max_steps: int = 150
 
     # Goal change
-    goal_change_mode: str = "progress_conditioned"  # "fixed_step" | "uniform_random"
+    # "fixed_step" | "uniform_random" | "anchored" | "anchored_random"
+    goal_change_mode: str = "progress_conditioned"
     goal_change_step: int = 25
     goal_change_window: Tuple[int, int] = (10, 50)
     # Fraction of the BFS distance to the original goal the agent must cover
     # before a progress-conditioned change fires.
     progress_threshold: float = 0.5
-    goal_selection_reference: str = "current_agent"  # "initial_agent" enables matched comparisons
+    # Fraction of the reset action distance to the original goal at which an
+    # anchored change fires, and the window anchored_random draws it from.
+    anchor_fraction: float = 0.5
+    anchor_window: Tuple[float, float] = (0.25, 0.75)
+    goal_selection_reference: str = "initial_agent"  # seed-determined interventions; "current_agent" follows the evaluated agent
     change_severity: str = "conflicting"  # "compatible" | "decoy"
     num_switches: int = 1
     decoy_duration: int = 5
@@ -48,6 +54,8 @@ class ExperimentConfig:
     intra_option_policy: str = "dqn"  # "dqn" | "bfs" (debug baseline only)
     dqn_checkpoint: Optional[str] = "checkpoints/navigation_dqn.pt"
     learned_checkpoint: Optional[str] = None
+    # Random tie-breaking margin (Q units) for the DQN policy; 0 = argmax.
+    tie_margin: float = 0.05
 
     # Experiment
     num_episodes: int = 500
@@ -65,11 +73,14 @@ class ExperimentConfig:
             "num_keys": self.num_keys,
             "key_positions": self.key_positions,
             "layout": self.layout,
+            "key_placement": self.key_placement,
             "max_steps": self.max_steps,
             "goal_change_mode": self.goal_change_mode,
             "goal_change_step": self.goal_change_step,
             "goal_change_window": self.goal_change_window,
             "progress_threshold": self.progress_threshold,
+            "anchor_fraction": self.anchor_fraction,
+            "anchor_window": self.anchor_window,
             "goal_selection_reference": self.goal_selection_reference,
             "change_severity": self.change_severity,
             "num_switches": self.num_switches,
@@ -84,6 +95,7 @@ class ExperimentConfig:
             "intra_option_policy": self.intra_option_policy,
             "dqn_checkpoint": self.dqn_checkpoint,
             "learned_checkpoint": self.learned_checkpoint,
+            "tie_margin": self.tie_margin,
             "num_episodes": self.num_episodes,
             "seed": self.seed,
             "output_dir": self.output_dir,
@@ -115,13 +127,16 @@ class SweepConfig:
 
     # Fixed parameters (not swept)
     grid_size: int = 13
-    num_keys: int = 4
+    num_keys: int = 6
     layout: str = "four_rooms"
+    key_placement: str = "uniform"
     max_steps: int = 150
     goal_change_mode: str = "progress_conditioned"
     goal_change_step: int = 25
     progress_threshold: float = 0.5
-    goal_selection_reference: str = "current_agent"
+    anchor_fraction: float = 0.5
+    anchor_window: Tuple[float, float] = (0.25, 0.75)
+    goal_selection_reference: str = "initial_agent"
     num_episodes: int = 500
     base_seed: int = 42
     output_dir: str = "results/sweep"
@@ -131,6 +146,7 @@ class SweepConfig:
     dqn_checkpoint: Optional[str] = "checkpoints/navigation_dqn.pt"
     # Required when "learned" is among the swept termination strategies.
     learned_checkpoint: Optional[str] = None
+    tie_margin: float = 0.05
 
     # Parallelism
     max_parallel_configs: int = 8
@@ -175,10 +191,13 @@ class SweepConfig:
                                 grid_size=self.grid_size,
                                 num_keys=self.num_keys,
                                 layout=self.layout,
+                                key_placement=self.key_placement,
                                 max_steps=self.max_steps,
                                 goal_change_mode=self.goal_change_mode,
                                 goal_change_step=self.goal_change_step,
                                 progress_threshold=self.progress_threshold,
+                                anchor_fraction=self.anchor_fraction,
+                                anchor_window=self.anchor_window,
                                 goal_selection_reference=self.goal_selection_reference,
                                 change_severity=severity,
                                 mismatch_type=mismatch_type,
@@ -188,6 +207,7 @@ class SweepConfig:
                                 intra_option_policy=self.intra_option_policy,
                                 dqn_checkpoint=self.dqn_checkpoint,
                                 learned_checkpoint=self.learned_checkpoint,
+                                tie_margin=self.tie_margin,
                                 num_episodes=self.num_episodes,
                                 seed=self.base_seed + config_index,
                                 output_dir=f"{self.output_dir}/config_{config_index:04d}",

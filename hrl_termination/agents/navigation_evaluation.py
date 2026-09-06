@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import random
 from typing import Dict
 
 import numpy as np
 
+from hrl_termination.agents.episode_sampling import (
+    interrupted_start,
+    sample_present_keys,
+)
 from hrl_termination.agents.goal_conditioned_dqn import (
     GoalConditionedDQN,
     valid_action_mask,
@@ -85,8 +90,17 @@ def evaluate_navigation_policy(
     max_steps: int,
     episodes: int = 100,
     seed: int = 100_000,
+    key_placement: str = "uniform",
+    present_keys_min: int | None = None,
+    interrupted_start_fraction: float = 0.0,
 ) -> dict[str, object]:
-    """Evaluate greedily on fixed validation seeds with failure diagnostics."""
+    """Evaluate greedily on fixed validation seeds with failure diagnostics.
+
+    ``present_keys_min`` and ``interrupted_start_fraction`` reproduce the
+    deployment distribution: pass them to score the policy the way the option
+    is actually launched, or leave them at their defaults for the clean
+    all-keys, reset-start control.
+    """
     if episodes <= 0:
         raise ValueError("evaluation episodes must be positive")
 
@@ -94,10 +108,14 @@ def evaluate_navigation_policy(
         grid_size=grid_size,
         num_keys=num_keys,
         layout=layout,
+        key_placement=key_placement,
         max_steps=max_steps,
         goal_change_config={"fixed_change_step": max_steps + 1},
         seed=seed,
     )
+    # Fixed with the validation seeds, so the sampled conditions are the same
+    # at every evaluation and best-checkpoint selection stays comparable.
+    distribution_rng = random.Random(seed)
     by_relation = {name: _empty_group() for name in RELATION_NAMES}
     by_start_room = {name: _empty_group() for name in POSITION_NAMES}
     by_target_room = {name: _empty_group() for name in (*ROOM_NAMES, "open_room")}
@@ -126,6 +144,16 @@ def evaluate_navigation_policy(
             target = env.goal_colors[episode % len(env.goal_colors)]
             env.current_goal = target
             env.mission = f"pick up the {target} key"
+            if present_keys_min is not None:
+                sample_present_keys(env, target, present_keys_min, distribution_rng)
+            prev_action: int | None = None
+            if (
+                interrupted_start_fraction > 0.0
+                and distribution_rng.random() < interrupted_start_fraction
+            ):
+                prev_action = interrupted_start(
+                    env, agent, target, distribution_rng
+                )
             state = env.get_grid_state()
             relation = target_relation(state, target)
             if layout == "open":
@@ -137,7 +165,6 @@ def evaluate_navigation_policy(
             oracle = ActionDistanceOracle(target)
             visited = {_state_signature(state)}
             success = False
-            prev_action: int | None = None
 
             for steps in range(1, max_steps + 1):
                 state["prev_action"] = prev_action
@@ -222,6 +249,9 @@ def evaluate_navigation_policy(
             total_success_steps / successes if successes else None
         ),
         "seed": seed,
+        "key_placement": key_placement,
+        "present_keys_min": present_keys_min,
+        "interrupted_start_fraction": interrupted_start_fraction,
         "by_target_relation": _summarize_groups(by_relation),
         "by_start_room": _summarize_groups(by_start_room),
         "by_target_room": _summarize_groups(by_target_room),

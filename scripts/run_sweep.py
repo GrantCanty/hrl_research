@@ -15,6 +15,7 @@ from pathlib import Path
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.experiments.configs import SweepConfig
 from hrl_termination.experiments.sweep import SweepRunner
 
@@ -57,12 +58,20 @@ def parse_args() -> argparse.Namespace:
 
     # Fixed params
     parser.add_argument("--grid_size", type=int, default=13)
-    parser.add_argument("--num_keys", type=int, default=4)
+    parser.add_argument("--num_keys", type=int, default=6)
+    parser.add_argument(
+        "--key_placement", choices=KEY_PLACEMENTS, default="uniform",
+        help="'uniform' scatters the keys over free interior cells; 'rooms' "
+             "reproduces the old one-key-per-room layout (max 4 keys).",
+    )
     parser.add_argument("--layout", choices=["open", "four_rooms"], default="four_rooms")
     parser.add_argument("--max_steps", type=int, default=150)
     parser.add_argument(
         "--goal_change_mode", type=str, default="progress_conditioned",
-        choices=["fixed_step", "uniform_random", "progress_conditioned"],
+        choices=[
+            "fixed_step", "uniform_random", "progress_conditioned",
+            "anchored", "anchored_random",
+        ],
     )
     parser.add_argument("--goal_change_step", type=int, default=25,
                         help="Change step for --goal_change_mode fixed_step.")
@@ -74,12 +83,26 @@ def parse_args() -> argparse.Namespace:
             "progress_conditioned change fires."
         ),
     )
-    parser.add_argument("--goal_selection_reference", choices=["current_agent", "initial_agent"], default="current_agent")
+    parser.add_argument(
+        "--anchor_fraction", type=float, default=0.5,
+        help=(
+            "Fraction of the primitive-action distance from the agent's reset "
+            "pose to the original goal key at which an --goal_change_mode "
+            "anchored change fires."
+        ),
+    )
+    parser.add_argument(
+        "--anchor_window", type=float, nargs=2, default=[0.25, 0.75],
+        help="Fraction window an anchored_random change is drawn from.",
+    )
+    parser.add_argument("--goal_selection_reference", choices=["current_agent", "initial_agent"], default="initial_agent")
     parser.add_argument("--num_episodes", type=int, default=500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output_dir", type=str, default="results/sweep")
     parser.add_argument("--intra_option_policy", choices=["dqn", "bfs"], default="dqn")
     parser.add_argument("--dqn_checkpoint", default="checkpoints/navigation_dqn.pt")
+    parser.add_argument("--tie_margin", type=float, default=0.05,
+                        help="Random tie-breaking among near-equal DQN Q-values (Q units); 0 = argmax.")
     parser.add_argument("--learned_checkpoint", default=None,
                         help="Required when 'learned' is among --strategies.")
 
@@ -102,10 +125,13 @@ def main():
         grid_size=args.grid_size,
         num_keys=args.num_keys,
         layout=args.layout,
+        key_placement=args.key_placement,
         max_steps=args.max_steps,
         goal_change_mode=args.goal_change_mode,
         goal_change_step=args.goal_change_step,
         progress_threshold=args.progress_threshold,
+        anchor_fraction=args.anchor_fraction,
+        anchor_window=tuple(args.anchor_window),
         goal_selection_reference=args.goal_selection_reference,
         num_episodes=args.num_episodes,
         base_seed=args.seed,
@@ -113,6 +139,7 @@ def main():
         intra_option_policy=args.intra_option_policy,
         dqn_checkpoint=args.dqn_checkpoint,
         learned_checkpoint=args.learned_checkpoint,
+        tie_margin=args.tie_margin,
         max_parallel_configs=args.parallel_configs,
         parallel_episodes_per_config=args.parallel_episodes,
     )
