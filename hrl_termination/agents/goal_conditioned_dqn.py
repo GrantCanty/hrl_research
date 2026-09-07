@@ -50,6 +50,37 @@ class QNetwork(nn.Module):
         return self.net(x)
 
 
+class DuelingQNetwork(nn.Module):
+    """Dueling Q-Network (Wang et al., 2016).
+
+    Decouples state value V(s) from state-dependent action advantages A(s, a):
+    Q(s, a) = V(s) + (A(s, a) - mean_{a'} A(s, a'))
+    """
+
+    def __init__(self, input_dim: int, action_dim: int, hidden_dim: int = 128):
+        super().__init__()
+        self.feature_net = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+        )
+        self.value_stream = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.advantage_stream = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, action_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        features = self.feature_net(x)
+        values = self.value_stream(features)
+        advantages = self.advantage_stream(features)
+        return values + (advantages - advantages.mean(dim=-1, keepdim=True))
+
+
 @dataclass
 class Transition:
     state: np.ndarray
@@ -112,11 +143,13 @@ class GoalConditionedDQN:
         replay_capacity: int = 50_000, replay_warmup: int = 64,
         successful_replay_fraction: float = 0.0,
         include_previous_action: bool = True,
+        dueling: bool = False,
     ):
         self.goal_names = list(goal_names)
         self.grid_size = grid_size
         self.gamma = gamma
         self.include_previous_action = include_previous_action
+        self.dueling = dueling
         if auxiliary_oracle_loss_weight < 0.0:
             raise ValueError("auxiliary_oracle_loss_weight must be non-negative")
         if auxiliary_margin < 0.0:
@@ -185,8 +218,9 @@ class GoalConditionedDQN:
             + self.feature_dim
             + prev_act_dim
         )
-        self.online = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
-        self.target = QNetwork(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
+        net_cls = DuelingQNetwork if self.dueling else QNetwork
+        self.online = net_cls(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
+        self.target = net_cls(self.input_dim, len(NAVIGATION_ACTIONS), hidden_dim).to(self.device)
         self.sync_target()
         optimizer_parameters: list[nn.Parameter] = list(self.online.parameters())
         self._optimizer_parameters = optimizer_parameters
@@ -408,13 +442,18 @@ class GoalConditionedDQN:
     def save(self, path: str | Path, metadata: Dict[str, Any] | None = None) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        hidden_dim = self.online.net[0].out_features
+        hidden_dim = (
+            self.online.feature_net[0].out_features
+            if self.dueling
+            else self.online.net[0].out_features
+        )
         encoding_version = (
             STATE_ENCODING_VERSION if self.include_previous_action else PREVIOUS_STATE_ENCODING_VERSION
         )
         checkpoint = {
             "goal_names": self.goal_names, "grid_size": self.grid_size,
             "input_dim": self.input_dim, "hidden_dim": hidden_dim,
+            "dueling": self.dueling,
             "online": self.online.state_dict(),
             "target": self.target.state_dict(), "updates": self.updates,
             "action_count": len(NAVIGATION_ACTIONS),
@@ -448,13 +487,19 @@ class GoalConditionedDQN:
                 "Checkpoint uses an incompatible state/feature encoding. "
                 "Retrain the navigation DQN."
             )
-        action_count = checkpoint.get("action_count", checkpoint["online"]["net.4.bias"].numel())
+        dueling = checkpoint.get("dueling", False)
+        if "advantage_stream.2.bias" in checkpoint["online"]:
+            dueling = True
+            action_count = checkpoint.get("action_count", checkpoint["online"]["advantage_stream.2.bias"].numel())
+            hidden_dim = checkpoint.get("hidden_dim", checkpoint["online"]["feature_net.0.weight"].shape[0])
+        else:
+            action_count = checkpoint.get("action_count", checkpoint["online"]["net.4.bias"].numel())
+            hidden_dim = checkpoint.get("hidden_dim", checkpoint["online"]["net.0.weight"].shape[0])
         if action_count != len(NAVIGATION_ACTIONS):
             raise ValueError(
                 f"Checkpoint has {action_count} actions but this policy requires "
                 f"{len(NAVIGATION_ACTIONS)}. Retrain the navigation DQN."
             )
-        hidden_dim = checkpoint.get("hidden_dim", checkpoint["online"]["net.0.weight"].shape[0])
         feature_strategy = checkpoint.get("feature_strategy", "none")
         if encoding_version == HISTORIC_STATE_ENCODING_VERSION:
             base_input_dim = (
@@ -485,6 +530,7 @@ class GoalConditionedDQN:
                 "successful_replay_fraction", 0.0
             ),
             include_previous_action=include_previous_action,
+            dueling=dueling,
         )
         agent.online.load_state_dict(checkpoint["online"])
         agent.target.load_state_dict(checkpoint.get("target", checkpoint["online"]))
