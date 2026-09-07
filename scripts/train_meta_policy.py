@@ -37,7 +37,7 @@ def evaluate_meta_policy(
     key_placement: str,
     order_length: int,
     max_steps: int,
-    num_eval_episodes: int = 50,
+    num_eval_episodes: int = 200,
     base_seed: int = 200_000,
 ) -> tuple[float, float, float]:
     """Evaluate meta-policy greedily across fixed evaluation seeds."""
@@ -256,7 +256,7 @@ def main() -> None:
                 key_placement=args.key_placement,
                 order_length=args.order_length,
                 max_steps=args.max_steps,
-                num_eval_episodes=50,
+                num_eval_episodes=200,
             )
 
             is_best = (eval_succ > best_success) or (eval_succ == best_success and eval_steps < best_steps)
