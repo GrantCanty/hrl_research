@@ -93,6 +93,7 @@ def train_navigation_dqn(
     consecutive_turn_penalty: float = 0.03,
     include_previous_action: bool = True,
     report_clean_evaluation: bool = True,
+    dueling: bool = False,
 ) -> GoalConditionedDQN:
     """Train a goal-conditioned Double DQN on one fixed navigation condition."""
     if evaluation_interval <= 0:
@@ -143,6 +144,7 @@ def train_navigation_dqn(
         replay_warmup=replay_warmup,
         successful_replay_fraction=successful_replay_fraction,
         include_previous_action=include_previous_action,
+        dueling=dueling,
     )
     agent.auxiliary_gate_epsilon = auxiliary_gate_epsilon
     metrics_history: list[dict[str, object]] = []

@@ -9,7 +9,7 @@ and deliberation-cost strategies use, so ζ is comparable across all of them.
 Two ways to score a termination decision, selected with ``--advantage``:
 
 ``distance`` (default)
-    ``A_switch = multi_item_switch_gain(s, o, order) − ζ``, the exact
+    ``A_switch = multi_item_switch_gain(s, o, order) − ζ``, an approximate
     primitive-action saving from abandoning the current option for the nearest
     other outstanding item.  Already in actions, so ζ subtracts directly.
 
@@ -34,7 +34,6 @@ Usage:
 import argparse
 import sys
 from pathlib import Path
-from collections import deque
 import random
 import numpy as np
 import torch
@@ -199,11 +198,11 @@ def evaluate_learned_termination(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train Learned Option Termination Policy.")
     parser.add_argument("--dqn_checkpoint", required=True)
-    parser.add_argument("--meta_checkpoint", default=None)
+    parser.add_argument("--meta_checkpoint", required=True)
     parser.add_argument("--deliberation_cost", type=float, default=2.0,
                         help="Switching cost ζ, in primitive actions.")
     parser.add_argument("--advantage", choices=["distance", "q"], default="distance",
-                        help="Switching advantage: exact action-distance saving "
+                        help="Switching advantage: action-distance saving proxy "
                              "(default), or the meta-policy Q-gap converted to "
                              "steps by dividing by the 0.01 per-step reward cost.")
     parser.add_argument("--episodes", type=int, default=2000)
@@ -232,8 +231,8 @@ def main() -> None:
     args = parser.parse_args()
 
     # Every source of randomness in this script derives from --seed: the
-    # per-episode change schedule and severity, the exploration coin flips and
-    # the Bernoulli termination sample, replay-batch sampling, and the
+    # per-episode change schedule and severity, the Bernoulli termination
+    # samples, and the
     # termination network's initial weights.  Environments and the primitive's
     # tie-breaking are seeded separately below.  Two runs with the same
     # arguments therefore produce identical checkpoints.
@@ -263,11 +262,13 @@ def main() -> None:
         grid_size=args.grid_size,
         device=args.device,
     )
-    if args.meta_checkpoint and Path(args.meta_checkpoint).exists():
-        print(f"[2/3] Loading Master Meta-Policy from {args.meta_checkpoint}...")
-        meta_policy.load(args.meta_checkpoint)
-    else:
-        print("[2/3] Using initialized Meta-Policy...")
+    if not Path(args.meta_checkpoint).is_file():
+        raise FileNotFoundError(
+            f"Meta-policy checkpoint not found: {args.meta_checkpoint}. "
+            "Learned termination must not train against a random meta-policy."
+        )
+    print(f"[2/3] Loading Master Meta-Policy from {args.meta_checkpoint}...")
+    meta_policy.load(args.meta_checkpoint)
 
     # 3. Initialize Learned Termination model.  Loading the primitive DQN
     # reseeds torch's global generator with its own seed, so reseed here to put
@@ -299,10 +300,10 @@ def main() -> None:
     )
     print("=" * 80)
 
-    buffer_mismatch = deque(maxlen=2000)
-    buffer_nomismatch = deque(maxlen=2000)
-
     for episode in range(1, args.episodes + 1):
+        primitive_agent.set_tie_breaking(
+            args.tie_margin, seed=args.seed + episode
+        )
         goal_change_config = {
             "fixed_change_step": rng.randint(25, 45),
             "severity": rng.choice(["conflicting", "compatible", "decoy"]),
@@ -346,9 +347,18 @@ def main() -> None:
                     break
 
                 # 3. Post-transition learned termination decision
-                unfulfilled = state.get("unfulfilled_order", [])
-                current_external_goal = unfulfilled[0] if unfulfilled else chosen_color
-                mismatch = 1.0 if chosen_color not in unfulfilled else 0.0
+                announced = state.get("unfulfilled_order", [])
+                true_unfulfilled = state.get(
+                    "true_unfulfilled_order", announced
+                )
+                # The controller observes the announcement, but the oracle
+                # advantage target below must follow the objective that earns
+                # reward.  Otherwise a decoy explicitly teaches beta to abandon
+                # a still-valid option.
+                current_external_goal = (
+                    announced[0] if announced else chosen_color
+                )
+                mismatch = 1.0 if chosen_color not in announced else 0.0
 
                 feat = termination_model.extract_features(
                     state, active_option, current_external_goal, mismatch
@@ -358,51 +368,41 @@ def main() -> None:
                 with torch.no_grad():
                     prob = termination_model.network.probability(feat_t).item()
 
-                # Exploration: explore termination on mismatch; maintain option persistence otherwise
-                eps = max(0.05, 0.4 * (1.0 - (episode / (args.episodes * 0.7))))
-                if rng.random() < eps:
-                    if mismatch == 1.0:
-                        term_action = 1 if rng.random() < 0.7 else 0
-                    else:
-                        term_action = 1 if rng.random() < 0.02 else 0
-                else:
-                    term_action = 1 if rng.random() < prob else 0
+                # Fresh on-policy Bernoulli sample.  The network is unchanged
+                # until the episode ends, so the later score-function update
+                # evaluates data generated by this same policy.
+                term_action = 1 if rng.random() < prob else 0
 
                 # Switching advantage in primitive actions.
                 adv_switch = switching_advantage(
                     advantage_type=args.advantage,
                     state=state,
                     chosen_color=chosen_color,
-                    unfulfilled=unfulfilled,
+                    unfulfilled=true_unfulfilled,
                     deliberation_cost=args.deliberation_cost,
                     meta_policy=meta_policy,
                     goal_colors=goal_colors,
                     device=args.device,
                 )
-                adv = adv_switch if term_action == 1 else -adv_switch
+                # Convert the switch-vs-continue Q gap into the centered
+                # Bernoulli action advantage under the behavior probability p:
+                # A(terminate)=(1-p)gap, A(continue)=-p*gap.
+                adv = (
+                    (1.0 - prob) * adv_switch
+                    if term_action == 1
+                    else -prob * adv_switch
+                )
 
                 features_history.append(feat)
                 actions_history.append(term_action)
                 advantages_history.append(adv)
 
-                if mismatch == 1.0:
-                    buffer_mismatch.append((feat, term_action, adv))
-                else:
-                    buffer_nomismatch.append((feat, term_action, adv))
-
                 if term_action == 1:
                     break
 
-        # Policy-gradient update using balanced replay buffer or episode trajectory
-        if len(buffer_mismatch) >= 5 and len(buffer_nomismatch) >= 5:
-            batch_m = rng.sample(buffer_mismatch, min(24, len(buffer_mismatch)))
-            batch_nm = rng.sample(buffer_nomismatch, min(24, len(buffer_nomismatch)))
-            batch = batch_m + batch_nm
-            b_feat = [b[0] for b in batch]
-            b_act = [b[1] for b in batch]
-            b_adv = [b[2] for b in batch]
-            termination_model.train_step(b_feat, b_act, b_adv)
-        elif features_history:
+        # One on-policy update from this episode only.  Replay and class
+        # balancing would require behavior probabilities and importance ratios.
+        if features_history:
             termination_model.train_step(features_history, actions_history, advantages_history)
         scheduler.step()
 

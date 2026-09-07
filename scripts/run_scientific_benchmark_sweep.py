@@ -507,8 +507,9 @@ def _condition_sections(severity: str, timing: str, payload: Dict[str, Any]) -> 
     ]
     if wasted_rows:
         lines.append(
-            "Wasted steps = primitive steps taken after the change while the "
-            "active option's target was no longer in the order; the ratio "
+            "Wasted steps = primitive actions selected after the change while "
+            "the executing option's target was absent from the true rewarded "
+            "order; the ratio "
             "divides by the paired oracle's post-change primitive actions."
         )
         lines.append("")
