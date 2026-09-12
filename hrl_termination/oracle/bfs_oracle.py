@@ -1,9 +1,10 @@
 """
-BFS Oracle: ground-truth optimal agent for regret computation.
+Legacy grid-distance BFS diagnostic.
 
-The oracle agent always knows the current goal and immediately replans
-via BFS upon any goal change, with zero deliberation cost. Its step count
-serves as the baseline for computing regret:
+This module counts grid-cell moves only. It deliberately does not count turns,
+pickup actions, or waiting, and therefore must not be used as the primitive-
+action regret baseline. The active single-goal runner uses
+``run_clairvoyant_oracle`` instead.
 
     regret = agent_steps - oracle_steps
 
@@ -35,11 +36,11 @@ class OracleResult:
 
 class BFSOracle:
     """
-    Ground-truth optimal agent using BFS shortest-path planning.
+    Legacy shortest-grid-path diagnostic.
 
-    The oracle computes the minimum number of grid steps needed to
-    reach the correct key, accounting for goal changes at known times.
-    It serves as the regret baseline.
+    The diagnostic computes the minimum number of grid-cell moves needed to
+    reach the correct key, accounting for goal changes at known times.  Its
+    values are not comparable to primitive-action episode lengths.
 
     Note: This computes the optimal *grid-cell path length*, not the
     number of MiniGrid primitive actions (which includes rotations).
@@ -90,7 +91,10 @@ class BFSOracle:
             path = NavigateToOption._bfs_path(
                 agent_start_pos, initial_target, walkable
             )
-            path = path or []
+            if path is None:
+                raise ValueError(
+                    f"No grid path from {agent_start_pos} to {initial_target}"
+                )
             return OracleResult(
                 total_steps=len(path),
                 steps_before_change=len(path),
@@ -109,7 +113,10 @@ class BFSOracle:
         path_to_original = NavigateToOption._bfs_path(
             agent_start_pos, initial_target, walkable
         )
-        path_to_original = path_to_original or []
+        if path_to_original is None:
+            raise ValueError(
+                f"No grid path from {agent_start_pos} to {initial_target}"
+            )
 
         # The oracle's position at t* — it would have been walking optimally
         # toward the original goal. Its position is the goal_change_step-th
@@ -118,8 +125,14 @@ class BFSOracle:
             oracle_pos_at_change = agent_path_at_change
             steps_before = goal_change_step
         elif goal_change_step < len(path_to_original):
-            oracle_pos_at_change = path_to_original[goal_change_step]
-            steps_before = goal_change_step
+            # The path excludes the start: after k completed grid moves the
+            # position is path[k - 1]. A change at step zero occurs at start.
+            steps_before = max(0, goal_change_step)
+            oracle_pos_at_change = (
+                agent_start_pos
+                if steps_before == 0
+                else path_to_original[steps_before - 1]
+            )
         else:
             # Oracle would have reached the goal before the change
             oracle_pos_at_change = initial_target
@@ -130,7 +143,10 @@ class BFSOracle:
         path_to_new = NavigateToOption._bfs_path(
             oracle_pos_at_change, final_target, walkable
         )
-        path_to_new = path_to_new or []
+        if path_to_new is None:
+            raise ValueError(
+                f"No grid path from {oracle_pos_at_change} to {final_target}"
+            )
 
         return OracleResult(
             total_steps=steps_before + len(path_to_new),

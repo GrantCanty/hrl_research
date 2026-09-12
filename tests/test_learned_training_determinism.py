@@ -67,6 +67,7 @@ def test_checkpoint_records_provenance(tmp_path):
     assert data["advantage_type"] == "distance"
     assert data["deliberation_cost"] == pytest.approx(2.0)
     assert data["tie_margin"] == pytest.approx(0.05)
+    assert data["training_estimator"] == "on_policy_bernoulli_advantage_pg_v1"
 
 
 def test_load_restores_deliberation_cost(tmp_path):
@@ -94,3 +95,4 @@ def test_legacy_checkpoint_without_metadata_loads(tmp_path):
     other.load(str(path))
     assert other.deliberation_cost == pytest.approx(2.0)
     assert other.train_seed is None
+    assert other.training_estimator == "legacy_unknown"

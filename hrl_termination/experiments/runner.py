@@ -109,13 +109,23 @@ def create_termination_strategy(
                 "`python scripts/train_learned_termination.py`, then pass "
                 "--learned_checkpoint <path>."
             )
-        return LearnedTermination(
+        strategy = LearnedTermination(
             goal_colors=list(GOAL_COLORS[:config.num_keys]),
             grid_size=config.grid_size,
             hidden_dim=64,
             deliberation_cost=config.deliberation_cost,
             checkpoint_path=checkpoint,
         )
+        if (
+            strategy.training_estimator
+            != LearnedTermination.SCIENTIFIC_TRAINING_ESTIMATOR
+        ):
+            raise ValueError(
+                f"Learned checkpoint {checkpoint} uses unsupported training "
+                f"estimator {strategy.training_estimator!r}; retrain it with "
+                "the current train_learned_termination.py pipeline."
+            )
+        return strategy
     elif name == "deliberation_cost":
         return DeliberationCostTermination(
             base_cost=config.deliberation_cost,
@@ -293,6 +303,207 @@ class ExperimentRunner:
             print("    Severity vs validity: " + "; ".join(notes))
 
     def _run_episode(self, episode_id: int) -> EpisodeRecord:
+        """Run one episode with post-transition M/beta decisions.
+
+        The option named in a step record is always the option that produced the
+        recorded primitive action.  Goal, mismatch, validity, and termination
+        are all evaluated on the resulting state.  This is the same event-time
+        convention as the multi-item benchmark and permits delay zero at t*.
+        """
+        config = self.config
+        episode_seed = config.seed + episode_id
+        env = DynamicGoalEnv(
+            grid_size=config.grid_size,
+            num_keys=config.num_keys,
+            key_positions=config.key_positions,
+            layout=config.layout,
+            key_placement=config.key_placement,
+            max_steps=config.max_steps,
+            goal_change_config=self._goal_change_config,
+            seed=episode_seed,
+        )
+        obs, info = env.reset(seed=episode_seed)
+        initial_goal = info["current_goal"]
+        grid_state = env.get_grid_state()
+        if self.navigation_agent is not None:
+            # Reset the episode-specific tie stream so previous episodes cannot
+            # leak stochastic evaluation state into this rollout.
+            self.navigation_agent.set_tie_breaking(
+                config.tie_margin, seed=episode_seed
+            )
+            options = {
+                color: RLNavigateToOption(color, self.navigation_agent)
+                for color in env.goal_colors
+            }
+        else:
+            options = {
+                color: NavigateToOption(target_color=color)
+                for color in env.goal_colors
+            }
+        self.termination_strategy.reset()
+        active_option = self.meta_policy.select_option(
+            grid_state, initial_goal, options
+        )
+        self.logger.start_episode(
+            episode_id=episode_id,
+            initial_goal=initial_goal,
+            termination_strategy=self.termination_strategy.name,
+            mismatch_type=self.mismatch_detector.name,
+        )
+
+        done = False
+        total_reward = 0.0
+        reward = 0.0
+        option_step_count = 0
+        first_goal_change_step: Optional[int] = None
+        change_severity: Optional[str] = None
+        change_is_decoy = False
+        change_detour: Optional[int] = None
+        saw_change = False
+        saw_real_change = False
+        deliberation_cost_paid = 0.0
+
+        while not done:
+            pre_state = env.get_grid_state()
+            executing_option = active_option
+            action = executing_option.policy(pre_state)
+            obs, reward, terminated, truncated, info = env.step(action)
+            option_step_count += 1
+            total_reward += reward
+            done = terminated or truncated
+            grid_state = env.get_grid_state()
+            current_goal = env.current_goal
+
+            if info.get("goal_changed", False):
+                event = info.get("goal_change_event")
+                if event is not None:
+                    self.logger.log_goal_change(GoalChangeRecord(
+                        step=env.step_count,
+                        old_goal=event.old_goal,
+                        new_goal=event.new_goal,
+                        severity=event.severity.value,
+                        is_decoy=event.is_decoy,
+                        detour=getattr(event, "detour", None),
+                    ))
+                    saw_change = True
+                    saw_real_change = saw_real_change or not bool(event.is_decoy)
+                    if first_goal_change_step is None:
+                        first_goal_change_step = env.step_count
+                        change_severity = event.severity.value
+                        change_is_decoy = bool(event.is_decoy)
+                        change_detour = getattr(event, "detour", None)
+
+            after_change = (
+                first_goal_change_step is not None
+                and env.step_count >= first_goal_change_step
+            )
+            invalidated_true, invalidated_announced = option_invalidation_flags(
+                executing_option.target_goal, grid_state, env
+            )
+            mismatch = self.mismatch_detector.compute(
+                grid_state, executing_option, current_goal
+            )
+            mismatch_above_threshold = mismatch > config.mismatch_threshold
+            if mismatch_above_threshold:
+                self.logger.log_mismatch_detection(env.step_count)
+
+            natural_termination = executing_option.termination(grid_state) >= 1.0
+            strategy_termination = False
+            if not done and not natural_termination:
+                strategy_termination = self.termination_strategy.should_terminate(
+                    state=grid_state,
+                    active_option=executing_option,
+                    current_goal=current_goal,
+                    mismatch_signal=mismatch,
+                    step_count=option_step_count,
+                    goal_changed=env.goal_changed_this_step,
+                )
+
+            should_switch = False
+            switch_reason = ""
+            if not done and natural_termination:
+                should_switch, switch_reason = True, "natural"
+            elif (
+                not done
+                and strategy_termination
+                and executing_option.target_goal != current_goal
+            ):
+                should_switch, switch_reason = True, "termination_strategy"
+
+            self.logger.log_step(StepRecord(
+                step=env.step_count,
+                agent_pos=info.get("agent_pos", (0, 0)),
+                agent_dir=info.get("agent_dir", 0),
+                active_option=executing_option.name,
+                current_goal=current_goal,
+                goal_changed=info.get("goal_changed", False),
+                change_type=(
+                    info["goal_change_event"].severity.value
+                    if info.get("goal_change_event") else None
+                ),
+                mismatch_score=mismatch,
+                termination_triggered=should_switch,
+                action_taken=action,
+                reward=reward,
+                done=done,
+                after_change=after_change,
+                option_invalidated_true=invalidated_true,
+                option_invalidated_announced=invalidated_announced,
+                severity=change_severity if after_change else None,
+                is_decoy=change_is_decoy if after_change else False,
+                detour=change_detour if after_change else None,
+                mismatch_above_threshold=mismatch_above_threshold,
+                strategy_termination=(switch_reason == "termination_strategy"),
+            ))
+
+            if should_switch:
+                if switch_reason == "termination_strategy":
+                    deliberation_cost_paid += config.deliberation_cost
+                active_option = self.meta_policy.select_option(
+                    grid_state, current_goal, options
+                )
+                option_step_count = 0
+                self.logger.log_option_switch(OptionSwitchRecord(
+                    step=env.step_count,
+                    old_option=executing_option.name,
+                    new_option=active_option.name,
+                    reason=switch_reason,
+                ))
+
+        oracle_result = run_clairvoyant_oracle(
+            config=config,
+            episode_seed=episode_seed,
+            goal_change_config=self._goal_change_config,
+        )
+        only_decoys = saw_change and not saw_real_change
+        static_episode = (
+            first_goal_change_step is None and oracle_result.change_step is None
+        )
+        matched_anchor = (
+            config.goal_change_mode in ("anchored", "anchored_random")
+            and oracle_result.clairvoyant_schedule
+            and first_goal_change_step == oracle_result.change_step
+            and env.true_goal == oracle_result.final_goal
+        )
+        oracle_eligible = bool(
+            oracle_result.success
+            and env.true_goal == oracle_result.final_goal
+            and (only_decoys or static_episode or matched_anchor)
+        )
+        record = self.logger.end_episode(
+            success=terminated and reward > 0,
+            total_reward=total_reward,
+            oracle_steps=oracle_result.total_steps,
+            deliberation_cost_paid=deliberation_cost_paid,
+            oracle_steps_after_change=(
+                oracle_result.steps_after_change if oracle_eligible else 0
+            ),
+            oracle_eligible=oracle_eligible,
+        )
+        env.close()
+        return record
+
+    def _run_episode_pre_transition_legacy(self, episode_id: int) -> EpisodeRecord:
         """Run a single episode following the proposal's structure."""
         config = self.config
         episode_seed = config.seed + episode_id
