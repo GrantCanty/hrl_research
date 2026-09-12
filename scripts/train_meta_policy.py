@@ -37,7 +37,7 @@ def evaluate_meta_policy(
     key_placement: str,
     order_length: int,
     max_steps: int,
-    num_eval_episodes: int = 50,
+    num_eval_episodes: int = 200,
     base_seed: int = 200_000,
 ) -> tuple[float, float, float]:
     """Evaluate meta-policy greedily across fixed evaluation seeds."""
@@ -130,11 +130,16 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--checkpoint_out", default="checkpoints/meta_policy_dqn.pt")
     parser.add_argument("--min_epsilon", type=float, default=0.05)
+    parser.add_argument("--max_epsilon", type=float, default=1.0)
     args = parser.parse_args()
     if args.updates_per_macro < 1:
         parser.error("--updates_per_macro must be at least 1")
     if not 0.0 <= args.min_epsilon <= 1.0:
         parser.error("--min_epsilon must be between 0.0 and 1.0")
+    if not 0.0 <= args.max_epsilon <= 1.0:
+        parser.error("--max_epsilon must be between 0.0 and 1.0")
+    if args.min_epsilon > args.max_epsilon:
+        parser.error("--min_epsilon must be less than --max_epsilon")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -161,7 +166,7 @@ def main() -> None:
         hidden_dim=args.hidden_dim,
         learning_rate=args.lr,
         gamma=args.gamma,
-        epsilon=1.0,
+        epsilon=args.max_epsilon,
         seed=args.seed,
         device=args.device,
     )
@@ -176,7 +181,7 @@ def main() -> None:
     for episode in range(1, args.episodes + 1):
         # Epsilon decay: 1.0 -> 0.05 over 60% of training
         decay_episodes = int(args.episodes * 0.6)
-        meta_policy.epsilon = max(args.min_epsilon, 1.0 - (episode / max(1, decay_episodes)) * (1.0 - args.min_epsilon))
+        meta_policy.epsilon = max(args.min_epsilon, args.max_epsilon - (episode / max(1, decay_episodes)) * (args.max_epsilon- args.min_epsilon))
 
         env = MultiItemEnv(
             grid_size=args.grid_size,
@@ -251,7 +256,7 @@ def main() -> None:
                 key_placement=args.key_placement,
                 order_length=args.order_length,
                 max_steps=args.max_steps,
-                num_eval_episodes=50,
+                num_eval_episodes=200,
             )
 
             is_best = (eval_succ > best_success) or (eval_succ == best_success and eval_steps < best_steps)

@@ -62,6 +62,7 @@ class PrimitiveDQNConfig:
     decay_fraction: float
     auxiliary_oracle_loss_weight: float
     auxiliary_margin: float
+    auxiliary_gate_epsilon: float | None
     present_keys_min: int
     interrupted_start_fraction: float
     min_epsilon: float
@@ -77,6 +78,7 @@ class PrimitiveDQNConfig:
     consecutive_turn_penalty: float = 0.03
     include_previous_action: bool = True
     report_clean_evaluation: bool = True
+    dueling: bool = False
     checkpoint_path: str = ""
 
     @property
@@ -115,7 +117,8 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
             f"mean total loss {format_loss(losses['mean_total_loss'])} | "
             f"TD {format_loss(losses['mean_td_loss'])} | "
             f"aux raw {format_loss(losses['mean_auxiliary_loss'])} | "
-            f"aux weighted {format_loss(losses['mean_weighted_auxiliary_loss'])}",
+            f"aux weighted {format_loss(losses['mean_weighted_auxiliary_loss'])} | "
+            f"aux {'on' if losses.get('auxiliary_active', True) else 'gated off'}",
             flush=True,
         )
 
@@ -214,6 +217,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         gamma=config.gamma,
         auxiliary_oracle_loss_weight=config.auxiliary_oracle_loss_weight,
         auxiliary_margin=config.auxiliary_margin,
+        auxiliary_gate_epsilon=config.auxiliary_gate_epsilon,
         present_keys_min=config.present_keys_min,
         interrupted_start_fraction=config.interrupted_start_fraction,
         min_epsilon=config.min_epsilon,
@@ -238,6 +242,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         consecutive_turn_penalty=config.consecutive_turn_penalty,
         include_previous_action=config.include_previous_action,
         report_clean_evaluation=config.report_clean_evaluation,
+        dueling=config.dueling,
     )
 
     elapsed_seconds = round(time.time() - started_at, 2)
@@ -254,6 +259,7 @@ def _run_training_job(config_dict: dict[str, Any], device: str) -> dict[str, Any
         "feature_strategy": config.feature_strategy,
         "reward_shaping_strategy": config.reward_shaping_strategy,
         "auxiliary_oracle_loss_weight": config.auxiliary_oracle_loss_weight,
+        "auxiliary_gate_epsilon": config.auxiliary_gate_epsilon,
         "device": device,
         "config": config_dict,
         "metrics": agent.training_metrics,
@@ -334,6 +340,12 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--auxiliary_gate_epsilon", type=float, default=0.3,
+        help="Apply the auxiliary ranking loss only while epsilon <= this value "
+             "(the schedule floors at min_epsilon, so 0.3 opens the gate at the floor). "
+             "Negative disables the gate.",
+    )
+    parser.add_argument(
         "--present_keys_min",
         type=int,
         default=1,
@@ -382,6 +394,11 @@ def parse_args() -> argparse.Namespace:
             "Use --indices 5,6 for the controlled BFS auxiliary-loss comparison."
         ),
     )
+    parser.add_argument(
+        "--dueling",
+        action="store_true",
+        help="Use Dueling Q-Network architecture (Wang et al., 2016).",
+    )
     parser.add_argument("--dry_run", action="store_true", help="Train each model for 10 episodes.")
     return parser.parse_args()
 
@@ -391,6 +408,7 @@ def main() -> None:
     episodes = 10 if args.dry_run else args.episodes
     lr_label = f"{args.learning_rate:.0e}".replace("-0", "-")
     decay_label = f"decay{args.decay_fraction:g}"
+    duel_label = "_dueling" if args.dueling else ""
     configs = [
         PrimitiveDQNConfig(
             index=index,
@@ -413,6 +431,7 @@ def main() -> None:
                 else auxiliary_oracle_loss_weight
             ),
             auxiliary_margin=args.auxiliary_margin,
+            auxiliary_gate_epsilon=(None if args.auxiliary_gate_epsilon < 0 else args.auxiliary_gate_epsilon),
             present_keys_min=args.present_keys_min,
             interrupted_start_fraction=args.interrupted_start_fraction,
             min_epsilon=args.min_epsilon,
@@ -428,10 +447,12 @@ def main() -> None:
             consecutive_turn_penalty=args.consecutive_turn_penalty,
             include_previous_action=not args.no_previous_action,
             report_clean_evaluation=args.report_clean_evaluation,
+            dueling=args.dueling,
             checkpoint_path=str(
                 Path(args.checkpoint_dir)
                 / (
                     f"primitive_{feature_strategy}_reward_{reward_shaping_strategy}"
+                    f"{duel_label}"
                     f"{'_auxoracle' + format(args.auxiliary_oracle_loss_weight if (args.auxiliary_oracle_loss_weight is not None and auxiliary_oracle_loss_weight > 0.0) else auxiliary_oracle_loss_weight, 'g') if (args.auxiliary_oracle_loss_weight if (args.auxiliary_oracle_loss_weight is not None and auxiliary_oracle_loss_weight > 0.0) else auxiliary_oracle_loss_weight) else ''}_"
                     f"lr{lr_label}_h{args.hidden_dim}_{decay_label}_"
                     f"g{args.gamma:g}_tau{args.target_update_tau:g}.pt"

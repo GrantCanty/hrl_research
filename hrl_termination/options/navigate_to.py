@@ -103,33 +103,21 @@ class NavigateToOption(Option):
         if self._is_facing_and_adjacent(agent_pos, agent_dir, target_pos):
             return Actions.PICKUP
 
-        # Compute BFS path if not cached or if we've deviated
-        if self._cached_path is None or self._path_index >= len(self._cached_path):
-            self._cached_path = self._bfs_path(agent_pos, target_pos, walkable)
-            self._path_index = 0
+        # If already adjacent to the target key, turn toward it
+        if self._is_adjacent(agent_pos, target_pos):
+            return self._turn_toward(agent_pos, agent_dir, target_pos)
 
-        if self._cached_path is None or len(self._cached_path) == 0:
-            # No path found — stay put (shouldn't happen in valid grids)
+        # Compute BFS path avoiding non-target keys on the floor
+        key_cells = state.get("key_cells", key_positions)
+        blocked = {tuple(pos) for c, pos in key_cells.items() if c != self._target_color}
+        path = self._bfs_path(agent_pos, target_pos, walkable, blocked=blocked)
+
+        if path is None or len(path) == 0:
             return Actions.FORWARD
 
-        # If we've strayed from the path, recompute
-        if self._path_index < len(self._cached_path):
-            next_pos = self._cached_path[self._path_index]
-            if agent_pos == next_pos:
-                self._path_index += 1
-                if self._path_index >= len(self._cached_path):
-                    # Reached end of path → face the key and pick up
-                    return self._turn_toward(agent_pos, agent_dir, target_pos)
-                next_pos = self._cached_path[self._path_index]
-
-            # Determine action to move toward next_pos
-            action = self._action_toward(agent_pos, agent_dir, next_pos)
-            if action == Actions.FORWARD:
-                self._path_index += 1
-            self._steps_executed += 1
-            return action
-
-        return Actions.FORWARD
+        next_pos = path[0]
+        self._steps_executed += 1
+        return self._action_toward(agent_pos, agent_dir, next_pos)
 
     def termination(self, state: dict) -> float:
         """
@@ -170,10 +158,15 @@ class NavigateToOption(Option):
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _is_adjacent(pos1: Tuple[int, int], pos2: Tuple[int, int]) -> bool:
+        return abs(pos1[0] - pos2[0]) + abs(pos1[1] - pos2[1]) == 1
+
+    @staticmethod
     def _bfs_path(
         start: Tuple[int, int],
         goal: Tuple[int, int],
         walkable: np.ndarray,
+        blocked: Optional[set[Tuple[int, int]]] = None,
     ) -> Optional[List[Tuple[int, int]]]:
         """
         Compute the shortest path from start to goal on the grid.
@@ -183,6 +176,7 @@ class NavigateToOption(Option):
         start : (x, y)
         goal : (x, y)
         walkable : 2D bool array, True = passable cell.
+        blocked : Optional set of (x, y) coordinates considered impassable (e.g. non-target keys).
 
         Returns
         -------
@@ -192,6 +186,7 @@ class NavigateToOption(Option):
         if start == goal:
             return []
 
+        blocked_set = set(blocked) if blocked is not None else set()
         w, h = walkable.shape
         queue = deque([(start, [])])
         visited = {start}
@@ -205,13 +200,12 @@ class NavigateToOption(Option):
                     0 <= nx < w
                     and 0 <= ny < h
                     and (nx, ny) not in visited
-                    and walkable[nx, ny]
                 ):
-                    new_path = path + [(nx, ny)]
                     if (nx, ny) == goal:
-                        return new_path
-                    visited.add((nx, ny))
-                    queue.append(((nx, ny), new_path))
+                        return path + [(nx, ny)]
+                    if walkable[nx, ny] and (nx, ny) not in blocked_set:
+                        visited.add((nx, ny))
+                        queue.append(((nx, ny), path + [(nx, ny)]))
 
         return None  # No path found
 
@@ -220,13 +214,14 @@ class NavigateToOption(Option):
         start: Tuple[int, int],
         goal: Tuple[int, int],
         walkable: np.ndarray,
+        blocked: Optional[set[Tuple[int, int]]] = None,
     ) -> int:
         """
         Compute the BFS shortest-path distance.
 
         Returns the number of grid steps, or a large number if unreachable.
         """
-        path = NavigateToOption._bfs_path(start, goal, walkable)
+        path = NavigateToOption._bfs_path(start, goal, walkable, blocked=blocked)
         if path is None:
             return 9999  # Unreachable sentinel
         return len(path)

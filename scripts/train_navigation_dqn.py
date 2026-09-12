@@ -37,6 +37,10 @@ def main() -> None:
     parser.add_argument("--evaluation_interval", type=int, default=500)
     parser.add_argument("--evaluation_episodes", type=int, default=100)
     parser.add_argument("--evaluation_seed", type=int, default=100_000)
+    parser.add_argument(
+        "--dueling", action="store_true",
+        help="Use Dueling Q-Network architecture (Wang et al., 2016).",
+    )
     args = parser.parse_args()
     def _format_loss(l: float | int | None) -> str:
         return f"{l:.6f}" if l is not None else "N/A"
@@ -92,6 +96,7 @@ def main() -> None:
         evaluation_interval=args.evaluation_interval,
         evaluation_episodes=args.evaluation_episodes,
         evaluation_seed=args.evaluation_seed,
+        dueling=args.dueling,
         progress=progress,
         evaluation_progress=evaluation_progress,
     )

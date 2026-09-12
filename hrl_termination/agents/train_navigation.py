@@ -74,6 +74,7 @@ def train_navigation_dqn(
     decay_fraction: float = 0.7,
     hidden_dim: int = 128, learning_rate: float = 1e-4, gamma: float = 0.95,
     auxiliary_oracle_loss_weight: float = 0.0,
+    auxiliary_gate_epsilon: float | None = 0.3,
     auxiliary_margin: float = 0.1,
     present_keys_min: int = 1,
     interrupted_start_fraction: float = 0.3,
@@ -92,6 +93,7 @@ def train_navigation_dqn(
     consecutive_turn_penalty: float = 0.03,
     include_previous_action: bool = True,
     report_clean_evaluation: bool = True,
+    dueling: bool = False,
 ) -> GoalConditionedDQN:
     """Train a goal-conditioned Double DQN on one fixed navigation condition."""
     if evaluation_interval <= 0:
@@ -142,7 +144,9 @@ def train_navigation_dqn(
         replay_warmup=replay_warmup,
         successful_replay_fraction=successful_replay_fraction,
         include_previous_action=include_previous_action,
+        dueling=dueling,
     )
+    agent.auxiliary_gate_epsilon = auxiliary_gate_epsilon
     metrics_history: list[dict[str, object]] = []
     evaluation_history: list[dict[str, object]] = []
     recent_success: Deque[int] = deque(maxlen=100)
@@ -235,6 +239,13 @@ def train_navigation_dqn(
             epsilon = max(
                 min_epsilon,
                 1.0 - episode / (episodes * decay_fraction),
+            )
+            # Ranking supervision only once greedy actions dominate the replay.
+            # Above the gate the replay is random walks, where the oracle labels
+            # a turn as optimal in ~3 headings out of 4; the loss then teaches
+            # turning and holds the greedy policy in a spin until epsilon falls.
+            agent.auxiliary_active = (
+                auxiliary_gate_epsilon is None or epsilon <= auxiliary_gate_epsilon
             )
             optimal_action_mask = None
             if auxiliary_oracle_loss_weight > 0.0 and action_oracle is not None:
@@ -359,6 +370,7 @@ def train_navigation_dqn(
                 ),
                 "loss_updates": reporting_loss_updates,
                 "auxiliary_updates": reporting_auxiliary_updates,
+                "auxiliary_active": agent.auxiliary_active,
             }
             metrics_history.append({
                 "episode": episode + 1,
@@ -501,6 +513,7 @@ def train_navigation_dqn(
         "auxiliary_updates": total_auxiliary_updates,
         "auxiliary_oracle_loss_weight": auxiliary_oracle_loss_weight,
         "auxiliary_margin": auxiliary_margin,
+        "auxiliary_gate_epsilon": auxiliary_gate_epsilon,
         "num_keys": num_keys,
         "key_placement": key_placement,
         "present_keys_min": present_keys_min,
