@@ -1,0 +1,544 @@
+% ECE MSc dissertation template, academic year 2025--2026.
+% Tailored to the Objective-Aware Option Termination HRL project.
+% Compile from this directory with: latexmk -pdf ece_hrl_dissertation.tex
+% Before submission, search for "TODO" and replace every marked field.
+
+\documentclass[12pt,a4paper,oneside]{report}
+
+% -----------------------------------------------------------------------------
+% ECE formatting requirements
+% -----------------------------------------------------------------------------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage{newtxtext,newtxmath} % Readable Times-style font, 12 pt from class.
+\usepackage[margin=2.54cm]{geometry} % One-inch margins on every side.
+\usepackage{setspace}
+\usepackage{microtype}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{etoolbox}
+
+% Level 1: centred, bold, Title Case, formatted as "Chapter N: Title".
+\titleformat{\chapter}[block]
+  {\centering\bfseries\Large}
+  {Chapter \thechapter:}
+  {0.5em}
+  {}
+\titleformat{name=\chapter,numberless}[block]
+  {\centering\bfseries\Large}
+  {}
+  {0pt}
+  {}
+% Level 2: left-aligned, bold, Title Case (write titles in Title Case).
+\titleformat{\section}[block]
+  {\bfseries\large}
+  {\thesection}
+  {0.75em}
+  {}
+% Level 3: indented, bold, sentence case, run-in, ending with a period.
+\titleformat{\subsection}[runin]
+  {\bfseries\normalsize}
+  {\thesubsection}
+  {0.75em}
+  {}
+  [.]
+\titlespacing*{\chapter}{0pt}{0pt}{24pt}
+\titlespacing*{\section}{0pt}{18pt}{8pt}
+\titlespacing*{\subsection}{1.5em}{12pt}{0.75em}
+
+% Consecutive page numbers at the bottom centre, including chapter-opening pages.
+\pagestyle{fancy}
+\fancyhf{}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0pt}
+\fancypagestyle{plain}{%
+  \fancyhf{}
+  \fancyfoot[C]{\thepage}
+  \renewcommand{\headrulewidth}{0pt}
+}
+
+% -----------------------------------------------------------------------------
+% Research-writing packages
+% -----------------------------------------------------------------------------
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{graphicx}
+\usepackage{booktabs,longtable,tabularx,array}
+\usepackage{siunitx}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{csquotes}
+\usepackage[style=apa,backend=biber,sorting=nyt]{biblatex}
+\addbibresource{references.bib}
+\DeclareLanguageMapping{english}{english-apa}
+\usepackage[hidelinks]{hyperref}
+\usepackage[nameinlink,noabbrev]{cleveref}
+
+% Figures, tables, footnotes, and references may be single-spaced under the guide.
+\AtBeginEnvironment{table}{\singlespacing}
+\AtBeginEnvironment{figure}{\singlespacing}
+\AtBeginEnvironment{longtable}{\singlespacing}
+\captionsetup{font={small,stretch=1},labelfont=bf}
+
+% Number figures, tables, and equations by chapter.
+\counterwithin{figure}{chapter}
+\counterwithin{table}{chapter}
+\numberwithin{equation}{chapter}
+\setcounter{tocdepth}{2}
+\setcounter{secnumdepth}{2}
+\graphicspath{{figures/}{../results/}}
+
+% Visible prompts help prevent incomplete text from being submitted accidentally.
+\newcommand{\TODO}[1]{\textcolor{red!70!black}{\textbf{[TODO: #1]}}}
+\newcommand{\placeholderfigure}[1]{%
+  \fbox{\parbox[c][5cm][c]{0.84\textwidth}{\centering #1}}%
+}
+
+% -----------------------------------------------------------------------------
+% Student and submission metadata -- complete every TODO field.
+% -----------------------------------------------------------------------------
+\newcommand{\dissertationtitle}{Objective-Aware Option Termination in Hierarchical Reinforcement Learning}
+\newcommand{\studentname}{\TODO{Full name as officially registered}}
+\newcommand{\degreeprogramme}{\TODO{Full MSc programme name}}
+\newcommand{\specialisation}{\TODO{Full specialisation name, e.g., Data Management \& AI}}
+\newcommand{\supervisorname}{\TODO{Supervisor's full name}}
+\newcommand{\submissiondate}{September 2026}
+
+\begin{document}
+\pagenumbering{arabic}
+
+% -----------------------------------------------------------------------------
+% Front matter (kept in the exact order required by the guide)
+% -----------------------------------------------------------------------------
+\begin{titlepage}
+  \thispagestyle{empty}% The title page is counted as page 1 but its number is hidden.
+  \begin{center}
+    {\Large\bfseries ECE Engineering School\par}
+    \vspace{2.5cm}
+    {\LARGE\bfseries \dissertationtitle\par}
+    \vspace{1.5cm}
+    {\large MSc Dissertation\par}
+    \vfill
+    \begin{tabular}{@{}rl@{}}
+      \textbf{Student:} & \studentname \\
+      \textbf{Degree programme:} & \degreeprogramme \\
+      \textbf{Specialisation:} & \specialisation \\
+      \textbf{Academic supervisor:} & \supervisorname \\
+      \textbf{Submission date:} & \submissiondate
+    \end{tabular}
+    \vfill
+    {Academic Year 2025--2026\par}
+  \end{center}
+\end{titlepage}
+
+\clearpage
+\chapter*{Acknowledgements}
+\addcontentsline{toc}{chapter}{Acknowledgements}
+\TODO{Optional: thank the supervisor, collaborators, institutions, family, or friends
+in a concise and professional paragraph. If AI tools were used, add a transparent
+statement identifying each tool, its purpose, and how its outputs were checked.}
+
+\clearpage
+\chapter*{Abstract}
+\addcontentsline{toc}{chapter}{Abstract}
+% Requirement: 150--300 words, normally one paragraph, and no unexplained acronyms.
+% Cover, in order: problem; objective; methodology; verified key findings; conclusion.
+\TODO{Write a 150--300-word self-contained abstract. State the problem of an objective
+changing while an HRL option is executing; the study's objective; the controlled
+MiniGrid experiments and compared termination strategies; the principal numerical
+findings after final analysis; and the practical or theoretical significance. Do not
+claim findings that have not been reproduced from the final experiment outputs.}
+
+\vspace{1em}
+\noindent\textbf{Keywords:} Hierarchical Reinforcement Learning; Options; Dynamic Goals;
+Option Termination; MiniGrid; Deep Reinforcement Learning
+% Requirement: retain 5--7 terms. The line above contains six.
+
+\clearpage
+\tableofcontents
+
+\clearpage
+\addcontentsline{toc}{chapter}{List of Figures}
+\listoffigures
+
+\clearpage
+\addcontentsline{toc}{chapter}{List of Tables}
+\listoftables
+
+\clearpage
+\chapter*{List of Abbreviations}
+\addcontentsline{toc}{chapter}{List of Abbreviations}
+% Keep alphabetically ordered.
+\begin{longtable}{@{}p{0.18\textwidth}p{0.72\textwidth}@{}}
+  \textbf{AUC}  & Area Under the Curve \\
+  \textbf{DQN}  & Deep Q-Network \\
+  \textbf{HRL}  & Hierarchical Reinforcement Learning \\
+  \textbf{MDP}  & Markov Decision Process \\
+  \textbf{PR}   & Precision--Recall \\
+  \textbf{RL}   & Reinforcement Learning \\
+  \textbf{ROC}  & Receiver Operating Characteristic \\
+  \textbf{SMDP} & Semi-Markov Decision Process \\
+\end{longtable}
+
+\clearpage
+\chapter*{Glossary}
+\addcontentsline{toc}{chapter}{Glossary}
+% Keep alphabetically ordered and remove terms that are not used in the final report.
+\begin{description}[style=nextline,leftmargin=0pt,labelindent=0pt]
+  \item[Deliberation cost] A penalty associated with terminating an option and
+  selecting a replacement, used to discourage unstable switching.
+  \item[Goal mismatch] The degree to which the active option is inconsistent with
+  the currently announced objective.
+  \item[Option] A temporally extended action defined by an initiation set,
+  intra-option policy, and termination function.
+  \item[Objective-aware termination] A termination decision conditioned on the
+  state, active option, and current objective, written $\beta(s,o,g)$.
+  \item[Responsiveness--stability trade-off] The balance between quickly reacting to
+  a genuine objective change and avoiding unnecessary option switches.
+\end{description}
+
+% Main body must be double-spaced. Do not reset the page number here.
+\clearpage
+\doublespacing
+
+% =============================================================================
+% Expected length: 3--5 pages.
+% =============================================================================
+\chapter{Introduction}
+\label{chap:introduction}
+
+\section{Research Problem}
+Explain why temporal abstraction is useful in long-horizon reinforcement learning and
+why conventional option termination is insufficient when an external objective changes
+during option execution. Introduce the concrete example of an agent navigating towards
+one item when the requested item or item order changes. Support all non-original claims
+with citations, for example \parencite{sutton1999between,bacon2017option}.
+
+\section{Aim and Objectives}
+State the overall aim in one precise sentence: to determine how an HRL agent should
+continue or terminate an active option following an exogenous objective change. Then
+express the measurable objectives in prose: formalise $\beta(s,o,g)$; separate mismatch
+detection from termination decision-making; implement the candidate strategies; and
+compare responsiveness, stability, task performance, and switching cost.
+
+\section{Research Questions and Hypotheses}
+The primary research question is:
+\begin{quote}
+  \emph{How should a hierarchical reinforcement learning agent decide whether to
+  continue or terminate an ongoing option when its objective changes during execution?}
+\end{quote}
+\noindent\TODO{Add two or three answerable sub-questions and, where statistical tests
+are used, directional or null hypotheses tied to defined metrics. Ensure every question
+is answered explicitly in Chapters~\ref{chap:results} and~\ref{chap:discussion}.}
+
+\section{Methodology Overview}
+Briefly identify the work as a quantitative computational experiment using a dynamic-goal
+MiniGrid environment, paired episode seeds, explicit intervention severities, reusable
+navigation options, and several termination rules. Defer implementation detail and all
+methodological justification to Chapter~\ref{chap:methodology}.
+
+\section{Scope and Contributions}
+Bound the claim carefully: the project studies termination after exogenous goal
+reassignment; it does not propose a general option-discovery algorithm. Distinguish the
+conceptual contribution (goal-conditioned termination and the detection/decision split),
+the software contribution (the reproducible Python implementation in this repository),
+and the empirical contribution (the final controlled comparison).
+
+\section{Dissertation Structure}
+End with a short roadmap explaining the purpose of Chapters~\ref{chap:literature}--
+\ref{chap:conclusion}. Do not merely repeat the table of contents.
+
+% =============================================================================
+% Expected length: 10--15 pages. Use at least ten high-quality academic sources.
+% Critically compare and synthesise; do not produce a paper-by-paper catalogue.
+% =============================================================================
+\chapter{Literature Review}
+\label{chap:literature}
+
+\section{Foundations of Reinforcement Learning and Temporal Abstraction}
+Define MDPs, long-horizon credit assignment, sparse-reward exploration, and the need for
+temporal abstraction. Position the options framework and SMDP semantics using foundational
+work such as \textcite{sutton1999between} and recent syntheses such as
+\textcite{hutsebaut2022survey} and \textcite{klissarov2024discovering}.
+
+\section{The Options Framework and Option Learning}
+Critically explain $o=(\mathcal{I}_o,\pi_o,\beta_o)$, call-and-return execution, and
+automatic option learning. Compare Option-Critic \parencite{bacon2017option} with option
+discovery and interest-function approaches \parencite{bagaria2020option,khetarpal2020options}.
+
+\section{Option Termination and Interruption}
+Synthesize how off-policy termination, termination critics, interruption rules, and
+deliberation costs define the duration/flexibility problem
+\parencite{mann2014trio,harutyunyan2018learning,harutyunyan2019termination,
+harb2018deliberation,li2019learning}. Compare assumptions, learning signals, evidence,
+and limitations rather than only summarising each method.
+
+\section{Context Adaptation and Dynamic Objectives}
+Relate situationally aware options, adaptive partitions, dynamic multi-agent termination,
+policy switching, and terminator-augmented RL to the present setting
+\parencite{mankowitz2016asap,mankowitz2017situationally,han2019dynamic,
+comanici2010optimal,tennant2023terminator}. Make explicit which form of non-stationarity
+each study addresses and whether the objective itself can change mid-option.
+
+\section{Critical Synthesis and Research Gap}
+Use a comparison table like \cref{tab:literature-comparison} to make the argument
+traceable. Add rows and verify each claim against the original paper.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Analytical comparison of representative option-termination approaches.}
+  \label{tab:literature-comparison}
+  \begin{tabularx}{\textwidth}{@{}p{0.20\textwidth}XXX@{}}
+    \toprule
+    \textbf{Approach} & \textbf{Termination signal} &
+    \textbf{Handled change} & \textbf{Limitation for this study} \\
+    \midrule
+    Option-Critic & State/option advantage & Stationary task learning &
+    No explicit exogenous goal variable \\
+    TRIO & Value evidence with time regularisation & Evidence during execution &
+    Detection and decision remain coupled \\
+    Dynamic termination & Multi-agent value/predictability & Other agents' behaviour &
+    Does not directly model reassigned own-objective \\
+    Proposed framing & $\beta(s,o,g)$ informed by $M(s,o,g)$ & External goal change &
+    Must be evaluated beyond the selected MiniGrid domain \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+Conclude the chapter with a logically derived gap: existing work offers state-, value-,
+time-, and context-sensitive termination, but gives limited direct treatment to an
+explicit external objective reassigned while an option is active. State how that gap
+motivates the variables, strategies, and comparisons in the methodology.
+
+% =============================================================================
+% Expected length: 5--8 pages.
+% =============================================================================
+\chapter{Methodology}
+\label{chap:methodology}
+
+\section{Research Design and Rationale}
+Describe and justify a quantitative, controlled simulation study. Explain why paired
+episode seeds and identical scheduled interventions support fair within-scenario
+comparisons. State the unit of analysis, independent variables, dependent variables,
+controls, and number of repetitions. Distinguish confirmatory comparisons from exploratory
+parameter sweeps.
+
+\section{Formal Problem Definition}
+Define the goal-conditioned termination and mismatch functions:
+\begin{align}
+  \beta &: \mathcal{S}\times\Omega\times\mathcal{G}\rightarrow[0,1],
+  &\beta(s,o,g), \\
+  M &: \mathcal{S}\times\Omega\times\mathcal{G}\rightarrow\mathbb{R},
+  &M(s,o,g).
+\end{align}
+Specify the timing of observation, mismatch evaluation, termination, replanning, reward,
+and environment transition so the algorithm can be reproduced unambiguously.
+
+\section{Experimental Environment}
+Document the repository's dynamic-goal and multi-item MiniGrid environments: grid size,
+four-room layout, item palette and placement, observation space, primitive actions,
+reward function, maximum episode length, and termination conditions. Explain the
+fixed-step, random, progress-conditioned, and anchored intervention modes that are
+actually retained in the final experiment. Define conflicting, compatible, and decoy
+changes operationally. Cite MiniGrid where appropriate \parencite{chevalierboisvert2018minigrid}.
+
+\section{Agent Architecture}
+Describe the flat goal-conditioned DQN comparator, the policy over options, the learned
+or search-based intra-option navigation policies, replay/training procedure, target
+network, checkpoints, and any anti-oscillation logic. Include a diagram only if it adds
+information beyond the prose, and refer to it before it appears.
+
+\section{Mismatch Detectors and Termination Strategies}
+Define the goal-identity, geometric, value-based, and predictive mismatch signals used
+in the code. Then define each retained termination strategy: fixed duration, goal reached,
+immediate interruption, mismatch threshold, value based, learned termination, and
+deliberation cost. Give equations or pseudocode and justify hyperparameters from theory,
+prior work, or a separately reported validation procedure.
+
+\section{Experimental Factors and Controls}
+Provide the final experiment matrix in \cref{tab:experiment-matrix}; replace every TODO
+with frozen values from the archived configuration files.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Planned experimental factors, levels, and controls.}
+  \label{tab:experiment-matrix}
+  \begin{tabularx}{\textwidth}{@{}p{0.27\textwidth}Xp{0.25\textwidth}@{}}
+    \toprule
+    \textbf{Factor} & \textbf{Levels} & \textbf{Role} \\
+    \midrule
+    Objective-change severity & Conflicting; compatible; decoy & Independent variable \\
+    Mismatch detector & Identity; geometric; value-based; predictive & Independent variable \\
+    Termination strategy & Fixed; goal reached; immediate; threshold; value-based;
+    learned; deliberation-cost & Independent variable \\
+    Environment and seed & \TODO{Frozen grid, placement, seeds, repetitions} & Controls \\
+    Agent training & \TODO{Final checkpoint and training protocol} & Control/provenance \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\section{Outcome Measures}
+Define detection delay, false-positive rate, wasted steps, switching frequency, episodic
+return, success rate, regret relative to the oracle, and incurred deliberation cost.
+For every measure, state its formula, direction of improvement, aggregation level, and
+treatment of episodes in which an event is absent.
+
+\section{Data Analysis Procedure}
+Specify the final estimands, paired comparisons, uncertainty intervals, multiplicity
+policy, effect sizes, and robustness checks. Report distributions or medians/quantiles
+when means obscure skew. Explain ROC and PR analysis at both step and intervention-event
+levels. Record exclusions before inspecting final outcomes.
+
+\section{Reliability, Validity, and Reproducibility}
+Report software versions, hardware, random seeds, configuration hashes, checkpoint
+provenance, number of episodes, deterministic tests, and the exact commands needed to
+reproduce each table and figure. Discuss construct validity of the mismatch labels and
+external validity beyond MiniGrid. Point to Appendix~\ref{app:reproducibility}.
+
+\section{Ethical Considerations and AI Use}
+State whether the work involves human participants, personal data, or sensitive data.
+For this simulation-only design, explain that no human-subject data are collected, while
+still addressing research integrity, accurate reporting, software/source attribution,
+computational-resource use, and secure retention of experiment artefacts. Transparently
+identify any AI tools used for literature support, code, analysis, visualisation, grammar,
+or drafting; explain how every output was independently checked and ensure the final
+analysis and wording reflect the student's own judgement.
+
+% =============================================================================
+% Expected length: 4--6 pages. Report facts here; interpret them in Discussion.
+% Organise the subsections in the same order as the research questions.
+% =============================================================================
+\chapter{Results}
+\label{chap:results}
+
+\section{Data and Run Accounting}
+Report planned and completed runs, failures, exclusions, missing data, compute budget,
+and final sample sizes. Confirm that paired agents received identical intervention
+schedules. Do not hide anomalous or unsuccessful runs.
+
+\section{Primary Results by Research Question}
+Present the estimate and uncertainty for every primary outcome. Refer to each visual in
+the prose before it appears. Replace the illustrative empty cells in
+\cref{tab:primary-results}; never enter values that have not been regenerated and checked.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Primary performance comparison on the frozen evaluation protocol.}
+  \label{tab:primary-results}
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    \textbf{Strategy} & \textbf{Delay} & \textbf{False-positive rate} &
+    \textbf{Success rate} & \textbf{Regret} \\
+    \midrule
+    Fixed duration       & -- & -- & -- & -- \\
+    Immediate            & -- & -- & -- & -- \\
+    Mismatch threshold   & -- & -- & -- & -- \\
+    Value based          & -- & -- & -- & -- \\
+    Learned termination  & -- & -- & -- & -- \\
+    Deliberation cost    & -- & -- & -- & -- \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Responsiveness--Stability Trade-off}
+Use the final (not smoke-test) output to create \cref{fig:responsiveness-stability}. State
+sample size, uncertainty representation, direction of improvement, and whether points
+share seeds.
+
+\begin{figure}[htbp]
+  \centering
+  \placeholderfigure{Replace with the final responsiveness--stability plot generated
+  from archived experiment outputs.}
+  \caption{Responsiveness--stability comparison across termination strategies.}
+  \label{fig:responsiveness-stability}
+\end{figure}
+
+\section{Detector Performance and Robustness Checks}
+Report step- and event-level ROC/PR results, threshold sensitivity, results by intervention
+severity, distributional summaries, and predefined robustness checks. Keep explanations
+descriptive; causal interpretation and comparison with literature belong in
+Chapter~\ref{chap:discussion}.
+
+% =============================================================================
+% Expected length: 6--8 pages.
+% =============================================================================
+\chapter{Discussion}
+\label{chap:discussion}
+
+\section{Answers to the Research Questions}
+Answer each research question directly, in the original order, using the results and
+their uncertainty. Separate claims supported by the evidence from plausible explanations.
+
+\section{Interpretation in Relation to Prior Work}
+Explain what the results mean for the responsiveness--stability trade-off and compare
+them critically with the termination, interruption, and deliberation-cost literature in
+Chapter~\ref{chap:literature}. Discuss agreements, contradictions, and differences in
+assumptions or experimental settings.
+
+\section{Academic and Practical Implications}
+Explain whether conditioning termination on an explicit objective and separating detection
+from decision advances the HRL literature. Discuss carefully bounded applications such as
+robotic task reassignment or human-in-the-loop planning; do not generalise beyond the
+evidence.
+
+\section{Limitations and Threats to Validity}
+Address internal, construct, statistical-conclusion, and external validity. Likely issues
+include the simplified gridworld, intervention design, detector labels, policy quality,
+hyperparameter selection, seed coverage, oracle assumptions, and computational budget.
+Explain the probable direction and importance of each limitation.
+
+\section{Future Research}
+Derive concrete next studies from the limitations: continuous-control tasks, partially
+observable objectives, noisier human instructions, learned option discovery, larger option
+sets, richer switching costs, and preregistered multi-domain evaluation.
+
+% =============================================================================
+% Expected length: 2--3 pages.
+% =============================================================================
+\chapter{Conclusion}
+\label{chap:conclusion}
+
+\section{Research Recap}
+Restate the problem, objective, and quantitative experimental approach concisely without
+repeating the introduction verbatim.
+
+\section{Principal Findings and Contributions}
+Synthesize the verified findings and state exactly what the conceptual, software, and
+empirical contributions demonstrate. Do not introduce new evidence here.
+
+\section{Recommendations and Closing Statement}
+Give proportionate recommendations for designing objective-aware HRL agents and one short
+closing statement on significance. Mention only the most important future direction;
+detailed future work belongs in Chapter~\ref{chap:discussion}.
+
+% References are single-spaced and alphabetically sorted by author (APA style).
+\clearpage
+\begin{singlespace}
+  \printbibliography[heading=bibintoc,title={References}]
+\end{singlespace}
+
+% Appendices: relevant supporting material only; cite every appendix in the main text.
+\clearpage
+\appendix
+
+\chapter{Reproducibility Record}
+\label{app:reproducibility}
+Record the repository commit identifier, Python and dependency versions, hardware,
+operating system, global and per-run seeds, final configuration paths, checkpoint hashes,
+training commands, evaluation commands, and figure-generation commands. Include a stable
+repository or archive URL if submission rules permit it.
+
+\chapter{Supplementary Results}
+Place extended tables, additional confidence intervals, ablations, and diagnostic plots
+here. Each item must be relevant, numbered, captioned, sourced where applicable, and
+referenced from the main dissertation.
+
+\chapter{Ethics and AI-Use Statement}
+Include any institutional ethics determination or approval if required. Provide the final
+tool-by-tool AI disclosure, including purpose, version/date where known, validation method,
+and confirmation that the student retained responsibility for all claims, citations,
+analysis, and submitted prose.
+
+\end{document}

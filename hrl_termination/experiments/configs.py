@@ -209,7 +209,11 @@ class SweepConfig:
                                 learned_checkpoint=self.learned_checkpoint,
                                 tie_margin=self.tie_margin,
                                 num_episodes=self.num_episodes,
-                                seed=self.base_seed + config_index,
+                                # Every configuration replays the same episode
+                                # seeds.  Strategy/detector comparisons are
+                                # paired by episode; config_index belongs only
+                                # in the output path, never in task generation.
+                                seed=self.base_seed,
                                 output_dir=f"{self.output_dir}/config_{config_index:04d}",
                             )
                             configs.append(config)

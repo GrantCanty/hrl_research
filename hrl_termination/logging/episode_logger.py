@@ -92,7 +92,10 @@ class EpisodeRecord:
     # Signed: ``total_steps - oracle_steps``.  Clamping this at zero would hide
     # episodes the agent finished faster than the oracle, which is exactly the
     # evidence that the oracle is not optimal.
-    regret: int = 0
+    # None when the comparison rollout was unsuccessful, unmatched, or not a
+    # mathematical optimum for this intervention regime.
+    regret: Optional[int] = None
+    oracle_eligible: bool = False
     detection_delay: Optional[int] = None
     termination_strategy: str = ""
     mismatch_type: str = ""
@@ -182,18 +185,18 @@ class EpisodeLogger:
         """Record a single step."""
         self._step_records.append(record)
 
-        # Track wasted steps: steps under obsolete option after goal change
+        # Track wasted primitive actions against the objective that actually
+        # earns reward.  The action on the change step was selected before the
+        # post-transition event and is therefore not waste; every later action
+        # produced by a truly invalid option is, including the action after
+        # which beta finally terminates it.
         if (
             self._track_option_waste
             and self._goal_change_step is not None
-            and not record.termination_triggered
+            and not record.goal_changed
+            and record.option_invalidated_true
         ):
-            # Both scripted ``NavigateTo(goal)`` and learned
-            # ``RLNavigateTo(goal)`` options are aligned when their target
-            # suffix matches the current goal.
-            if not record.active_option.endswith(f"({record.current_goal})"):
-                # Still running the wrong option
-                self._wasted_steps += 1
+            self._wasted_steps += 1
 
     def log_goal_change(self, record: GoalChangeRecord) -> None:
         """Record a goal-change event."""
@@ -230,6 +233,7 @@ class EpisodeLogger:
         oracle_steps: int = 0,
         deliberation_cost_paid: float = 0.0,
         oracle_steps_after_change: int = 0,
+        oracle_eligible: bool = True,
     ) -> EpisodeRecord:
         """
         Finalize and return the episode record.
@@ -283,7 +287,8 @@ class EpisodeLogger:
             wasted_steps=self._wasted_steps,
             oracle_steps=oracle_steps,
             oracle_steps_after_change=oracle_steps_after_change,
-            regret=total_steps - oracle_steps,
+            regret=(total_steps - oracle_steps) if oracle_eligible else None,
+            oracle_eligible=oracle_eligible,
             detection_delay=detection_delay,
             termination_strategy=self._termination_strategy,
             mismatch_type=self._mismatch_type,

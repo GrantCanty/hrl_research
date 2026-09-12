@@ -73,6 +73,8 @@ class AggregateMetrics:
     success_rate: float = 0.0
     regret_mean: float = 0.0
     regret_std: float = 0.0
+    regret_eligible_episodes: int = 0
+    regret_excluded_episodes: int = 0
     deliberation_cost_mean: float = 0.0
     deliberation_cost_std: float = 0.0
 
@@ -120,6 +122,8 @@ class AggregateMetrics:
             "success_rate": self.success_rate,
             "regret_mean": self.regret_mean,
             "regret_std": self.regret_std,
+            "regret_eligible_episodes": self.regret_eligible_episodes,
+            "regret_excluded_episodes": self.regret_excluded_episodes,
             "deliberation_cost_mean": self.deliberation_cost_mean,
             "deliberation_cost_std": self.deliberation_cost_std,
             "num_episodes": self.num_episodes,
@@ -291,9 +295,9 @@ class MetricsComputer:
         success_rate = successes / n
 
         # Regret
-        regrets = [ep.regret for ep in episodes]
-        regret_mean = float(np.mean(regrets))
-        regret_std = float(np.std(regrets))
+        regrets = [ep.regret for ep in episodes if ep.regret is not None]
+        regret_mean = float(np.mean(regrets)) if regrets else 0.0
+        regret_std = float(np.std(regrets)) if regrets else 0.0
 
         # Deliberation cost
         delib_costs = [ep.deliberation_cost_paid for ep in episodes]
@@ -339,6 +343,8 @@ class MetricsComputer:
             success_rate=success_rate,
             regret_mean=regret_mean,
             regret_std=regret_std,
+            regret_eligible_episodes=len(regrets),
+            regret_excluded_episodes=n - len(regrets),
             deliberation_cost_mean=delib_mean,
             deliberation_cost_std=delib_std,
             num_episodes=n,

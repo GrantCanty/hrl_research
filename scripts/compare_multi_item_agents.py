@@ -223,8 +223,11 @@ def bootstrap_mean_ci(
 
 
 def _record_regret(
-    stats: dict, series: dict, oracle_steps: Sequence[int]
-) -> List[int]:
+    stats: dict,
+    series: dict,
+    oracle_steps: Sequence[int],
+    eligible: Optional[Sequence[bool]] = None,
+) -> List[Optional[int]]:
     """Attach the signed per-episode regret and its summary to ``stats``.
 
     Regret is ``agent_steps - oracle_steps`` with no clamp.  ``regret_negative``
@@ -232,16 +235,87 @@ def _record_regret(
     ceiling; with an exact oracle that count should be zero, so a non-zero one
     reports a broken ceiling rather than a strong agent.
     """
-    regret_series = [
-        int(s) - int(o) for s, o in zip(series["steps"], oracle_steps)
+    if len(series["steps"]) != len(oracle_steps):
+        raise ValueError(
+            "Cannot compute paired regret from unequal episode arrays: "
+            f"agent={len(series['steps'])}, oracle={len(oracle_steps)}"
+        )
+    if eligible is None:
+        eligible = [True] * len(oracle_steps)
+    if len(eligible) != len(oracle_steps):
+        raise ValueError(
+            "Regret eligibility mask must match the episode arrays: "
+            f"eligible={len(eligible)}, oracle={len(oracle_steps)}"
+        )
+    regret_series: List[Optional[int]] = [
+        int(s) - int(o) if ok else None
+        for s, o, ok in zip(series["steps"], oracle_steps, eligible)
     ]
+    valid_regrets = [r for r in regret_series if r is not None]
     series["regret"] = regret_series
-    stats["regret_mean"] = float(np.mean(regret_series))
-    stats["regret_std"] = float(np.std(regret_series))
-    stats["regret_ci"] = bootstrap_mean_ci(regret_series)
-    stats["regret_negative"] = int(sum(1 for r in regret_series if r < 0))
-    stats["regret_min"] = int(min(regret_series)) if regret_series else 0
+    stats["regret_eligible_episodes"] = len(valid_regrets)
+    stats["regret_excluded_episodes"] = len(regret_series) - len(valid_regrets)
+    stats["regret_mean"] = float(np.mean(valid_regrets)) if valid_regrets else None
+    stats["regret_std"] = float(np.std(valid_regrets)) if valid_regrets else None
+    stats["regret_ci"] = bootstrap_mean_ci(valid_regrets) if valid_regrets else {
+        "mean": None, "ci_lower": None, "ci_upper": None,
+    }
+    stats["regret_negative"] = int(sum(1 for r in valid_regrets if r < 0))
+    stats["regret_min"] = int(min(valid_regrets)) if valid_regrets else None
     return regret_series
+
+
+def _regret_eligibility(
+    series: dict,
+    oracle_series: dict,
+    *,
+    oracle_mode: str,
+    goal_change_mode: str,
+    change_severity: str,
+) -> List[bool]:
+    """Episodes on which the oracle is a successful matched-task optimum.
+
+    A decoy never changes the rewarded task, so a successful exact static
+    collection plan remains an optimum regardless of announcement timing.  A
+    non-decoy dynamic task is eligible only when both controllers experienced
+    the same binding anchored schedule and the oracle actually used its
+    release-constrained clairvoyant plan.  If neither controller experienced a
+    change, the task is static and eligible too.
+    """
+    n = len(oracle_series["steps"])
+    fields = (
+        oracle_series.get("success", []),
+        oracle_series.get("change_fired", []),
+        oracle_series.get("scheduled_change_step", []),
+        oracle_series.get("clairvoyant", []),
+        series.get("change_fired", []),
+        series.get("scheduled_change_step", []),
+    )
+    if any(len(values) != n for values in fields):
+        raise ValueError("Incomplete per-episode provenance for oracle regret")
+    eligible: List[bool] = []
+    for i in range(n):
+        if oracle_mode != "exact" or not oracle_series["success"][i]:
+            eligible.append(False)
+            continue
+        oracle_fired = bool(oracle_series["change_fired"][i])
+        agent_fired = bool(series["change_fired"][i])
+        if change_severity == "decoy":
+            eligible.append(True)
+            continue
+        if not oracle_fired and not agent_fired:
+            eligible.append(True)
+            continue
+        matched_anchor = (
+            goal_change_mode in CLAIRVOYANT_MODES
+            and oracle_fired
+            and agent_fired
+            and bool(oracle_series["clairvoyant"][i])
+            and oracle_series["scheduled_change_step"][i]
+                == series["scheduled_change_step"][i]
+        )
+        eligible.append(bool(matched_anchor))
+    return eligible
 
 
 class WatchdogTerminationWrapper:
@@ -736,7 +810,9 @@ def run_hrl_episode(
             # the step that fulfils the option's own target never counts as
             # wasted even though the target leaves the order during it.
             change_already_announced = change_step is not None
-            target_outstanding = chosen_color in state.get("unfulfilled_order", [])
+            target_outstanding = chosen_color in state.get(
+                "true_unfulfilled_order", state.get("unfulfilled_order", [])
+            )
             collected_before = set(state.get("collected_items", []))
 
             action = active_option.policy(state)
@@ -831,13 +907,13 @@ def run_hrl_episode(
                         for tau in taus:
                             if first_detection[name][tau] is None and score > tau:
                                 first_detection[name][tau] = ep_steps
-                if current_event is not None:
+                if open_event is not None:
                     key = (
                         "detection_step" if invalidated_true
                         else "detection_step_while_valid"
                     )
                     for name, score in scores.items():
-                        per_tau = current_event[key][name]
+                        per_tau = open_event[key][name]
                         for tau in taus:
                             if per_tau[tau] is None and score > tau:
                                 per_tau[tau] = ep_steps
@@ -887,13 +963,13 @@ def run_hrl_episode(
                     and ep_steps >= change_step
                 ):
                     decision_step = ep_steps
-                if current_event is not None:
+                if open_event is not None:
                     key = (
                         "decision_step" if invalidated_true
                         else "decision_step_while_valid"
                     )
-                    if current_event[key] is None:
-                        current_event[key] = ep_steps
+                    if open_event[key] is None:
+                        open_event[key] = ep_steps
                 break
 
     # Compute chattering: switches occurring within <= 3 steps of previous switch
@@ -1478,6 +1554,15 @@ def main() -> None:
             checkpoint_path=args.learned_checkpoint,
             device=args.device,
         )
+        if (
+            learned_strat.training_estimator
+            != LearnedTermination.SCIENTIFIC_TRAINING_ESTIMATOR
+        ):
+            raise ValueError(
+                f"Learned checkpoint {args.learned_checkpoint} uses unsupported "
+                f"training estimator {learned_strat.training_estimator!r}; "
+                "retrain it with the current training pipeline before benchmarking."
+            )
         # The learned controller consumes the binary goal-identity signal it
         # was trained on, whatever detectors the threshold sweep uses.
         strategies["learned"] = learned_strat
@@ -1511,6 +1596,7 @@ def main() -> None:
     if args.include_bfs:
         results[ORACLE_KEY] = {
             "successes": 0, "steps": [], "items": [], "rewards": [],
+            "success": [],
             "steps_after_change": [], "stalled": [], "pre_change_waits": [],
             "clairvoyant": [],
             "change_fired": [], "skip_reason": [],
@@ -1582,6 +1668,7 @@ def main() -> None:
                 clairvoyance=args.oracle_clairvoyance,
             )
             results[ORACLE_KEY]["successes"] += int(b_succ)
+            results[ORACLE_KEY]["success"].append(bool(b_succ))
             results[ORACLE_KEY]["steps"].append(b_steps)
             results[ORACLE_KEY]["items"].append(b_items)
             results[ORACLE_KEY]["rewards"].append(b_rew)
@@ -1592,6 +1679,10 @@ def main() -> None:
             _record_exposure(results[ORACLE_KEY], env)
 
         # 1. Evaluate Flat RL on this seed
+        # Every controller starts from the same episode-specific tie-breaking
+        # stream.  A shared mutable stream makes results depend on strategy
+        # ordering and can make mathematically identical policies diverge.
+        primitive_agent.set_tie_breaking(args.tie_margin, seed=ep_seed)
         env = MultiItemEnv(
             grid_size=args.grid_size,
             layout=args.layout,
@@ -1613,6 +1704,7 @@ def main() -> None:
 
         # 2. Evaluate all HRL strategies on the EXACT SAME seed
         for strat_name, strat_obj in strategies.items():
+            primitive_agent.set_tie_breaking(args.tie_margin, seed=ep_seed)
             env = MultiItemEnv(
                 grid_size=args.grid_size,
                 layout=args.layout,
@@ -1735,13 +1827,28 @@ def main() -> None:
         # the ceiling is not actually optimal, so it is a diagnostic rather
         # than something to hide.
         if args.include_bfs and ORACLE_KEY in results:
-            _record_regret(h_stats, results[name], results[ORACLE_KEY]["steps"])
+            eligible = _regret_eligibility(
+                results[name], results[ORACLE_KEY],
+                oracle_mode=args.oracle,
+                goal_change_mode=args.goal_change_mode,
+                change_severity=args.change_severity,
+            )
+            _record_regret(
+                h_stats, results[name], results[ORACLE_KEY]["steps"], eligible
+            )
         computed_stats[name] = h_stats
 
     if args.include_bfs and ORACLE_KEY in results:
         for baseline in ("flat_rl", ORACLE_KEY):
+            eligible = _regret_eligibility(
+                results[baseline], results[ORACLE_KEY],
+                oracle_mode=args.oracle,
+                goal_change_mode=args.goal_change_mode,
+                change_severity=args.change_severity,
+            )
             _record_regret(
-                computed_stats[baseline], results[baseline], results[ORACLE_KEY]["steps"]
+                computed_stats[baseline], results[baseline],
+                results[ORACLE_KEY]["steps"], eligible,
             )
 
     # ROC / PR curves for the four detectors from the reference trajectory
@@ -1797,7 +1904,7 @@ def main() -> None:
         ("TotTerm", 8, lambda v: f"{v:>8.1f}"),
         ("Chatter", 8, lambda v: f"{v:>8.1f}"),
         ("Wasted (mean ± std)", 19, lambda v: f"{v[0]:8.1f} ± {v[1]:<8.1f}"),
-        ("Net Ret(ζ=2)", 12, lambda v: f"{v:>12.2f}"),
+        ("Net Ret(zeta=2)", 15, lambda v: f"{v:>15.2f}"),
     ]
 
     def _main_row(label: str, st: dict) -> List[Any]:
@@ -2073,6 +2180,7 @@ def main() -> None:
             ("Mean ± Std", 18, lambda v: f"{v[0]:7.2f} ± {v[1]:<8.2f}"),
             ("95% CI", 22, lambda v: f"[{v[0]:7.2f}, {v[1]:7.2f}]"),
             ("Neg. episodes", 13, lambda v: f"{v[0]:>4d} (min {v[1]:d})"),
+            ("Eligible", 11, lambda v: f"{v[0]:>4d}/{v[1]:<4d}"),
             ("Wasted/oracle-after", 19, lambda v: f"{v:>19.3f}"),
         ]
         print(format_row(regret_columns))
@@ -2083,11 +2191,17 @@ def main() -> None:
                 continue
             ci = st["regret_ci"]
             total_negative += st["regret_negative"]
+            has_regret = st.get("regret_eligible_episodes", 0) > 0
             print(format_row(regret_columns, [
                 name,
-                (st["regret_mean"], st["regret_std"]),
-                (ci["ci_lower"], ci["ci_upper"]),
-                (st["regret_negative"], st["regret_min"]),
+                (st["regret_mean"], st["regret_std"]) if has_regret else None,
+                (ci["ci_lower"], ci["ci_upper"]) if has_regret else None,
+                (st["regret_negative"], st["regret_min"]) if has_regret else None,
+                (
+                    st.get("regret_eligible_episodes", 0),
+                    st.get("regret_eligible_episodes", 0)
+                    + st.get("regret_excluded_episodes", 0),
+                ),
                 st.get("wasted_steps_ratio"),
             ]))
         if total_negative:
@@ -2138,7 +2252,9 @@ def main() -> None:
         "flat_label": flat_label,
         "regret_definition": (
             "signed: agent primitive actions minus the paired oracle's, never "
-            "clamped at zero, so an agent beating the ceiling shows as negative"
+            "clamped at zero; emitted only for successful exact-oracle episodes "
+            "whose rewarded task is static or whose non-decoy intervention is "
+            "a matched binding anchored schedule"
         ),
         "mismatch_types": list(signal_types),
         "strategy_detectors": strategy_detector_names,
@@ -2149,8 +2265,8 @@ def main() -> None:
             "breaks the inner loop before beta is consulted"
         ),
         "wasted_steps_definition": (
-            "primitive steps taken after the order change while the active "
-            "option's target was no longer in unfulfilled_order; the ratio "
+            "primitive actions selected after the change while the executing "
+            "option's target was absent from true_unfulfilled_order; the ratio "
             "divides by the paired oracle's post-change primitive actions"
         ),
         "exposure_definition": (
@@ -2235,6 +2351,7 @@ def main() -> None:
             "steps_after_change": results[ORACLE_KEY]["steps_after_change"],
             "stalled_steps": results[ORACLE_KEY]["stalled"],
             "pre_change_waits": results[ORACLE_KEY]["pre_change_waits"],
+            "success": results[ORACLE_KEY]["success"],
             "clairvoyant": results[ORACLE_KEY]["clairvoyant"],
             "change_fired": results[ORACLE_KEY]["change_fired"],
             "skip_reason": results[ORACLE_KEY]["skip_reason"],

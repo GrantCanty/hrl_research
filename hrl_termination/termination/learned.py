@@ -72,6 +72,8 @@ class LearnedTermination(TerminationStrategy):
         checkpoints saved before the field existed.
     """
 
+    SCIENTIFIC_TRAINING_ESTIMATOR = "on_policy_bernoulli_advantage_pg_v1"
+
     def __init__(
         self,
         goal_colors: Sequence[str] = GOAL_COLORS,
@@ -92,6 +94,7 @@ class LearnedTermination(TerminationStrategy):
         # Training provenance, written into the checkpoint by save().
         self.train_seed = seed
         self.train_tie_margin = tie_margin
+        self.training_estimator = self.SCIENTIFIC_TRAINING_ESTIMATOR
         self.device = torch.device(device)
 
         dummy_s = extract_smdp_features({"agent_pos": (1, 1)}, self.goal_colors, self.grid_size)
@@ -179,7 +182,12 @@ class LearnedTermination(TerminationStrategy):
         return prob > 0.5
 
     def train_step(self, features_list: List[np.ndarray], actions_list: List[int], advantages_list: List[float]) -> float:
-        """Perform policy-gradient update on collected termination trajectory."""
+        """Perform one on-policy Bernoulli score-function update.
+
+        The caller supplies the advantage of each sampled action and must use a
+        fresh trajectory collected under this unchanged network.  Replay data
+        require behavior probabilities and importance correction.
+        """
         if not features_list:
             return 0.0
 
@@ -188,16 +196,10 @@ class LearnedTermination(TerminationStrategy):
         adv_t = torch.tensor(np.array(advantages_list), dtype=torch.float32, device=self.device)
 
         logits = self.network(x_t)
-        # Binary cross entropy with logits against taken action weighted by advantage
+        # BCE(logit, action) is -log pi(action | state), so minimizing BCE * A
+        # is the standard score-function objective -log(pi) * advantage.
         bce_loss = F.binary_cross_entropy_with_logits(logits, a_t, reduction="none")
-        weighted_loss = bce_loss * adv_t
-
-        pos_mask = (a_t == 1)
-        neg_mask = (a_t == 0)
-        if pos_mask.any() and neg_mask.any():
-            policy_loss = 0.5 * weighted_loss[pos_mask].mean() + 0.5 * weighted_loss[neg_mask].mean()
-        else:
-            policy_loss = weighted_loss.mean()
+        policy_loss = (bce_loss * adv_t).mean()
 
         self.optimizer.zero_grad()
         policy_loss.backward()
@@ -217,6 +219,7 @@ class LearnedTermination(TerminationStrategy):
             "advantage_type": self.advantage_type,
             "seed": self.train_seed,
             "tie_margin": self.train_tie_margin,
+            "training_estimator": self.training_estimator,
         }, path)
 
     def load(self, path: str) -> None:
@@ -252,4 +255,7 @@ class LearnedTermination(TerminationStrategy):
             self.train_seed = data["seed"]
         if data.get("tie_margin") is not None:
             self.train_tie_margin = data["tie_margin"]
+        self.training_estimator = data.get(
+            "training_estimator", "legacy_unknown"
+        )
         self._trained = True
