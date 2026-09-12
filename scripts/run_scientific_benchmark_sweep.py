@@ -63,6 +63,7 @@ from plot_scientific_benchmark import plot_responsiveness_stability
 
 from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.logging.plotting import plot_pr_curves, plot_roc_curves
+from hrl_termination.logging.provenance import build_run_provenance
 from hrl_termination.logging.roc import (
     AUPRC_DEFINITION,
     aggregate_event_scores,
@@ -554,7 +555,7 @@ def _condition_sections(severity: str, timing: str, payload: Dict[str, Any]) -> 
 
     if auc:
         undefined = any(a.get("auroc") is None for a in auc.values())
-        lines.append("| Detector | AUROC | AUPRC | #pos steps | #neg steps |")
+        lines.append("| Detector | Event AUROC | Event AUPRC | #pos events | #neg events |")
         lines.append("|---|---|---|---|---|")
         for det_name, a in sorted(auc.items()):
             auroc = "undefined (single class)" if a.get("auroc") is None else f"{a['auroc']:.3f}"
@@ -566,7 +567,7 @@ def _condition_sections(severity: str, timing: str, payload: Dict[str, Any]) -> 
         if undefined:
             lines.append("")
             lines.append(
-                "This condition's steps carry only one class, so its own "
+                "This condition's change events carry only one class, so its own "
                 "AUROC/AUPRC are undefined; see the pooled curves below."
             )
         lines.append("")
@@ -580,17 +581,18 @@ def _pooled_section(pooled: Dict[str, Any], severities: List[str]) -> List[str]:
     lines.append("## Detector ROC / PR (severities pooled per timing mode)")
     lines.append("")
     lines.append(
-        "Per-condition curves are degenerate because one condition runs one "
-        "severity; positives (conflicting) and negatives (compatible/decoy) "
-        "are therefore pooled across severities within a timing mode. "
+        "Conditions are pooled across severity names within a timing mode to "
+        "increase the number of both option-validity classes. Severity does "
+        "not define the label: a positive event actually invalidated the "
+        "running option, while a negative event left it valid. "
         "Figures live in `detector_roc_<timing>/`."
     )
     lines.append("")
     lines.append(
         "Steps inside one episode are correlated and long episodes dominate a "
-        "step-pooled curve, so each timing mode is also reported with the "
-        "change event as the unit (one observation per event, scored by the "
-        "maximum M over the event's window). CIs are episode-clustered "
+        "step-pooled curve. The primary analysis therefore uses one score per "
+        "change event at its first observable post-change state. Window maxima "
+        "remain latency diagnostics only. CIs are episode-clustered "
         "bootstraps (500 resamples) of the rank AUROC."
     )
     lines.append("")
@@ -605,7 +607,7 @@ def _pooled_section(pooled: Dict[str, Any], severities: List[str]) -> List[str]:
             "AUPRC | AP | #pos | #neg |"
         )
         lines.append("|---|---|---|---|---|---|---|---|---|")
-        for unit_label, key in (("step", "auc"), ("event", "event_auc")):
+        for unit_label, key in (("event (primary)", "event_auc"), ("step", "auc")):
             for det_name, a in sorted((payload.get(key) or {}).items()):
                 undefined = a.get("auroc") is None
                 rank = (
@@ -721,12 +723,15 @@ def _pool_detector_roc(
         )
         event_auc = normalize_auc(summarize_auc(event_curves))
         pooled_roc[t_key] = {
+            "primary_unit": "change_event",
+            "event_score_rule": "first_observable_post_change_step",
             "num_steps": len(records),
             "num_events": len(event_records),
             "severities_pooled": list(severities),
             "auprc_definition": AUPRC_DEFINITION,
             "auc": auc,
             "event_auc": event_auc,
+            "primary_auc": event_auc,
         }
         roc_dir = out_root / f"detector_roc_{t_key}"
         roc_dir.mkdir(parents=True, exist_ok=True)
@@ -745,12 +750,15 @@ def _pool_detector_roc(
                     "auc": event_auc,
                     "curves": curves_to_dict(event_curves),
                 },
+                "primary_unit": "change_event",
+                "event_score_rule": "first_observable_post_change_step",
+                "primary_auc": event_auc,
             }, fp, indent=2)
         try:
-            plot_roc_curves(curves, str(roc_dir / "roc_curves.png"),
-                            title=f"Detector ROC — {t_key} (severities pooled)")
-            plot_pr_curves(curves, str(roc_dir / "pr_curves.png"),
-                           title=f"Detector PR — {t_key} (severities pooled)")
+            plot_roc_curves(event_curves, str(roc_dir / "roc_curves.png"),
+                            title=f"Event-onset Detector ROC — {t_key}")
+            plot_pr_curves(event_curves, str(roc_dir / "pr_curves.png"),
+                           title=f"Event-onset Detector PR — {t_key}")
         except Exception as exc:
             print(f"Could not render pooled ROC/PR figures for {t_key}: {exc}")
     return pooled_roc
@@ -768,7 +776,7 @@ def aggregate_condition(data: Dict[str, Any]) -> Dict[str, Any]:
             raw["learned"]["rewards"], raw["fixed_duration"]["rewards"]
         )
     if "learned" in raw and "flat_rl" in raw:
-        stat_tests["learned_vs_flat_steps"] = compute_paired_statistics(
+        stat_tests["learned_vs_reactive_navigation_steps"] = compute_paired_statistics(
             raw["learned"]["steps"], raw["flat_rl"]["steps"]
         )
     if "learned" in raw and "oracle_bfs" in raw:
@@ -793,7 +801,7 @@ def aggregate_condition(data: Dict[str, Any]) -> Dict[str, Any]:
 
     for key, (a, b, field) in {
         "learned_vs_fixed_steps": ("learned", "fixed_duration", "steps"),
-        "learned_vs_flat_steps": ("learned", "flat_rl", "steps"),
+        "learned_vs_reactive_navigation_steps": ("learned", "flat_rl", "steps"),
         "learned_vs_oracle_steps": ("learned", "oracle_bfs", "steps"),
     }.items():
         if a in raw and b in raw:
@@ -825,7 +833,10 @@ def aggregate_condition(data: Dict[str, Any]) -> Dict[str, Any]:
         "false_positive_summary": extract_fp_summary(
             data["metrics"], data.get("roc_strategy", "goal_reached")
         ),
-        "detector_auc": normalize_auc(roc.get("auc", {})),
+        "detector_auc": normalize_auc(
+            roc.get("primary_auc") or (roc.get("event_level") or {}).get("auc", {})
+        ),
+        "detector_auc_unit": "change_event",
         "roc_reference_strategy": roc.get("reference_strategy"),
         "timing_label": data.get("timing_label"),
         "oracle_clairvoyance": data.get("oracle_clairvoyance"),
@@ -841,6 +852,9 @@ def aggregate_condition(data: Dict[str, Any]) -> Dict[str, Any]:
             "switching_frequency_definition"
         ),
         "wasted_steps_definition": data.get("wasted_steps_definition"),
+        "baseline_semantics": data.get("baseline_semantics"),
+        "intervention_manifest": data.get("intervention_manifest"),
+        "provenance": data.get("provenance"),
     }
 
 
@@ -1069,6 +1083,18 @@ def main():
     all_results["_condition_errors"] = errors
     all_results["_wall_seconds"] = round(sweep_wall, 1)
     all_results["_parallel"] = args.parallel
+    checkpoint_paths: Dict[str, Optional[str]] = {
+        "primitive": args.dqn_checkpoint,
+    }
+    for variant in variants:
+        checkpoint_paths[f"meta_policy:{variant.label}"] = variant.meta_checkpoint
+        checkpoint_paths[f"learned_termination:{variant.label}"] = variant.learned_checkpoint
+    all_results["_provenance"] = build_run_provenance(
+        repo_root=repo_root,
+        config=vars(args),
+        checkpoints=checkpoint_paths,
+        device=args.device,
+    )
 
     sweep_summary_path = out_root / "scientific_sweep_summary.json"
     with open(sweep_summary_path, "w") as fp:
@@ -1093,6 +1119,8 @@ def main():
     print(f"Summary JSON saved to: {sweep_summary_path}")
     print(f"Markdown summary saved to: {markdown_path}")
     print(f"{'=' * 95}\n")
+    if errors:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

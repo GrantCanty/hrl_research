@@ -245,7 +245,7 @@ def test_event_level_collapses_long_episodes_to_one_observation_each():
     assert sum(1 for e in events if e["label"]) == 2
 
 
-def test_event_window_stops_when_the_option_is_repointed():
+def test_event_score_uses_onset_and_window_max_stops_when_repointed():
     # Steps 0-1 run an invalidated option (M high), then the meta-policy
     # re-points and M spikes again for an unrelated reason; the event's score
     # must come from the window before the re-pointing.
@@ -261,7 +261,11 @@ def test_event_window_stops_when_the_option_is_repointed():
     assert len(events) == 1
     assert events[0]["label"] is True
     assert events[0]["window_length"] == 2
-    assert events[0]["scores"]["m"] == pytest.approx(0.6)
+    # Primary inference is fixed at event onset and cannot be contaminated by
+    # how long this controller later keeps the option alive.
+    assert events[0]["scores"]["m"] == pytest.approx(0.4)
+    assert events[0]["window_max_scores"]["m"] == pytest.approx(0.6)
+    assert events[0]["score_rule"] == "first_observable_post_change_step"
 
 
 def test_clustered_bootstrap_reports_an_interval_around_the_point_estimate():
@@ -293,6 +297,16 @@ def test_average_precision_and_auprc_are_reported_separately():
     assert curve.average_precision == pytest.approx(1.0)
     assert "trapezoid" in curve.auprc_definition
     assert "average_precision" in curve.auprc_definition
+
+
+def test_average_precision_uses_distinct_empirical_scores_and_groups_ties():
+    records = [
+        {"label": True, "scores": {"m": 0.9}},
+        {"label": False, "scores": {"m": 0.8}},
+        {"label": True, "scores": {"m": 0.8}},
+    ]
+    curve = compute_detector_curves(records, detectors=["m"])["m"]
+    assert curve.average_precision == pytest.approx(5.0 / 6.0)
 
 
 # ---------------------------------------------------------------------------

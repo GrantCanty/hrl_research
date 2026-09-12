@@ -27,8 +27,9 @@ the option has been re-pointed at a valid target.  The severity name is
 recorded but does not define the label.
 
 Two statistical units are reported: step level (steps are correlated within an
-episode and long episodes dominate) and change-event level (one observation per
-event, scored by the maximum M over the event's window).  Both carry an
+episode and long episodes dominate) and change-event level (one primary
+observation per event, scored at the first observable post-change state).
+Window maxima are retained only as latency diagnostics. Both units carry an
 episode-clustered bootstrap CI for the AUROC.
 
 Usage:
@@ -479,7 +480,8 @@ def main() -> None:
         bootstrap_resamples=args.bootstraps,
         bootstrap_seed=args.seed,
     )
-    curves = compute_detector_curves(all_records, detectors=detector_names)
+    event_records = aggregate_event_scores(all_records, detectors=detector_names)
+    curves = compute_detector_curves(event_records, detectors=detector_names)
     detection_summary, delays_by_detector = compute_detection_and_delay_metrics(
         all_records, detectors=detector_names, threshold=args.threshold
     )
@@ -488,9 +490,9 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     track = "multi-item" if args.multi_item else "single-goal"
     plot_roc_curves(curves, str(out_dir / "roc_curves.png"),
-                    title=f"Mismatch Detector ROC ({track})")
+                    title=f"Event-Onset Mismatch Detector ROC ({track})")
     plot_pr_curves(curves, str(out_dir / "pr_curves.png"),
-                   title=f"Mismatch Detector Precision-Recall ({track})")
+                   title=f"Event-Onset Mismatch Detector Precision-Recall ({track})")
     plot_detection_delay_distribution(delays_by_detector, str(out_dir / "detection_delay_dist.png"))
 
     payload = {
@@ -504,6 +506,8 @@ def main() -> None:
             "the true objective; the severity name does not define the label"
         ),
         "auprc_definition": AUPRC_DEFINITION,
+        "primary_unit": "change_event",
+        "event_score_rule": "first_observable_post_change_step",
         "auc": summarize_auc(curves),
         "curves": curves_to_dict(curves),
         "by_statistical_unit": both,

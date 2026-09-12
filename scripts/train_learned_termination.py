@@ -46,6 +46,7 @@ from hrl_termination.agents.goal_conditioned_dqn import (
 )
 from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.envs.multi_item_env import MultiItemEnv
+from hrl_termination.logging.provenance import checkpoint_identity
 from hrl_termination.options.meta_policy import SMDPMetaPolicyDQN, extract_smdp_features
 from hrl_termination.options.rl_navigate_to import RLNavigateToOption
 from hrl_termination.termination.learned import LearnedTermination
@@ -284,6 +285,14 @@ def main() -> None:
         seed=args.seed,
         tie_margin=args.tie_margin,
     )
+    termination_model.source_checkpoints = {
+        "primitive": checkpoint_identity(args.dqn_checkpoint),
+        "meta_policy": checkpoint_identity(args.meta_checkpoint),
+    }
+    termination_model.training_config = {
+        key: value for key, value in vars(args).items()
+        if key not in {"checkpoint_out", "device"}
+    }
 
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         termination_model.optimizer, T_max=args.episodes, eta_min=args.lr * 0.1

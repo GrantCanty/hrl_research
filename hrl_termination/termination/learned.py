@@ -89,12 +89,15 @@ class LearnedTermination(TerminationStrategy):
     ):
         self.goal_colors = list(goal_colors)
         self.grid_size = grid_size
+        self.hidden_dim = hidden_dim
         self.deliberation_cost = deliberation_cost
         self.advantage_type = advantage_type
         # Training provenance, written into the checkpoint by save().
         self.train_seed = seed
         self.train_tie_margin = tie_margin
         self.training_estimator = self.SCIENTIFIC_TRAINING_ESTIMATOR
+        self.source_checkpoints = None
+        self.training_config = None
         self.device = torch.device(device)
 
         dummy_s = extract_smdp_features({"agent_pos": (1, 1)}, self.goal_colors, self.grid_size)
@@ -213,6 +216,7 @@ class LearnedTermination(TerminationStrategy):
         torch.save({
             "network": self.network.state_dict(),
             "input_dim": self.input_dim,
+            "hidden_dim": self.hidden_dim,
             "goal_colors": self.goal_colors,
             "grid_size": self.grid_size,
             "deliberation_cost": self.deliberation_cost,
@@ -220,6 +224,8 @@ class LearnedTermination(TerminationStrategy):
             "seed": self.train_seed,
             "tie_margin": self.train_tie_margin,
             "training_estimator": self.training_estimator,
+            "source_checkpoints": self.source_checkpoints,
+            "training_config": self.training_config,
         }, path)
 
     def load(self, path: str) -> None:
@@ -233,12 +239,33 @@ class LearnedTermination(TerminationStrategy):
         values.
         """
         data = torch.load(path, map_location=self.device)
+        saved_grid_size = data.get("grid_size")
+        if saved_grid_size is not None and int(saved_grid_size) != self.grid_size:
+            raise ValueError(
+                f"Learned-termination checkpoint {path} was trained with "
+                f"grid_size={saved_grid_size}, but this strategy uses "
+                f"grid_size={self.grid_size}."
+            )
         saved_colors = data.get("goal_colors")
         if saved_colors is not None and list(saved_colors) != self.goal_colors:
             raise ValueError(
                 f"Learned-termination checkpoint {path} was trained on goal_colors="
                 f"{list(saved_colors)} but this strategy uses {self.goal_colors}. "
                 "Retrain the termination model for the current palette."
+            )
+        saved_input_dim = data.get("input_dim")
+        if saved_input_dim is not None and int(saved_input_dim) != self.input_dim:
+            raise ValueError(
+                f"Learned-termination checkpoint {path} expects input_dim="
+                f"{saved_input_dim}, but the current feature extractor produces "
+                f"{self.input_dim}."
+            )
+        saved_hidden_dim = data.get("hidden_dim")
+        if saved_hidden_dim is not None and int(saved_hidden_dim) != self.hidden_dim:
+            raise ValueError(
+                f"Learned-termination checkpoint {path} uses hidden_dim="
+                f"{saved_hidden_dim}, but this strategy was constructed with "
+                f"hidden_dim={self.hidden_dim}."
             )
         self.network.load_state_dict(data["network"])
         saved_cost = data.get("deliberation_cost")
@@ -258,4 +285,6 @@ class LearnedTermination(TerminationStrategy):
         self.training_estimator = data.get(
             "training_estimator", "legacy_unknown"
         )
+        self.source_checkpoints = data.get("source_checkpoints")
+        self.training_config = data.get("training_config")
         self._trained = True

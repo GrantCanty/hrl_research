@@ -145,6 +145,10 @@ class MultiItemEnv(DynamicGoalEnv):
         self.order_length = min(order_length, num_keys)
         # Announced order: what the agent, its options and the detectors see.
         self.target_order: List[str] = []
+        self.initial_target_order: List[str] = []
+        self.initial_agent_pos: Tuple[int, int] = (0, 0)
+        self.initial_agent_dir: int = 0
+        self.initial_key_positions: Dict[str, Tuple[int, int]] = {}
         self.unfulfilled_order: List[str] = []
         # Rewarded order: what pickups are accepted against and what decides
         # termination. Equal to the announced order outside a decoy window.
@@ -204,6 +208,13 @@ class MultiItemEnv(DynamicGoalEnv):
         else:
             chosen = random.sample(available, self.order_length)
         self.target_order = list(chosen)
+        self.initial_target_order = list(chosen)
+        self.initial_agent_pos = tuple(int(v) for v in self.agent_pos)
+        self.initial_agent_dir = int(self.agent_dir)
+        self.initial_key_positions = {
+            color: (int(pos[0]), int(pos[1]))
+            for color, pos in self.key_positions.items()
+        }
         self.collected_items = []
         self.unfulfilled_order = list(self.target_order)
         self.true_target_order = list(self.target_order)
@@ -297,6 +308,47 @@ class MultiItemEnv(DynamicGoalEnv):
             "selection_reference": (
                 self.selection_reference if self._multi_goal_change_config else None
             ),
+        }
+
+    def intervention_manifest(self) -> dict:
+        """Immutable, JSON-safe description of this episode's intervention.
+
+        The manifest records every reset-time random outcome that determines
+        the matched task.  Controllers may execute different trajectories, but
+        equal seeds under ``selection_reference='initial_agent'`` must produce
+        equal manifests.
+        """
+        config = dict(self._multi_goal_change_config or {})
+        return {
+            "schema_version": 1,
+            "grid_size": int(self.width),
+            "layout": self.layout,
+            "key_placement": self.key_placement,
+            "agent_start_pos": list(self.initial_agent_pos),
+            "agent_start_dir": self.initial_agent_dir,
+            "key_positions": {
+                color: [int(pos[0]), int(pos[1])]
+                for color, pos in sorted(self.initial_key_positions.items())
+            },
+            "initial_target_order": list(self.initial_target_order),
+            "trigger": {
+                "mode": config.get("change_step_mode", "fixed") if config else None,
+                "scheduled_step": self._scheduled_change_step,
+                "range": list(config.get("change_step_range", (10, 60))) if config else None,
+                "anchor_fraction": self.anchor_fraction_used,
+                "anchor_distance": self.anchor_distance,
+                "anchor_fallback": self.anchor_fallback,
+                "selection_reference": self.selection_reference if config else None,
+            },
+            "intervention": {
+                "severity": self.planned_severity,
+                "replaced_item": self.planned_replaced_item,
+                "replacement": self.planned_replacement,
+                "detour": self.planned_detour,
+                "decoy_duration": config.get("decoy_duration") if config else None,
+                "planning_skip_reason": self._planned_skip_reason,
+                "matched": self.intervention_is_matched,
+            },
         }
 
     def _anchor_item(self) -> Optional[str]:

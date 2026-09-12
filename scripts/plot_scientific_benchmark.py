@@ -55,7 +55,7 @@ AGENT_COLORS = {
 
 AGENT_LABELS = {
     "oracle_bfs": "Oracle (BFS Optimal)",
-    "flat_rl": "Flat RL (Reactive)",
+    "flat_rl": "Reactive Navigation",
     "fixed_duration": "HRL [Fixed Duration (15)]",
     "goal_reached": "HRL [Goal Reached]",
     "immediate": "HRL [Immediate]",

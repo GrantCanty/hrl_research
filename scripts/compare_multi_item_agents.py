@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Master Comparison Benchmark: Flat RL vs HRL Across Option Termination Strategies
+Master Comparison Benchmark: Reactive Navigation vs HRL Termination Strategies
 on Multi-Item Sequential Order Fulfillment.
 
 Features:
@@ -92,6 +92,7 @@ from hrl_termination.logging.roc import (
     option_invalidation_flags,
     summarize_auc,
 )
+from hrl_termination.logging.provenance import build_run_provenance
 from hrl_termination.mismatch.geometric import GeometricMismatch
 from hrl_termination.mismatch.goal_identity import GoalIdentityMismatch
 from hrl_termination.mismatch.multi_item import (
@@ -385,6 +386,7 @@ def _exposure(env: MultiItemEnv) -> Dict[str, object]:
         "skip_reason": None if fired else getattr(env, "order_change_skip_reason", None),
         "scheduled_change_step": getattr(env, "_scheduled_change_step", None),
         "anchor_distance": getattr(env, "anchor_distance", None),
+        "intervention_manifest": env.intervention_manifest(),
     }
 
 
@@ -670,13 +672,13 @@ def run_bfs_oracle_episode(
     )
 
 
-def run_flat_rl_episode(
+def run_reactive_navigation_episode(
     env: MultiItemEnv,
     primitive_agent: GoalConditionedDQN,
     max_steps: int,
     target_mode: str = "nearest",
 ) -> Tuple[bool, int, int, float]:
-    """Run one matched episode for Flat RL (1-step reactive).
+    """Run the one-step reactive goal-conditioned navigation baseline.
 
     ``target_mode`` decides which outstanding item the reactive policy is
     conditioned on, re-evaluated at every primitive step:
@@ -684,7 +686,7 @@ def run_flat_rl_episode(
     ``nearest``
         The outstanding item that is cheapest to reach in primitive actions.
         The order is a set, so this is the choice the HRL meta-policy is also
-        free to make; conditioning flat RL on it keeps the comparison fair.
+        free to make; conditioning this baseline on it keeps the comparison fair.
     ``first``
         ``unfulfilled_order[0]``, the previous behaviour.  Kept so the earlier
         numbers stay reproducible.
@@ -725,6 +727,11 @@ def run_flat_rl_episode(
     success = len(state.get("true_unfulfilled_order", state.get("unfulfilled_order", []))) == 0
     items = len(state.get("collected_items", []))
     return success, ep_steps, items, ep_reward
+
+
+# Legacy import name for notebooks; reported artifacts never call this a
+# learned flat compound-task policy.
+run_flat_rl_episode = run_reactive_navigation_episode
 
 
 def run_hrl_episode(
@@ -1449,8 +1456,9 @@ def main() -> None:
              "clairvoyant.",
     )
     parser.add_argument(
-        "--flat_target", choices=["nearest", "first"], default="nearest",
-        help="Outstanding item the flat RL baseline is conditioned on: the "
+        "--reactive_target", "--flat_target", dest="flat_target",
+        choices=["nearest", "first"], default="nearest",
+        help="Outstanding item the reactive navigation baseline is conditioned on: the "
              "nearest one by action distance, or unfulfilled_order[0].",
     )
     parser.add_argument(
@@ -1496,7 +1504,7 @@ def main() -> None:
     # Load primitive DQN
     primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
     primitive_agent.eval_mode = True
-    # Shared by flat RL and every RLNavigateTo option, so all agents are
+    # Shared by reactive navigation and every RLNavigateTo option, so all agents are
     # affected identically and the strategy comparison stays paired.
     primitive_agent.set_tie_breaking(args.tie_margin, seed=args.seed)
 
@@ -1591,7 +1599,8 @@ def main() -> None:
     results = {
         "flat_rl": {"successes": 0, "steps": [], "items": [], "rewards": [],
                     "change_fired": [], "skip_reason": [],
-                    "scheduled_change_step": [], "anchor_distance": []}
+                    "scheduled_change_step": [], "anchor_distance": [],
+                    "intervention_manifest": []}
     }
     if args.include_bfs:
         results[ORACLE_KEY] = {
@@ -1601,6 +1610,7 @@ def main() -> None:
             "clairvoyant": [],
             "change_fired": [], "skip_reason": [],
             "scheduled_change_step": [], "anchor_distance": [],
+            "intervention_manifest": [],
         }
         # ``oracle_bfs`` is the historical name and is still what
         # run_scientific_benchmark_sweep.py / plot_scientific_benchmark.py read,
@@ -1610,7 +1620,8 @@ def main() -> None:
     for name in strategies:
         results[name] = {"successes": 0, "steps": [], "items": [], "switches": [], "natural": [], "wasted": [], "chatter": [], "rewards": [],
                          "change_fired": [], "skip_reason": [],
-                         "scheduled_change_step": [], "anchor_distance": []}
+                         "scheduled_change_step": [], "anchor_distance": [],
+                         "intervention_manifest": []}
 
     # Per-strategy episode diagnostics (detection / decision timing) and the
     # step-level detector scores used for the ROC/PR curves.
@@ -1630,8 +1641,8 @@ def main() -> None:
         "Oracle (exact)" if args.oracle == "exact" else "Oracle (greedy nearest)"
     )
     flat_label = (
-        "Flat RL (nearest outstanding)" if args.flat_target == "nearest"
-        else "Flat RL (first outstanding)"
+        "Reactive navigation (nearest outstanding)" if args.flat_target == "nearest"
+        else "Fixed-first reactive navigation"
     )
 
     print("=" * 115)
@@ -1642,7 +1653,7 @@ def main() -> None:
     )
     if args.include_bfs:
         print(f"  * Including the {oracle_label} benchmark ceiling (--include_bfs)")
-    print(f"  * Flat RL target: {args.flat_target} outstanding item")
+    print(f"  * Reactive navigation target: {args.flat_target} outstanding item")
     print("=" * 115)
 
     for ep in range(args.num_episodes):
@@ -1678,7 +1689,7 @@ def main() -> None:
             results[ORACLE_KEY]["clairvoyant"].append(bool(b_clair))
             _record_exposure(results[ORACLE_KEY], env)
 
-        # 1. Evaluate Flat RL on this seed
+        # 1. Evaluate the reactive goal-conditioned baseline on this seed
         # Every controller starts from the same episode-specific tie-breaking
         # stream.  A shared mutable stream makes results depend on strategy
         # ordering and can make mathematically identical policies diverge.
@@ -1693,7 +1704,7 @@ def main() -> None:
             goal_change_config=goal_change_config,
             seed=ep_seed,
         )
-        f_succ, f_steps, f_items, f_rew = run_flat_rl_episode(
+        f_succ, f_steps, f_items, f_rew = run_reactive_navigation_episode(
             env, primitive_agent, args.max_steps, target_mode=args.flat_target
         )
         results["flat_rl"]["successes"] += int(f_succ)
@@ -1867,6 +1878,8 @@ def main() -> None:
         )
         roc_payload = {
             "reference_strategy": args.roc_strategy,
+            "primary_unit": "change_event",
+            "event_score_rule": "first_observable_post_change_step",
             "label_rule": (
                 "option validity against the true objective; positives are "
                 "post-change steps whose running option no longer serves it"
@@ -1882,6 +1895,7 @@ def main() -> None:
                 "auc": normalize_auc(summarize_auc(event_curves)),
                 "curves": curves_to_dict(event_curves),
             },
+            "primary_auc": normalize_auc(summarize_auc(event_curves)),
         }
 
     def _pct(value: float) -> str:
@@ -1945,7 +1959,7 @@ def main() -> None:
         )
         print("-" * len(header))
 
-    # Flat RL line
+    # Reactive-navigation baseline line
     print(format_row(
         main_columns, _main_row(flat_label, computed_stats["flat_rl"])
     ))
@@ -2112,10 +2126,10 @@ def main() -> None:
 
             for det_name in sorted(roc_payload["auc"]):
                 print(format_row(roc_columns, _roc_row(
-                    det_name, "step", roc_payload["auc"][det_name]
+                    det_name, "event", roc_payload["event_level"]["auc"][det_name]
                 )))
                 print(format_row(roc_columns, _roc_row(
-                    det_name, "event", roc_payload["event_level"]["auc"][det_name]
+                    det_name, "step", roc_payload["auc"][det_name]
                 )))
             print(f"  AUPRC definition: {AUPRC_DEFINITION}")
             if any(a["auroc"] is None for a in roc_payload["auc"].values()):
@@ -2250,6 +2264,17 @@ def main() -> None:
         ),
         "flat_target": args.flat_target,
         "flat_label": flat_label,
+        "baseline_semantics": {
+            "canonical_name": "reactive_goal_conditioned_navigation",
+            "legacy_result_key": "flat_rl",
+            "is_flat_compound_task_policy": False,
+            "description": (
+                "One-step controller that selects an outstanding item by the "
+                "configured target rule and executes the shared goal-conditioned "
+                "primitive DQN; it is not a learned flat policy over the "
+                "remaining-item set."
+            ),
+        },
         "regret_definition": (
             "signed: agent primitive actions minus the paired oracle's, never "
             "clamped at zero; emitted only for successful exact-oracle episodes "
@@ -2285,6 +2310,7 @@ def main() -> None:
                 "rewards": results["flat_rl"]["rewards"],
                 "change_fired": results["flat_rl"]["change_fired"],
                 "skip_reason": results["flat_rl"]["skip_reason"],
+                "intervention_manifest": results["flat_rl"]["intervention_manifest"],
                 **({"regret": results["flat_rl"]["regret"]} if "regret" in results["flat_rl"] else {}),
             },
             **{
@@ -2298,6 +2324,7 @@ def main() -> None:
                     "rewards": results[k]["rewards"],
                     "change_fired": results[k]["change_fired"],
                     "skip_reason": results[k]["skip_reason"],
+                    "intervention_manifest": results[k]["intervention_manifest"],
                     **({"regret": results[k]["regret"]} if "regret" in results[k] else {}),
                 }
                 for k in strategies
@@ -2355,6 +2382,7 @@ def main() -> None:
             "clairvoyant": results[ORACLE_KEY]["clairvoyant"],
             "change_fired": results[ORACLE_KEY]["change_fired"],
             "skip_reason": results[ORACLE_KEY]["skip_reason"],
+            "intervention_manifest": results[ORACLE_KEY]["intervention_manifest"],
             "scheduled_change_step": results[ORACLE_KEY]["scheduled_change_step"],
             "oracle_mode": args.oracle,
             "oracle_clairvoyance": args.oracle_clairvoyance,
@@ -2364,6 +2392,38 @@ def main() -> None:
         # Legacy alias: run_scientific_benchmark_sweep.py and
         # plot_scientific_benchmark.py both key off ``oracle_bfs``.
         summary_data["raw_series"][ORACLE_ALIAS_KEY] = oracle_series
+
+    reference_manifests = results["flat_rl"]["intervention_manifest"]
+    compared_series = [
+        series for key, series in results.items() if key != ORACLE_ALIAS_KEY
+    ]
+    agreement = [
+        all(series["intervention_manifest"][ep] == manifest for series in compared_series)
+        for ep, manifest in enumerate(reference_manifests)
+    ]
+    if not all(agreement):
+        bad = [index for index, matched in enumerate(agreement) if not matched]
+        raise RuntimeError(
+            "Matched benchmark produced controller-dependent reset manifests "
+            f"for episode(s) {bad}. Refusing to save contaminated metrics."
+        )
+    summary_data["intervention_manifest"] = {
+        "unit": "episode",
+        "reference_controller": "reactive_goal_conditioned_navigation",
+        "manifests": reference_manifests,
+        "all_controller_manifests_equal": all(agreement),
+        "per_episode_controller_agreement": agreement,
+    }
+    summary_data["provenance"] = build_run_provenance(
+        repo_root=Path(__file__).resolve().parent.parent,
+        config=vars(args),
+        checkpoints={
+            "primitive": args.dqn_checkpoint,
+            "meta_policy": args.meta_checkpoint,
+            "learned_termination": args.learned_checkpoint,
+        },
+        device=args.device,
+    )
 
     fname = f"multi_item_benchmark_{args.change_severity}_{args.goal_change_mode}.json"
     legacy_fname = f"multi_item_benchmark_{args.change_severity}.json"
@@ -2405,14 +2465,17 @@ def main() -> None:
             import matplotlib
             matplotlib.use("Agg")
             from hrl_termination.logging.plotting import plot_pr_curves, plot_roc_curves
-            curves = compute_detector_curves(roc_step_records, detectors=detector_names)
+            event_records = aggregate_event_scores(
+                roc_step_records, detectors=detector_names
+            )
+            curves = compute_detector_curves(event_records, detectors=detector_names)
             plot_roc_curves(
                 curves, str(out_path / "roc_curves.png"),
-                title=f"Detector ROC — {args.change_severity} / {timing_label}",
+                title=f"Event-onset Detector ROC — {args.change_severity} / {timing_label}",
             )
             plot_pr_curves(
                 curves, str(out_path / "pr_curves.png"),
-                title=f"Detector PR — {args.change_severity} / {timing_label}",
+                title=f"Event-onset Detector PR — {args.change_severity} / {timing_label}",
             )
             print(f"Saved detector ROC/PR curves to {out_path}/roc_curves.png")
         except Exception as exc:  # plotting must never fail the benchmark
