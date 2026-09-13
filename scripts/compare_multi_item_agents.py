@@ -119,6 +119,8 @@ from hrl_termination.termination.mismatch_threshold import MismatchThresholdTerm
 from hrl_termination.termination.value_based import ValueBasedTermination
 from hrl_termination.termination.deliberation_cost import DeliberationCostTermination
 from hrl_termination.termination.learned import LearnedTermination
+from hrl_termination.termination.option_critic import OptionCriticTermination
+from hrl_termination.termination.trio import TRIOTermination
 
 
 DETECTOR_CLASSES = {
@@ -1546,6 +1548,8 @@ def main() -> None:
         "delib_cost_0": DeliberationCostTermination(base_cost=0.0),
         "delib_cost_2": DeliberationCostTermination(base_cost=2.0),
         "delib_cost_5": DeliberationCostTermination(base_cost=5.0),
+        "option_critic": OptionCriticTermination(),
+        "trio": TRIOTermination(base_penalty=6.0, decay_lambda=0.85),
     }
     strategy_detector_names: Dict[str, str] = {
         name: SIGNAL_FREE_STRATEGY_DETECTOR for name in strategies

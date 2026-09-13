@@ -78,6 +78,13 @@ class AggregateMetrics:
     regret_excluded_episodes: int = 0
     deliberation_cost_mean: float = 0.0
     deliberation_cost_std: float = 0.0
+    macro_duration_mean: float = 0.0
+    macro_duration_std: float = 0.0
+    macro_duration_p50: float = 0.0
+    macro_duration_p95: float = 0.0
+    normalized_regret_mean: float = 0.0
+    normalized_regret_std: float = 0.0
+    deliberation_breakeven_zeta: Optional[float] = None
 
     # Meta
     num_episodes: int = 0
@@ -128,6 +135,13 @@ class AggregateMetrics:
             "regret_excluded_episodes": self.regret_excluded_episodes,
             "deliberation_cost_mean": self.deliberation_cost_mean,
             "deliberation_cost_std": self.deliberation_cost_std,
+            "macro_duration_mean": self.macro_duration_mean,
+            "macro_duration_std": self.macro_duration_std,
+            "macro_duration_p50": self.macro_duration_p50,
+            "macro_duration_p95": self.macro_duration_p95,
+            "normalized_regret_mean": self.normalized_regret_mean,
+            "normalized_regret_std": self.normalized_regret_std,
+            "deliberation_breakeven_zeta": self.deliberation_breakeven_zeta,
             "num_episodes": self.num_episodes,
             "termination_strategy": self.termination_strategy,
             "mismatch_type": self.mismatch_type,
@@ -315,6 +329,31 @@ class MetricsComputer:
         delib_mean = float(np.mean(delib_costs))
         delib_std = float(np.std(delib_costs))
 
+        # Macro-durations (k)
+        all_durations = [
+            d for ep in episodes for d in getattr(ep, "macro_durations", [])
+        ]
+        macro_duration_mean = float(np.mean(all_durations)) if all_durations else 0.0
+        macro_duration_std = float(np.std(all_durations)) if all_durations else 0.0
+        macro_duration_p50 = float(np.median(all_durations)) if all_durations else 0.0
+        macro_duration_p95 = float(np.percentile(all_durations, 95)) if all_durations else 0.0
+
+        # Normalized regret: (agent_steps - oracle_steps) / oracle_steps
+        norm_regrets = [
+            (ep.regret / ep.oracle_steps)
+            for ep in episodes
+            if ep.regret is not None and getattr(ep, "oracle_steps", 0) > 0
+        ]
+        norm_regret_mean = float(np.mean(norm_regrets)) if norm_regrets else 0.0
+        norm_regret_std = float(np.std(norm_regrets)) if norm_regrets else 0.0
+
+        # Deliberation break-even zeta: crossover where switching cost equals wasted steps saved
+        delib_breakeven_zeta = (
+            float(wasted_mean / strategy_switch_mean)
+            if strategy_switch_mean > 0.01 and wasted_mean > 0
+            else None
+        )
+
         return AggregateMetrics(
             detection_delay_mean=delay_mean,
             detection_delay_std=delay_std,
@@ -359,6 +398,13 @@ class MetricsComputer:
             regret_excluded_episodes=n - len(regrets),
             deliberation_cost_mean=delib_mean,
             deliberation_cost_std=delib_std,
+            macro_duration_mean=macro_duration_mean,
+            macro_duration_std=macro_duration_std,
+            macro_duration_p50=macro_duration_p50,
+            macro_duration_p95=macro_duration_p95,
+            normalized_regret_mean=norm_regret_mean,
+            normalized_regret_std=norm_regret_std,
+            deliberation_breakeven_zeta=delib_breakeven_zeta,
             num_episodes=n,
             termination_strategy=termination_strategy,
             mismatch_type=mismatch_type,

@@ -8,6 +8,8 @@ from hrl_termination.termination.mismatch_threshold import MismatchThresholdTerm
 from hrl_termination.termination.value_based import ValueBasedTermination
 from hrl_termination.termination.learned import LearnedTermination
 from hrl_termination.termination.deliberation_cost import DeliberationCostTermination
+from hrl_termination.termination.option_critic import OptionCriticTermination
+from hrl_termination.termination.trio import TRIOTermination
 
 __all__ = [
     "TerminationStrategy",
@@ -18,4 +20,6 @@ __all__ = [
     "ValueBasedTermination",
     "LearnedTermination",
     "DeliberationCostTermination",
+    "OptionCriticTermination",
+    "TRIOTermination",
 ]

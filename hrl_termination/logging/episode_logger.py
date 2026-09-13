@@ -114,6 +114,8 @@ class EpisodeRecord:
     # beta fired after t* while the option was invalidated / while it was valid.
     decision_while_invalidated: bool = False
     decision_while_valid: bool = False
+    # Empirical option execution lengths (macro-durations k)
+    macro_durations: List[int] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -275,6 +277,22 @@ class EpisodeLogger:
         if crossings and self._goal_change_step is not None:
             detection_delay_invalidated = min(crossings) - self._goal_change_step
 
+        # Track empirical macro-durations k
+        switch_steps = [
+            (sw["step"] if isinstance(sw, dict) else sw.step)
+            for sw in self._option_switches
+        ]
+        macro_durations: List[int] = []
+        last_step = 0
+        for s in sorted(switch_steps):
+            if s > last_step:
+                macro_durations.append(s - last_step)
+                last_step = s
+        if total_steps > last_step:
+            macro_durations.append(total_steps - last_step)
+        elif not macro_durations and total_steps > 0:
+            macro_durations.append(total_steps)
+
         record = EpisodeRecord(
             episode_id=self._episode_id,
             total_steps=total_steps,
@@ -284,6 +302,7 @@ class EpisodeLogger:
             final_goal=final_goal,
             goal_changes=self._goal_changes,
             option_switches=self._option_switches,
+            macro_durations=macro_durations,
             wasted_steps=self._wasted_steps,
             oracle_steps=oracle_steps,
             oracle_steps_after_change=oracle_steps_after_change,
