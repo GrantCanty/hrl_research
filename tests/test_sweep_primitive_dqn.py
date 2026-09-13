@@ -1,0 +1,71 @@
+"""Unit tests for the multi-candidate concurrent sweep script."""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+import pytest
+
+from scripts.sweep_primitive_dqn import (
+    CandidateConfig,
+    CandidateSlot,
+    build_sweep_candidates,
+    render_leaderboard_table,
+    train_concurrent_candidates,
+)
+from hrl_termination.agents.goal_conditioned_dqn import GoalConditionedDQN
+
+
+def test_build_sweep_candidates():
+    class DummyArgs:
+        sweep_config = None
+        sweep_preset = "stability"
+        sweep_gammas = [0.90, 0.95]
+        sweep_lrs = [1e-4, 3e-4]
+        sweep_min_epsilons = None
+        sweep_replay_capacities = None
+        sweep_taus = None
+        sweep_dueling = None
+
+    base_cfg = CandidateConfig(experiment_name="base")
+    candidates = build_sweep_candidates(DummyArgs(), base_cfg, Path("/tmp"))
+    # 2 gammas x 2 lrs = 4 candidates
+    assert len(candidates) == 4
+    gammas = {c.gamma for c in candidates}
+    lrs = {c.learning_rate for c in candidates}
+    assert gammas == {0.90, 0.95}
+    assert lrs == {1e-4, 3e-4}
+
+
+def test_concurrent_candidates_dry_run():
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_dir = Path(tmp_dir)
+        c1 = CandidateConfig(
+            experiment_name="agent_g90",
+            gamma=0.90,
+            episodes=6,
+            evaluation_interval=3,
+            evaluation_episodes=2,
+            checkpoint_path=str(out_dir / "agent_g90.pt"),
+        )
+        c2 = CandidateConfig(
+            experiment_name="agent_g95",
+            gamma=0.95,
+            episodes=6,
+            evaluation_interval=3,
+            evaluation_episodes=2,
+            checkpoint_path=str(out_dir / "agent_g95.pt"),
+        )
+
+        results = train_concurrent_candidates([c1, c2], device="cpu", output_dir=out_dir)
+        assert len(results) == 2
+        for r in results:
+            assert r["episodes"] == 6
+            assert Path(r["checkpoint_path"]).exists()
+            # Verify checkpoint is loadable by standard GoalConditionedDQN
+            loaded = GoalConditionedDQN.load(r["checkpoint_path"], device="cpu")
+            assert len(loaded.goal_names) == 6
+
+        table = render_leaderboard_table(results)
+        assert "agent_g90" in table
+        assert "agent_g95" in table
