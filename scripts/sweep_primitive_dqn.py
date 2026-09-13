@@ -311,6 +311,96 @@ class CandidateSlot:
         self.env.close()
 
 
+def format_evaluation_report(
+    experiment_name: str,
+    episode: int,
+    evaluation: Dict[str, Any],
+    is_best: bool,
+    is_best_oracle: bool,
+    training_updates: int,
+) -> str:
+    """Format full multi-line evaluation diagnostics identical to train_primitive_dqn."""
+    def percentage(value: object) -> str:
+        return "N/A" if value is None else f"{float(value):.1%}"
+
+    def steps(value: object) -> str:
+        return "N/A" if value is None else f"{float(value):.1f}"
+
+    def number(value: object) -> str:
+        return "N/A" if value is None else f"{float(value):+.3f}"
+
+    success = float(evaluation.get("success_rate", 0.0))
+    saved_labels = []
+    if is_best:
+        saved_labels.append("saved best success-ranked")
+    if is_best_oracle:
+        saved_labels.append("saved best oracle")
+    saved = f" | {', '.join(saved_labels)}" if saved_labels else ""
+    lines = [
+        f"\n[{experiment_name}] greedy evaluation at episode {episode:5d} | "
+        f"updates {training_updates:,} | "
+        f"epsilon 0.00 | validation success {success:.1%} | "
+        f"avg successful steps {steps(evaluation.get('mean_steps_on_success'))}{saved}"
+    ]
+    clean = evaluation.get("clean_evaluation")
+    if clean is not None:
+        lines.append(
+            "    clean control      | all keys present, reset start | "
+            f"validation success {percentage(clean.get('success_rate'))} | "
+            f"avg successful steps {steps(clean.get('mean_steps_on_success'))} | "
+            f"oracle-optimal actions {percentage(clean.get('oracle_action_agreement_rate'))}"
+        )
+    by_relation = evaluation.get("by_target_relation", {})
+    for relation in ("same_room", "adjacent_room", "diagonal_room", "doorway_start"):
+        if relation in by_relation:
+            group = by_relation[relation]
+            lines.append(
+                f"    {relation:14s} success {percentage(group.get('success_rate')):>6s} "
+                f"({group.get('successes', 0)}/{group.get('episodes', 0)}) | "
+                f"avg successful steps {steps(group.get('mean_steps_on_success'))}"
+            )
+    diagnostics = evaluation.get("diagnostics", {})
+    if diagnostics:
+        lines.append(
+            "    policy diagnostics | "
+            f"oracle-optimal actions {percentage(diagnostics.get('oracle_action_agreement_rate'))} | "
+            f"invalid actions {percentage(diagnostics.get('invalid_action_rate'))} | "
+            f"repeated states {percentage(diagnostics.get('repeated_state_rate'))}"
+        )
+        action_counts = diagnostics.get("action_counts", {})
+        if action_counts:
+            action_total = sum(action_counts.values()) or 1
+            lines.append(
+                "    greedy action mix  | "
+                + " | ".join(
+                    f"{action}={count / action_total:.1%}"
+                    for action, count in action_counts.items()
+                )
+            )
+        lines.append(
+            "    Q diagnostics      | "
+            f"valid mean {number(diagnostics.get('valid_q_mean'))} | "
+            f"abs max {number(diagnostics.get('valid_q_abs_max'))} | "
+            f"chosen margin {number(diagnostics.get('chosen_q_margin_mean'))} | "
+            f"forward-v-turn {number(diagnostics.get('forward_vs_turn_q_margin_mean'))} | "
+            f"oracle margin {number(diagnostics.get('oracle_q_margin_mean'))} "
+            f"({percentage(diagnostics.get('oracle_q_margin_positive_rate'))} positive)"
+        )
+    for heading, key in (
+        ("start-room success ", "by_start_room"),
+        ("target-room success", "by_target_room"),
+    ):
+        groups = evaluation.get(key, {})
+        room_parts = [
+            f"{room}={percentage(group.get('success_rate'))}({group.get('successes', 0)}/{group.get('episodes', 0)})"
+            for room, group in groups.items()
+            if group.get("episodes")
+        ]
+        if room_parts:
+            lines.append(f"    {heading} | " + " | ".join(room_parts))
+    return "\n".join(lines)
+
+
 # ==============================================================================
 # Multi-Candidate Concurrent Trainer
 # ==============================================================================
@@ -438,6 +528,19 @@ def train_concurrent_candidates(
                         slot.target, slot.episode_replay_transitions
                     )
 
+                # Periodic training progress every 100 episodes
+                if slot.episodes_completed % 100 == 0:
+                    recent_succ = sum(slot.recent_successes) / max(1, len(slot.recent_successes))
+                    avg_loss = (slot.total_loss / slot.loss_updates) if slot.loss_updates > 0 else 0.0
+                    print(
+                        f"[{cfg.experiment_name}] episode {slot.episodes_completed:5d}/{cfg.episodes} "
+                        f"({slot.episodes_completed / cfg.episodes:>5.1%}) | "
+                        f"recent success {recent_succ:>6.1%} | "
+                        f"epsilon {epsilon:.3f} | "
+                        f"loss {avg_loss:.4f} (updates {slot.loss_updates:,})",
+                        flush=True,
+                    )
+
                 # Periodic evaluation
                 if slot.episodes_completed % cfg.evaluation_interval == 0:
                     eval_rec = evaluate_navigation_policy(
@@ -489,12 +592,15 @@ def train_concurrent_candidates(
                             metadata={"selected_at_episode": slot.episodes_completed, "evaluation": eval_rec},
                         )
 
-                    marker = " [*BEST*]" if is_best else ""
-                    print(
-                        f"  [{cfg.experiment_name}] EVAL @ Ep {slot.episodes_completed}: "
-                        f"Succ={eval_succ:.1%}, OracleAgree={oracle_agree:.1%}, Steps={mean_steps:.1f}{marker}",
-                        flush=True,
+                    report_str = format_evaluation_report(
+                        experiment_name=cfg.experiment_name,
+                        episode=slot.episodes_completed,
+                        evaluation=eval_rec,
+                        is_best=is_best,
+                        is_best_oracle=is_best_oracle,
+                        training_updates=slot.agent.updates,
                     )
+                    print(report_str, flush=True)
 
                 # Reset for next episode or finish
                 if slot.episodes_completed >= cfg.episodes:
