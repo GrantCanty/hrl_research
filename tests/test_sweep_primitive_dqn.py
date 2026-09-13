@@ -60,6 +60,46 @@ def test_build_sweep_candidates_with_indices_and_grid():
     assert {c.learning_rate for c in candidates} == {9e-6, 1e-5}
 
 
+def test_user_flags_in_build_candidates():
+    class DummyArgs:
+        indices = "5,6"
+        sweep_config = None
+        sweep_preset = "stability"
+        sweep_gammas = [0.95]
+        sweep_lrs = [1e-5]
+        sweep_min_epsilons = None
+        sweep_replay_capacities = None
+        sweep_taus = None
+        sweep_dueling = None
+        auxiliary_margin = 0.3
+        auxiliary_oracle_loss_weight = 0.075
+
+    base_cfg = CandidateConfig(
+        experiment_name="base",
+        successful_replay_fraction=0.2,
+        evaluation_interval=500,
+        evaluation_episodes=500,
+        auxiliary_margin=0.3,
+        min_epsilon=0.02,
+    )
+    candidates = build_sweep_candidates(DummyArgs(), base_cfg, Path("/tmp"))
+    assert len(candidates) == 2
+    # Cond 5 keeps aux weight 0.0
+    c5 = [c for c in candidates if "cond5" in c.experiment_name][0]
+    # Cond 6 gets overridden to 0.075
+    c6 = [c for c in candidates if "cond6" in c.experiment_name][0]
+    assert c5.auxiliary_oracle_loss_weight == 0.0
+    assert c6.auxiliary_oracle_loss_weight == 0.075
+    assert c5.auxiliary_margin == 0.3
+    assert c6.auxiliary_margin == 0.3
+    assert c5.min_epsilon == 0.02
+    assert c6.min_epsilon == 0.02
+    assert c5.successful_replay_fraction == 0.2
+    assert c5.evaluation_interval == 500
+    assert c5.evaluation_episodes == 500
+
+
+
 
 def test_concurrent_candidates_dry_run():
     with tempfile.TemporaryDirectory() as tmp_dir:

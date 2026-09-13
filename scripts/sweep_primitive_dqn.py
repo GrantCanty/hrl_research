@@ -690,7 +690,12 @@ def build_sweep_candidates(
             for idx in idx_list:
                 if idx not in CANONICAL_CONDITIONS:
                     raise ValueError(f"Unknown condition index {idx}. Available: {sorted(CANONICAL_CONDITIONS.keys())}")
-                cond = CANONICAL_CONDITIONS[idx]
+                cond = dict(CANONICAL_CONDITIONS[idx])
+                if getattr(args, "auxiliary_oracle_loss_weight", None) is not None:
+                    if cond["auxiliary_oracle_loss_weight"] > 0.0:
+                        cond["auxiliary_oracle_loss_weight"] = args.auxiliary_oracle_loss_weight
+                if getattr(args, "auxiliary_margin", None) is not None:
+                    cond["auxiliary_margin"] = args.auxiliary_margin
                 index_variations.append({
                     "experiment_name": f"cond{idx}_{cond['feature_strategy']}_aux{cond['auxiliary_oracle_loss_weight']:g}",
                     **cond,
@@ -728,6 +733,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Multi-candidate concurrent sweep for primitive DQNs.")
     parser.add_argument("--episodes", type=int, default=5_000, help="Episodes per agent.")
     parser.add_argument("--decay_fraction", type=float, default=0.60, help="Fraction of episodes over which epsilon decays to min_epsilon.")
+    parser.add_argument("--min_epsilon", type=float, default=0.25, help="Minimum exploration epsilon floor.")
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--num_keys", type=int, default=6)
     parser.add_argument("--layout", choices=("open", "four_rooms"), default="four_rooms")
@@ -738,7 +744,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dueling", action="store_true", default=False, help="Use Dueling Q-Network (default: False).")
     parser.add_argument("--no_dueling", dest="dueling", action="store_false")
     parser.add_argument("--replay_capacity", type=int, default=500_000)
+    parser.add_argument("--successful_replay_fraction", type=float, default=0.20, help="Fraction of sampled replay transitions from successful episodes.")
     parser.add_argument("--target_update_tau", type=float, default=0.0015)
+    parser.add_argument("--auxiliary_margin", type=float, default=0.10, help="Margin for auxiliary oracle ranking loss.")
+    parser.add_argument("--auxiliary_oracle_loss_weight", type=float, default=None, help="Loss weight for BFS auxiliary oracle ranking loss.")
+    parser.add_argument("--evaluation_interval", type=int, default=500, help="Interval of episodes between evaluation runs.")
+    parser.add_argument("--evaluation_episodes", type=int, default=100, help="Number of evaluation episodes per run.")
     parser.add_argument("--max_concurrent", type=int, default=8, help="Max candidate agents running concurrently in 1 process.")
     parser.add_argument("--gpus", default=None, help="Comma-separated GPU IDs, e.g. 0,1. Distributes conditions across GPUs concurrently with 1 process per GPU.")
     parser.add_argument("--indices", default=None, help="Comma-separated canonical condition indices, e.g. 5,6 to run the controlled BFS auxiliary loss comparison.")
@@ -773,12 +784,13 @@ def main() -> None:
             devices = ["cpu"]
 
     episodes = 20 if args.dry_run else args.episodes
-    eval_interval = 10 if args.dry_run else 500
-    eval_episodes = 10 if args.dry_run else 100
+    eval_interval = 10 if args.dry_run else args.evaluation_interval
+    eval_episodes = 10 if args.dry_run else args.evaluation_episodes
 
     base_config = CandidateConfig(
         experiment_name="base",
         episodes=episodes,
+        min_epsilon=args.min_epsilon,
         decay_fraction=args.decay_fraction,
         grid_size=args.grid_size,
         num_keys=args.num_keys,
@@ -789,7 +801,10 @@ def main() -> None:
         hidden_dim=args.hidden_dim,
         dueling=args.dueling,
         replay_capacity=args.replay_capacity,
+        successful_replay_fraction=args.successful_replay_fraction,
         target_update_tau=args.target_update_tau,
+        auxiliary_margin=args.auxiliary_margin,
+        auxiliary_oracle_loss_weight=args.auxiliary_oracle_loss_weight if args.auxiliary_oracle_loss_weight is not None else 0.01,
         evaluation_interval=eval_interval,
         evaluation_episodes=eval_episodes,
     )
