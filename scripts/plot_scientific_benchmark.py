@@ -163,6 +163,8 @@ DETECTOR_COLORS = {
     "geometric": "#2980b9",
     "value_based": "#8e44ad",
     "predictive": "#d35400",
+    "cusum": "#16a085",
+    "successor_cosine": "#d4ac0d",
 }
 
 

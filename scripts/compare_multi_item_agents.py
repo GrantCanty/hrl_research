@@ -103,6 +103,8 @@ from hrl_termination.mismatch.multi_item import (
 )
 from hrl_termination.mismatch.predictive import PredictiveMismatch
 from hrl_termination.mismatch.value_based import ValueBasedMismatch
+from hrl_termination.mismatch.cusum import CUSUMChangeDetector
+from hrl_termination.mismatch.successor_cosine import SuccessorFeatureCosineDetector
 from hrl_termination.oracle.multi_item_oracle import (
     item_in_front,
     plan_collect_all,
@@ -124,6 +126,8 @@ DETECTOR_CLASSES = {
     "geometric": GeometricMismatch,
     "value_based": ValueBasedMismatch,
     "predictive": PredictiveMismatch,
+    "cusum": CUSUMChangeDetector,
+    "successor_cosine": SuccessorFeatureCosineDetector,
 }
 
 

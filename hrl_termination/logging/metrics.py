@@ -60,6 +60,7 @@ class AggregateMetrics:
     wasted_steps_std: float = 0.0
     oracle_steps_after_change_mean: float = 0.0
     wasted_steps_ratio: float = 0.0
+    decoy_window_suppression_rate: float = 0.0
 
     # Student 2 metrics
     switching_frequency_mean: float = 0.0
@@ -113,6 +114,7 @@ class AggregateMetrics:
             "wasted_steps_std": self.wasted_steps_std,
             "oracle_steps_after_change_mean": self.oracle_steps_after_change_mean,
             "wasted_steps_ratio": self.wasted_steps_ratio,
+            "decoy_window_suppression_rate": self.decoy_window_suppression_rate,
             "switching_frequency_mean": self.switching_frequency_mean,
             "switching_frequency_std": self.switching_frequency_std,
             "strategy_switching_frequency_mean": self.strategy_switching_frequency_mean,
@@ -253,6 +255,15 @@ class MetricsComputer:
             detection_fp_rate_sev = 0.0
             decision_fp_rate_sev = 0.0
 
+        decoy_eps = [ep for ep in changed if _severity(ep) == "decoy"]
+        if decoy_eps:
+            decoy_suppression_rate = sum(
+                1 for ep in decoy_eps
+                if ep.detection_delay is None
+            ) / len(decoy_eps)
+        else:
+            decoy_suppression_rate = 1.0
+
         # Wasted steps, and their ratio to the oracle's post-change optimum
         wasted = [ep.wasted_steps for ep in episodes]
         wasted_mean = float(np.mean(wasted))
@@ -334,6 +345,7 @@ class MetricsComputer:
             wasted_steps_std=wasted_std,
             oracle_steps_after_change_mean=oracle_after_mean,
             wasted_steps_ratio=wasted_ratio,
+            decoy_window_suppression_rate=decoy_suppression_rate,
             switching_frequency_mean=switch_mean,
             switching_frequency_std=switch_std,
             strategy_switching_frequency_mean=strategy_switch_mean,
