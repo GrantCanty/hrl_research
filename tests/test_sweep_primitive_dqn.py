@@ -37,6 +37,30 @@ def test_build_sweep_candidates():
     assert lrs == {1e-4, 3e-4}
 
 
+def test_build_sweep_candidates_with_indices_and_grid():
+    class DummyArgs:
+        indices = "5,6"
+        sweep_config = None
+        sweep_preset = "stability"
+        sweep_gammas = [0.95, 0.98]
+        sweep_lrs = [9e-6, 1e-5]
+        sweep_min_epsilons = None
+        sweep_replay_capacities = None
+        sweep_taus = None
+        sweep_dueling = None
+
+    base_cfg = CandidateConfig(experiment_name="base", decay_fraction=0.109375)
+    candidates = build_sweep_candidates(DummyArgs(), base_cfg, Path("/tmp"))
+    # 2 indices x 2 gammas x 2 lrs = 8 candidates
+    assert len(candidates) == 8
+    assert all(c.decay_fraction == 0.109375 for c in candidates)
+    aux_weights = {c.auxiliary_oracle_loss_weight for c in candidates}
+    assert aux_weights == {0.0, 0.01}
+    assert {c.gamma for c in candidates} == {0.95, 0.98}
+    assert {c.learning_rate for c in candidates} == {9e-6, 1e-5}
+
+
+
 def test_concurrent_candidates_dry_run():
     with tempfile.TemporaryDirectory() as tmp_dir:
         out_dir = Path(tmp_dir)

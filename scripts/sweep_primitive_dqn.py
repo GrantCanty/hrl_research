@@ -647,40 +647,28 @@ def build_sweep_candidates(
 ) -> List[CandidateConfig]:
     indices_arg = getattr(args, "indices", None)
     sweep_cfg_arg = getattr(args, "sweep_config", None)
-    if indices_arg:
-        idx_list = [int(x.strip()) for x in indices_arg.split(",") if x.strip()]
-        variations = []
-        for idx in idx_list:
-            if idx not in CANONICAL_CONDITIONS:
-                raise ValueError(f"Unknown condition index {idx}. Available: {sorted(CANONICAL_CONDITIONS.keys())}")
-            cond = CANONICAL_CONDITIONS[idx]
-            variations.append({
-                "experiment_name": f"condition_{idx}_{cond['feature_strategy']}_aux{cond['auxiliary_oracle_loss_weight']:g}",
-                **cond,
-            })
-    elif sweep_cfg_arg:
+    if sweep_cfg_arg:
         with open(sweep_cfg_arg, "r") as fp:
-            data = json.load(fp)
-        variations = data
+            variations = json.load(fp)
     else:
         grid_keys = {}
-        if args.sweep_gammas is not None:
+        if getattr(args, "sweep_gammas", None) is not None:
             grid_keys["gamma"] = args.sweep_gammas
-        if args.sweep_lrs is not None:
+        if getattr(args, "sweep_lrs", None) is not None:
             grid_keys["learning_rate"] = args.sweep_lrs
-        if args.sweep_min_epsilons is not None:
+        if getattr(args, "sweep_min_epsilons", None) is not None:
             grid_keys["min_epsilon"] = args.sweep_min_epsilons
-        if args.sweep_replay_capacities is not None:
+        if getattr(args, "sweep_replay_capacities", None) is not None:
             grid_keys["replay_capacity"] = args.sweep_replay_capacities
-        if args.sweep_taus is not None:
+        if getattr(args, "sweep_taus", None) is not None:
             grid_keys["target_update_tau"] = args.sweep_taus
-        if args.sweep_dueling is not None:
+        if getattr(args, "sweep_dueling", None) is not None:
             grid_keys["dueling"] = [d.lower() == "true" for d in args.sweep_dueling]
 
+        grid_variations = []
         if grid_keys:
             names = list(grid_keys.keys())
             value_lists = [grid_keys[k] for k in names]
-            variations = []
             for combo in itertools.product(*value_lists):
                 var = dict(zip(names, combo))
                 parts = []
@@ -694,9 +682,34 @@ def build_sweep_candidates(
                     else:
                         parts.append(f"{k}_{v}")
                 var["experiment_name"] = "_".join(parts)
-                variations.append(var)
+                grid_variations.append(var)
+
+        if indices_arg:
+            idx_list = [int(x.strip()) for x in indices_arg.split(",") if x.strip()]
+            index_variations = []
+            for idx in idx_list:
+                if idx not in CANONICAL_CONDITIONS:
+                    raise ValueError(f"Unknown condition index {idx}. Available: {sorted(CANONICAL_CONDITIONS.keys())}")
+                cond = CANONICAL_CONDITIONS[idx]
+                index_variations.append({
+                    "experiment_name": f"cond{idx}_{cond['feature_strategy']}_aux{cond['auxiliary_oracle_loss_weight']:g}",
+                    **cond,
+                })
+
+            if grid_variations:
+                variations = []
+                for ivar in index_variations:
+                    for gvar in grid_variations:
+                        merged = dict(ivar)
+                        merged.update({k: v for k, v in gvar.items() if k != "experiment_name"})
+                        merged["experiment_name"] = f"{ivar['experiment_name']}_{gvar['experiment_name']}"
+                        variations.append(merged)
+            else:
+                variations = index_variations
+        elif grid_variations:
+            variations = grid_variations
         else:
-            variations = SWEEP_PRESETS.get(args.sweep_preset, SWEEP_PRESETS["stability"])
+            variations = SWEEP_PRESETS.get(getattr(args, "sweep_preset", "stability"), SWEEP_PRESETS["stability"])
 
     candidates: List[CandidateConfig] = []
     for var in variations:
@@ -714,6 +727,7 @@ def build_sweep_candidates(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Multi-candidate concurrent sweep for primitive DQNs.")
     parser.add_argument("--episodes", type=int, default=5_000, help="Episodes per agent.")
+    parser.add_argument("--decay_fraction", type=float, default=0.60, help="Fraction of episodes over which epsilon decays to min_epsilon.")
     parser.add_argument("--grid_size", type=int, default=13)
     parser.add_argument("--num_keys", type=int, default=6)
     parser.add_argument("--layout", choices=("open", "four_rooms"), default="four_rooms")
@@ -765,6 +779,7 @@ def main() -> None:
     base_config = CandidateConfig(
         experiment_name="base",
         episodes=episodes,
+        decay_fraction=args.decay_fraction,
         grid_size=args.grid_size,
         num_keys=args.num_keys,
         layout=args.layout,
