@@ -60,6 +60,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
 from plot_scientific_benchmark import plot_responsiveness_stability
+from compare_multi_item_agents import DETECTOR_CLASSES
 
 from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.logging.plotting import plot_pr_curves, plot_roc_curves
@@ -915,8 +916,8 @@ def main():
     )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--include_bfs", action="store_true", default=False, help="Include BFS Action Oracle ceiling")
-    parser.add_argument("--mismatch_type", nargs="+", default=["goal_identity", "geometric", "value_based", "predictive"],
-                        choices=["goal_identity", "geometric", "value_based", "predictive"],
+    parser.add_argument("--mismatch_type", nargs="+", default=sorted(DETECTOR_CLASSES),
+                        choices=sorted(DETECTOR_CLASSES),
                         help="Detectors feeding the threshold strategies; one "
                              "mismatch_threshold_<detector>_<tau> strategy per pair.")
     parser.add_argument("--mismatch_thresholds", type=float, nargs="+", default=[0.3, 0.5, 0.7],
