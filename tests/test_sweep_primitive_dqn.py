@@ -133,3 +133,45 @@ def test_concurrent_candidates_dry_run():
         table = render_leaderboard_table(results)
         assert "agent_g90" in table
         assert "agent_g95" in table
+
+
+def test_candidate_gpu_partitioning_by_index():
+    class DummyArgs:
+        indices = "5,6"
+        sweep_config = None
+        sweep_preset = "stability"
+        sweep_gammas = [0.95, 0.97, 0.98]
+        sweep_lrs = [9e-6, 1e-5]
+        sweep_min_epsilons = None
+        sweep_replay_capacities = None
+        sweep_taus = None
+        sweep_dueling = None
+
+    base_cfg = CandidateConfig(experiment_name="base")
+    candidates = build_sweep_candidates(DummyArgs(), base_cfg, Path("/tmp"))
+    assert len(candidates) == 12
+
+    devices = ["cuda:0", "cuda:1"]
+    chunks_per_device = [[] for _ in range(len(devices))]
+    idx_list = [5, 6]
+    idx_to_slot = {idx: d_idx % len(devices) for d_idx, idx in enumerate(idx_list)}
+    for cand in candidates:
+        for idx in idx_list:
+            if cand.experiment_name.startswith(f"cond{idx}_"):
+                chunks_per_device[idx_to_slot[idx]].append(cand)
+                break
+
+    # cuda:0 should get all index 5 candidates (6 total: 3 gammas x 2 lrs)
+    assert len(chunks_per_device[0]) == 6
+    assert all("cond5" in c.experiment_name for c in chunks_per_device[0])
+    lrs_gpu0 = [c.learning_rate for c in chunks_per_device[0]]
+    assert lrs_gpu0.count(9e-6) == 3
+    assert lrs_gpu0.count(1e-5) == 3
+
+    # cuda:1 should get all index 6 candidates (6 total: 3 gammas x 2 lrs)
+    assert len(chunks_per_device[1]) == 6
+    assert all("cond6" in c.experiment_name for c in chunks_per_device[1])
+    lrs_gpu1 = [c.learning_rate for c in chunks_per_device[1]]
+    assert lrs_gpu1.count(9e-6) == 3
+    assert lrs_gpu1.count(1e-5) == 3
+

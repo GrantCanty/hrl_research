@@ -820,10 +820,25 @@ def main() -> None:
 
     if len(devices) > 1 and len(candidates) > 1:
         # Multi-GPU execution: partition candidates across devices with 1 worker process per GPU
-        # e.g. candidate 0 on cuda:0, candidate 1 on cuda:1
         chunks_per_device: List[List[CandidateConfig]] = [[] for _ in range(len(devices))]
-        for i, cand in enumerate(candidates):
-            chunks_per_device[i % len(devices)].append(cand)
+        indices_arg = getattr(args, "indices", None)
+        if indices_arg:
+            idx_list = [int(x.strip()) for x in indices_arg.split(",") if x.strip()]
+            idx_to_slot = {idx: d_idx % len(devices) for d_idx, idx in enumerate(idx_list)}
+            for cand in candidates:
+                assigned = False
+                for idx in idx_list:
+                    if cand.experiment_name.startswith(f"cond{idx}_"):
+                        chunks_per_device[idx_to_slot[idx]].append(cand)
+                        assigned = True
+                        break
+                if not assigned:
+                    chunks_per_device[0].append(cand)
+        else:
+            chunk_size = (len(candidates) + len(devices) - 1) // len(devices)
+            for i, cand in enumerate(candidates):
+                slot_idx = min(i // chunk_size, len(devices) - 1)
+                chunks_per_device[slot_idx].append(cand)
 
         worker_tasks = [
             (chunks_per_device[d_idx], devices[d_idx], str(out_dir))
