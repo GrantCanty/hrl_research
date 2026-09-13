@@ -35,8 +35,9 @@ Statistical unit
 ----------------
 Steps within an episode are strongly correlated and long episodes dominate a
 step-pooled curve.  :func:`aggregate_event_scores` collapses each change event
-into a single observation (the maximum M over the event's window), and
-:func:`bootstrap_auroc_ci` resamples whole episodes rather than steps.
+into one observation at event onset.  This is the primary detector endpoint
+because it is independent of the controller's later decision and event-window
+length.  :func:`bootstrap_auroc_ci` resamples whole episodes rather than steps.
 
 Use :func:`label_step` to build records so both tracks agree on the labelling.
 """
@@ -53,8 +54,8 @@ DEFAULT_DETECTORS = ("goal_identity", "geometric", "value_based", "predictive")
 
 AUPRC_DEFINITION = (
     "trapezoid over the (recall, precision) points of the tau grid; "
-    "average_precision reports the step-wise sum sum_n (R_n - R_{n-1}) * P_n "
-    "over the same grid"
+    "average_precision is empirical non-interpolated AP, "
+    "sum_n (R_n - R_{n-1}) * P_n at each distinct detector score"
 )
 
 
@@ -291,18 +292,31 @@ def _auc(x: Sequence[float], y: Sequence[float]) -> float:
     return float(np.trapezoid(ys, xs)) if hasattr(np, "trapezoid") else float(np.trapz(ys, xs))
 
 
-def _average_precision(recall: Sequence[float], precision: Sequence[float]) -> float:
-    """Step-wise ``sum_n (R_n - R_{n-1}) * P_n`` over the τ grid."""
-    if not recall:
-        return 0.0
-    order = np.argsort(np.asarray(recall, dtype=float))
-    rs = np.asarray(recall, dtype=float)[order]
-    ps = np.asarray(precision, dtype=float)[order]
-    prev_r = 0.0
+def _average_precision(scores: np.ndarray, labels: np.ndarray) -> Optional[float]:
+    """Empirical non-interpolated AP, grouping tied detector scores."""
+    scores = np.asarray(scores, dtype=float)
+    labels = np.asarray(labels, dtype=bool)
+    n_pos = int(labels.sum())
+    if n_pos == 0:
+        return None
+    order = np.argsort(-scores, kind="mergesort")
+    sorted_scores = scores[order]
+    sorted_labels = labels[order]
+    tp = fp = 0
+    previous_recall = 0.0
     total = 0.0
-    for r, p in zip(rs, ps):
-        total += (r - prev_r) * p
-        prev_r = r
+    i = 0
+    while i < len(sorted_scores):
+        j = i + 1
+        while j < len(sorted_scores) and sorted_scores[j] == sorted_scores[i]:
+            j += 1
+        tp += int(sorted_labels[i:j].sum())
+        fp += int((~sorted_labels[i:j]).sum())
+        recall = tp / n_pos
+        precision = tp / (tp + fp)
+        total += (recall - previous_recall) * precision
+        previous_recall = recall
+        i = j
     return float(total)
 
 
@@ -400,7 +414,7 @@ def compute_detector_curves(
             auroc=_auc(roc_x, roc_y),
             auprc=_auc(recall, precision),
             auroc_rank=_rank_auroc(scores, label_arr),
-            average_precision=_average_precision(recall, precision),
+            average_precision=_average_precision(scores, label_arr),
             num_positive=n_pos,
             num_negative=n_neg,
         )
@@ -462,11 +476,12 @@ def aggregate_event_scores(
 ) -> List[dict]:
     """Collapse step records into one observation per change event.
 
-    Each event contributes a single record whose score is ``max M`` over the
-    event's window: from the event until the option is re-pointed at a valid
-    target (invalidated events) or until the episode ends / the announcement
-    reverts (non-invalidated events).  The event's label is the option's
-    validity at fire time.
+    Each event contributes one primary score measured on the first
+    post-transition record at which the change is observable.  A maximum over
+    the subsequent event window is retained as ``window_max_scores`` for
+    latency diagnostics, but is not used for primary AUROC/AP because it
+    depends on how long the evaluated controller lets the option persist.  The
+    event's label is the option's validity at fire time.
 
     Records without an event index (pre-change steps) are dropped, so the
     result is one observation per event rather than per step.
@@ -503,7 +518,11 @@ def aggregate_event_scores(
             window = group
         if not window:
             continue
-        scores = {
+        onset_scores = {
+            name: float(window[0].get("scores", {}).get(name, 0.0))
+            for name in detectors
+        }
+        window_max_scores = {
             name: max(
                 float(rec.get("scores", {}).get(name, 0.0)) for rec in window
             )
@@ -513,7 +532,9 @@ def aggregate_event_scores(
             "episode": episode,
             "event_index": event_index,
             "label": label,
-            "scores": scores,
+            "scores": onset_scores,
+            "window_max_scores": window_max_scores,
+            "score_rule": "first_observable_post_change_step",
             "severity": window[0].get("severity"),
             "is_decoy": window[0].get("is_decoy"),
             "detour": window[0].get("detour"),
@@ -575,6 +596,8 @@ def step_and_event_level_roc(
     )
     return {
         "auprc_definition": AUPRC_DEFINITION,
+        "primary_unit": "change_event",
+        "event_score_rule": "first_observable_post_change_step",
         "step_level": {
             "unit": "step",
             "num_observations": len(records),
@@ -587,4 +610,5 @@ def step_and_event_level_roc(
             "auc": summarize_auc(event_curves),
             "curves": curves_to_dict(event_curves),
         },
+        "primary_auc": summarize_auc(event_curves),
     }
