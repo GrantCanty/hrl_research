@@ -559,7 +559,8 @@ def train_concurrent_candidates(
                     oracle_agree = float(eval_rec["diagnostics"]["oracle_action_agreement_rate"] or 0.0)
                     mean_steps = float(eval_rec["mean_steps_on_success"] or 0.0)
 
-                    if slot.episodes_completed >= 1000:
+                    warmup_episodes = int(cfg.episodes * cfg.decay_fraction)
+                    if slot.episodes_completed >= warmup_episodes:
                         slot.min_eval_success_after_warmup = min(
                             slot.min_eval_success_after_warmup, eval_succ
                         )
