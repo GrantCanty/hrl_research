@@ -228,6 +228,14 @@ def main() -> None:
     parser.add_argument("--tie_margin", type=float, default=0.05,
                         help="Primitive DQN near-tie margin (Q units), as in the benchmarks; 0 = argmax.")
     parser.add_argument("--device", default="cpu")
+    parser.add_argument(
+        "--balanced_loss", action="store_true", default=True,
+        help="Balance policy loss 50/50 between mismatch and normal steps (default: True).",
+    )
+    parser.add_argument(
+        "--no_balanced_loss", dest="balanced_loss", action="store_false",
+        help="Use unweighted mean across all steps in an episode.",
+    )
     parser.add_argument("--checkpoint_out", default="checkpoints/learned_termination.pt")
     args = parser.parse_args()
 
@@ -412,7 +420,12 @@ def main() -> None:
         # One on-policy update from this episode only.  Replay and class
         # balancing would require behavior probabilities and importance ratios.
         if features_history:
-            termination_model.train_step(features_history, actions_history, advantages_history)
+            termination_model.train_step(
+                features_history,
+                actions_history,
+                advantages_history,
+                balance_mismatch=args.balanced_loss,
+            )
         scheduler.step()
 
         # Periodic Evaluation

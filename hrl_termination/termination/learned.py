@@ -184,7 +184,13 @@ class LearnedTermination(TerminationStrategy):
         prob = self.termination_probability(state, active_option, current_goal, mismatch_signal)
         return prob > 0.5
 
-    def train_step(self, features_list: List[np.ndarray], actions_list: List[int], advantages_list: List[float]) -> float:
+    def train_step(
+        self,
+        features_list: List[np.ndarray],
+        actions_list: List[int],
+        advantages_list: List[float],
+        balance_mismatch: bool = False,
+    ) -> float:
         """Perform one on-policy Bernoulli score-function update.
 
         The caller supplies the advantage of each sampled action and must use a
@@ -202,7 +208,20 @@ class LearnedTermination(TerminationStrategy):
         # BCE(logit, action) is -log pi(action | state), so minimizing BCE * A
         # is the standard score-function objective -log(pi) * advantage.
         bce_loss = F.binary_cross_entropy_with_logits(logits, a_t, reduction="none")
-        policy_loss = (bce_loss * adv_t).mean()
+        step_losses = bce_loss * adv_t
+
+        if balance_mismatch and len(x_t) > 1:
+            mismatch_mask = (x_t[:, -1] > 0.5)
+            has_mismatch = mismatch_mask.any()
+            has_normal = (~mismatch_mask).any()
+            if has_mismatch and has_normal:
+                loss_m = step_losses[mismatch_mask].mean()
+                loss_nm = step_losses[~mismatch_mask].mean()
+                policy_loss = 0.5 * loss_m + 0.5 * loss_nm
+            else:
+                policy_loss = step_losses.mean()
+        else:
+            policy_loss = step_losses.mean()
 
         self.optimizer.zero_grad()
         policy_loss.backward()
