@@ -128,7 +128,7 @@ def evaluate_learned_termination(
     for ep in range(num_eval_episodes):
         seed = base_seed + ep
         goal_change_config = {
-            "fixed_change_step": 30,
+            "fixed_change_step": 12,
             "severity": "conflicting" if ep % 2 == 0 else "decoy",
             "decoy_duration": 10,
         }
@@ -314,7 +314,7 @@ def main() -> None:
             args.tie_margin, seed=args.seed + episode
         )
         goal_change_config = {
-            "fixed_change_step": rng.randint(25, 45),
+            "fixed_change_step": rng.randint(6, 22),
             "severity": rng.choice(["conflicting", "compatible", "decoy"]),
             "decoy_duration": 10,
         }
