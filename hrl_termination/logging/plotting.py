@@ -322,3 +322,49 @@ def plot_episode_timeline(
         fig.savefig(output_path, dpi=150, bbox_inches="tight")
 
     return fig
+
+
+def plot_detection_delay_vs_far(
+    delay_far_data: Dict[str, Dict[str, List[float]]],
+    output_path: Optional[str] = None,
+    title: str = "Detection Delay vs. False Alarm Rate (FAR)",
+) -> plt.Figure:
+    """
+    Continuous Operating Curve: Detection Delay (steps after t*) vs. False Alarm Rate.
+
+    Parameters
+    ----------
+    delay_far_data : dict
+        Mapping detector name -> {"far": List[float], "delay": List[float], "tau": List[float]}
+    output_path : str or None
+        Path to save figure.
+    title : str
+        Plot title.
+    """
+    fig, ax = plt.subplots(figsize=(8.5, 6))
+    colors = sns.color_palette("husl", max(1, len(delay_far_data)))
+
+    for i, (name, data) in enumerate(sorted(delay_far_data.items())):
+        far = np.asarray(data.get("far", []))
+        delay = np.asarray(data.get("delay", []))
+        if len(far) == 0 or len(delay) == 0:
+            continue
+        order = np.argsort(far)
+        ax.plot(
+            far[order], delay[order],
+            marker="o", markersize=4, linewidth=2, color=colors[i],
+            label=name,
+        )
+
+    ax.set_xlabel("False Alarm Rate (FAR)\n(fraction of benign/decoy changes falsely triggered)")
+    ax.set_ylabel("Mean Detection Delay (primitive steps after t*)")
+    ax.set_title(title)
+    ax.grid(True, linestyle="--", alpha=0.5)
+    ax.set_xlim(-0.02, 1.02)
+    ax.legend(loc="upper right", fontsize=9)
+    plt.tight_layout()
+
+    if output_path:
+        fig.savefig(output_path, dpi=150, bbox_inches="tight")
+
+    return fig

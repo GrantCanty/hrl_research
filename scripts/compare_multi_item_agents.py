@@ -74,6 +74,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Sequence, Tuple, Optional
 import numpy as np
+import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -103,6 +104,8 @@ from hrl_termination.mismatch.multi_item import (
 )
 from hrl_termination.mismatch.predictive import PredictiveMismatch
 from hrl_termination.mismatch.value_based import ValueBasedMismatch
+from hrl_termination.mismatch.cusum import CUSUMChangeDetector
+from hrl_termination.mismatch.successor_cosine import SuccessorFeatureCosineDetector
 from hrl_termination.oracle.multi_item_oracle import (
     item_in_front,
     plan_collect_all,
@@ -117,6 +120,8 @@ from hrl_termination.termination.mismatch_threshold import MismatchThresholdTerm
 from hrl_termination.termination.value_based import ValueBasedTermination
 from hrl_termination.termination.deliberation_cost import DeliberationCostTermination
 from hrl_termination.termination.learned import LearnedTermination
+from hrl_termination.termination.option_critic import OptionCriticTermination
+from hrl_termination.termination.trio import TRIOTermination
 
 
 DETECTOR_CLASSES = {
@@ -124,6 +129,8 @@ DETECTOR_CLASSES = {
     "geometric": GeometricMismatch,
     "value_based": ValueBasedMismatch,
     "predictive": PredictiveMismatch,
+    "cusum": CUSUMChangeDetector,
+    "successor_cosine": SuccessorFeatureCosineDetector,
 }
 
 
@@ -1498,8 +1505,14 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.single_thread or os.environ.get("HRL_SINGLE_THREAD") == "1":
-        import torch
         torch.set_num_threads(1)
+
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        print("WARNING: CUDA was requested but torch.cuda.is_available() is False. Falling back to CPU.", file=sys.stderr)
+        args.device = "cpu"
+    elif args.device == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+        print("WARNING: MPS was requested but is not available. Falling back to CPU.", file=sys.stderr)
+        args.device = "cpu"
 
     # Load primitive DQN
     primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)
@@ -1542,6 +1555,8 @@ def main() -> None:
         "delib_cost_0": DeliberationCostTermination(base_cost=0.0),
         "delib_cost_2": DeliberationCostTermination(base_cost=2.0),
         "delib_cost_5": DeliberationCostTermination(base_cost=5.0),
+        "option_critic": OptionCriticTermination(),
+        "trio": TRIOTermination(base_penalty=6.0, decay_lambda=0.85),
     }
     strategy_detector_names: Dict[str, str] = {
         name: SIGNAL_FREE_STRATEGY_DETECTOR for name in strategies

@@ -60,6 +60,7 @@ class AggregateMetrics:
     wasted_steps_std: float = 0.0
     oracle_steps_after_change_mean: float = 0.0
     wasted_steps_ratio: float = 0.0
+    decoy_window_suppression_rate: float = 0.0
 
     # Student 2 metrics
     switching_frequency_mean: float = 0.0
@@ -77,6 +78,13 @@ class AggregateMetrics:
     regret_excluded_episodes: int = 0
     deliberation_cost_mean: float = 0.0
     deliberation_cost_std: float = 0.0
+    macro_duration_mean: float = 0.0
+    macro_duration_std: float = 0.0
+    macro_duration_p50: float = 0.0
+    macro_duration_p95: float = 0.0
+    normalized_regret_mean: float = 0.0
+    normalized_regret_std: float = 0.0
+    deliberation_breakeven_zeta: Optional[float] = None
 
     # Meta
     num_episodes: int = 0
@@ -113,6 +121,7 @@ class AggregateMetrics:
             "wasted_steps_std": self.wasted_steps_std,
             "oracle_steps_after_change_mean": self.oracle_steps_after_change_mean,
             "wasted_steps_ratio": self.wasted_steps_ratio,
+            "decoy_window_suppression_rate": self.decoy_window_suppression_rate,
             "switching_frequency_mean": self.switching_frequency_mean,
             "switching_frequency_std": self.switching_frequency_std,
             "strategy_switching_frequency_mean": self.strategy_switching_frequency_mean,
@@ -126,6 +135,13 @@ class AggregateMetrics:
             "regret_excluded_episodes": self.regret_excluded_episodes,
             "deliberation_cost_mean": self.deliberation_cost_mean,
             "deliberation_cost_std": self.deliberation_cost_std,
+            "macro_duration_mean": self.macro_duration_mean,
+            "macro_duration_std": self.macro_duration_std,
+            "macro_duration_p50": self.macro_duration_p50,
+            "macro_duration_p95": self.macro_duration_p95,
+            "normalized_regret_mean": self.normalized_regret_mean,
+            "normalized_regret_std": self.normalized_regret_std,
+            "deliberation_breakeven_zeta": self.deliberation_breakeven_zeta,
             "num_episodes": self.num_episodes,
             "termination_strategy": self.termination_strategy,
             "mismatch_type": self.mismatch_type,
@@ -253,6 +269,15 @@ class MetricsComputer:
             detection_fp_rate_sev = 0.0
             decision_fp_rate_sev = 0.0
 
+        decoy_eps = [ep for ep in changed if _severity(ep) == "decoy"]
+        if decoy_eps:
+            decoy_suppression_rate = sum(
+                1 for ep in decoy_eps
+                if ep.detection_delay is None
+            ) / len(decoy_eps)
+        else:
+            decoy_suppression_rate = 1.0
+
         # Wasted steps, and their ratio to the oracle's post-change optimum
         wasted = [ep.wasted_steps for ep in episodes]
         wasted_mean = float(np.mean(wasted))
@@ -304,6 +329,31 @@ class MetricsComputer:
         delib_mean = float(np.mean(delib_costs))
         delib_std = float(np.std(delib_costs))
 
+        # Macro-durations (k)
+        all_durations = [
+            d for ep in episodes for d in getattr(ep, "macro_durations", [])
+        ]
+        macro_duration_mean = float(np.mean(all_durations)) if all_durations else 0.0
+        macro_duration_std = float(np.std(all_durations)) if all_durations else 0.0
+        macro_duration_p50 = float(np.median(all_durations)) if all_durations else 0.0
+        macro_duration_p95 = float(np.percentile(all_durations, 95)) if all_durations else 0.0
+
+        # Normalized regret: (agent_steps - oracle_steps) / oracle_steps
+        norm_regrets = [
+            (ep.regret / ep.oracle_steps)
+            for ep in episodes
+            if ep.regret is not None and getattr(ep, "oracle_steps", 0) > 0
+        ]
+        norm_regret_mean = float(np.mean(norm_regrets)) if norm_regrets else 0.0
+        norm_regret_std = float(np.std(norm_regrets)) if norm_regrets else 0.0
+
+        # Deliberation break-even zeta: crossover where switching cost equals wasted steps saved
+        delib_breakeven_zeta = (
+            float(wasted_mean / strategy_switch_mean)
+            if strategy_switch_mean > 0.01 and wasted_mean > 0
+            else None
+        )
+
         return AggregateMetrics(
             detection_delay_mean=delay_mean,
             detection_delay_std=delay_std,
@@ -334,6 +384,7 @@ class MetricsComputer:
             wasted_steps_std=wasted_std,
             oracle_steps_after_change_mean=oracle_after_mean,
             wasted_steps_ratio=wasted_ratio,
+            decoy_window_suppression_rate=decoy_suppression_rate,
             switching_frequency_mean=switch_mean,
             switching_frequency_std=switch_std,
             strategy_switching_frequency_mean=strategy_switch_mean,
@@ -347,6 +398,13 @@ class MetricsComputer:
             regret_excluded_episodes=n - len(regrets),
             deliberation_cost_mean=delib_mean,
             deliberation_cost_std=delib_std,
+            macro_duration_mean=macro_duration_mean,
+            macro_duration_std=macro_duration_std,
+            macro_duration_p50=macro_duration_p50,
+            macro_duration_p95=macro_duration_p95,
+            normalized_regret_mean=norm_regret_mean,
+            normalized_regret_std=norm_regret_std,
+            deliberation_breakeven_zeta=delib_breakeven_zeta,
             num_episodes=n,
             termination_strategy=termination_strategy,
             mismatch_type=mismatch_type,

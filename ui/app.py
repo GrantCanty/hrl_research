@@ -41,7 +41,13 @@ from hrl_termination.experiments.runner import (
     create_mismatch_detector,
     create_termination_strategy,
 )
-from hrl_termination.mismatch.multi_item import UNREACHABLE, nearest_item
+from hrl_termination.logging.roc import option_invalidation_flags
+from hrl_termination.mismatch.multi_item import (
+    UNREACHABLE,
+    key_obstacles,
+    nearest_item,
+    nearest_item_actions,
+)
 from hrl_termination.options.meta_policy import SMDPMetaPolicyDQN
 from hrl_termination.options.navigate_to import NavigateToOption
 from hrl_termination.options.rl_navigate_to import RLNavigateToOption
@@ -71,6 +77,11 @@ STRATEGY_NAMES = (
     "value_based",
     "deliberation_cost",
     "learned",
+)
+TEMPORARY_FLAT_CHECKPOINT = (
+    "checkpoints/primitive_dqns/"
+    "primitive_doors_correct_reward_bfs_action_oracle_auxoracle0.05_"
+    "lr3e-5_h256_decay0.35_g0.95_tau0.002.best_oracle.pt"
 )
 
 
@@ -157,6 +168,17 @@ st.markdown(
     .detail-list{display:grid}.detail-row{display:grid;grid-template-columns:28px 118px 1fr;gap:.45rem;align-items:center;min-height:45px;border-bottom:1px solid #12304c;font-size:.81rem}.detail-icon{color:#55adff;font-size:1.15rem;text-align:center}.detail-label{color:#8fb6df}.detail-value{color:#f1f6ff}.detail-value.alert{color:#ff4762;font-weight:750}.detail-value.good{color:#28d98a;font-weight:750}.dot{display:inline-block;width:16px;height:16px;border-radius:50%;vertical-align:-3px;margin-right:.35rem}.arrow{color:#7db9ef;margin:0 .55rem}.score-strip{display:flex;flex-wrap:wrap;gap:.35rem;margin-top:.75rem}.score-chip{padding:.25rem .45rem;border-radius:6px;background:#09233d;color:#9fc3e9;font-size:.66rem;border:1px solid #173e62}
     .empty-state{min-height:360px;display:grid;place-items:center;text-align:center;color:#7697ba}.empty-state .empty-icon{font-size:2.4rem;color:#287bd0;margin-bottom:.5rem}.empty-state strong{display:block;color:#aec8e4;margin-bottom:.35rem}
     .trace-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:.7rem}.trace-pills{display:flex;gap:.4rem}.trace-pill{font-size:.7rem;padding:.3rem .7rem;border-radius:999px;border:1px solid #22527e;color:#aac9e9}.trace-pill.active{color:#fff;border-color:#5dbaff;background:#0a5ed0;box-shadow:0 0 10px #126ee2}.trace-scroll{overflow:auto;max-height:310px;border:1px solid #102e4a;border-radius:8px}.trace-table{width:100%;border-collapse:collapse;font-size:.72rem;white-space:nowrap}.trace-table th{position:sticky;top:0;text-align:left;padding:.48rem .65rem;color:#8eb5dc;background:#07192b;border-bottom:1px solid #183956}.trace-table td{padding:.42rem .65rem;color:#cfe0f2;border-bottom:1px solid #102940}.trace-table tr.selected{outline:1px solid #217bea;background:#166ce624}.trace-table tr.terminated{background:#ff375740}.trace-table tr.natural{background:#15d17a21}.trace-table tr.change:not(.terminated){background:#665bff1f}.muted{color:#7897b7}
+    .research-question{color:#8fb6df;font-size:.9rem;margin-top:-.75rem;margin-bottom:.9rem}
+    .match-pill{display:inline-flex;align-items:center;justify-content:center;width:100%;padding:.55rem .7rem;border-radius:8px;border:1px solid #13a878;background:#063529;color:#45e4a5;font-size:.7rem;font-weight:850;letter-spacing:.05em}.match-pill.unmatched{border-color:#b9851a;background:#342509;color:#ffd66c}.match-pill.none{border-color:#2c6090;background:#09233d;color:#8fc8ff}
+    .context-strip{display:grid;grid-template-columns:1.25fr repeat(6,1fr);border:1px solid #176ada;border-radius:10px;background:#06182b;margin-bottom:.7rem;overflow:hidden}.context-cell{padding:.65rem .8rem;border-right:1px solid #16466f;min-width:0}.context-cell:last-child{border-right:0}.context-label{font-size:.64rem;color:#7fa8d2;margin-bottom:.25rem}.context-value{font-size:.78rem;color:#edf6ff;font-weight:750;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.context-title{font-size:.82rem;font-weight:850;color:#f5f9ff}
+    .st-key-hrl_agent_card,.st-key-flat_agent_card{container-type:inline-size;border:1px solid #176ada;background:linear-gradient(145deg,#071b31fa,#041222fa);border-radius:11px;padding:.8rem;min-height:520px;box-shadow:0 8px 28px #0003}.st-key-hrl_agent_card{border-top-color:#8b67ff}.st-key-flat_agent_card{border-top-color:#24bfe7}
+    .st-key-flat_agent_card .agent-triangle{border-left-color:#20c9e8;filter:drop-shadow(0 0 5px #20c9e8)}.st-key-flat_agent_card .legend-agent{border-left-color:#20c9e8;filter:drop-shadow(0 0 4px #20c9e8)}
+    .comparison-grid{grid-template-columns:minmax(0,1fr)!important;align-content:start;justify-items:stretch;min-height:0;overflow:visible;padding:.1rem 0}.comparison-grid .board-wrap{justify-self:center;max-width:100%}.comparison-grid .legend{grid-template-columns:repeat(2,minmax(0,1fr));width:100%;gap:.38rem .65rem;margin-top:.55rem;font-size:.66rem}.comparison-grid .legend-swatch{width:18px;height:18px;flex-basis:18px}.comparison-grid .agent-triangle{border-top-width:6px;border-bottom-width:6px;border-left-width:11px}.comparison-grid .cell{font-size:.63rem}
+    .agent-head{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #153754;padding:.05rem .1rem .65rem;margin-bottom:.55rem}.agent-name{font-weight:850;font-size:1rem}.agent-name small{color:#82a6ca;font-size:.65rem;font-weight:500;margin-left:.45rem}.agent-step{font-size:.67rem;color:#a9caea;border:1px solid #255b88;border-radius:6px;padding:.23rem .5rem}.agent-step.finished{color:#38dc91;border-color:#168c5e}
+    .compact-details{border:1px solid #163b5e;border-radius:8px;overflow:hidden}.compact-details .detail-row{grid-template-columns:105px 1fr;min-height:34px;padding:0 .55rem}.compact-details .detail-label{font-size:.7rem}.compact-details .detail-value{font-size:.72rem;overflow-wrap:anywhere}.compact-details .detail-value.na{color:#7597b8;font-style:italic}.compact-details .detail-value.warn{color:#ffd43b;font-weight:800}
+    .event-banner{margin-top:.45rem;padding:.45rem .65rem;border-radius:7px;border:1px solid #7555db;background:#2a1f574d;color:#cfbdff;font-size:.7rem}.event-banner.terminate{border-color:#d83d58;background:#4a142240;color:#ff7185}.event-banner.success{border-color:#168c5e;background:#0b392a;color:#44df9c}
+    .replay-shell{border:1px solid #176ada;background:#06182b;border-radius:10px;padding:.65rem .8rem;margin:.65rem 0}.timeline{position:relative;height:50px;margin:.1rem .25rem 0;border-top:4px solid #168dff}.timeline-marker{position:absolute;top:-9px;transform:translateX(-50%);width:10px;height:10px;border-radius:50%;background:#7868ff;box-shadow:0 0 9px currentColor}.timeline-marker span{position:absolute;top:13px;left:50%;transform:translateX(-50%);font-size:.58rem;white-space:nowrap;color:#bcaeff}.timeline-marker.termination{background:#ff405c}.timeline-marker.termination span{color:#ff8697}.timeline-marker.flat{background:#20c9e8}.timeline-marker.flat span{color:#78e9fb}.timeline-position{position:absolute;top:-10px;transform:translateX(-50%);width:12px;height:12px;border:2px solid white;border-radius:50%;background:#168dff;box-shadow:0 0 12px #168dff}
+    .behavior-strip{display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:.65rem;margin:.65rem 0}.behavior-card{border:1px solid #194a75;background:#071a2f;border-radius:9px;padding:.65rem .8rem}.behavior-card h4{font-size:.7rem;color:#83add5;margin:0 0 .25rem}.behavior-value{font-size:.85rem;font-weight:800;color:#f1f7ff}.behavior-note{font-size:.62rem;color:#7f9fbe;margin-top:.18rem}.behavior-value.response{color:#ffd43b}.behavior-value.stable{color:#45df9c}.disclaimer{font-size:.64rem;color:#7897b7;text-align:right;margin-top:-.35rem;margin-bottom:.4rem;font-style:italic}
     @container (max-width:700px){.grid-stage{grid-template-columns:minmax(0,1fr);--cell-size:var(--compact-cell-size)!important}.legend{grid-template-columns:repeat(auto-fit,minmax(112px,1fr));width:100%}}
     @media(max-width:1050px){.kpi-grid{grid-template-columns:repeat(2,1fr)}[data-testid="stSegmentedControl"] [data-baseweb="button-group"]{width:100%;min-width:0}}
     </style>
@@ -168,6 +190,18 @@ st.markdown(
 def checkpoint_choices(subdirectory: str) -> list[str]:
     root = REPO_ROOT / "checkpoints" / subdirectory
     return [str(path.relative_to(REPO_ROOT)) for path in sorted(root.glob("*.pt"))]
+
+
+def flat_checkpoint_choices() -> list[str]:
+    """Return only checkpoints stored under an explicitly flat-policy path."""
+    choices: set[str] = set()
+    for subdirectory in ("flat_dqn", "flat_dqns", "flat_baseline"):
+        choices.update(checkpoint_choices(subdirectory))
+    choices.update(
+        str(path.relative_to(REPO_ROOT))
+        for path in (REPO_ROOT / "checkpoints").glob("flat*.pt")
+    )
+    return sorted(choices)
 
 
 def absolute_checkpoint(path: str) -> str:
@@ -193,7 +227,7 @@ def load_meta_checkpoint(path: str, grid_size: int, goal_colours: tuple[str, ...
     return policy
 
 
-def render_grid(state: dict) -> str:
+def render_grid(state: dict, *, comparison: bool = False) -> str:
     walkable = state["walkable"]
     width, height = int(state["width"]), int(state["height"])
     agent_pos = tuple(int(v) for v in state["agent_pos"])
@@ -243,9 +277,16 @@ def render_grid(state: dict) -> str:
         '<div class="legend-item"><span class="legend-swatch" style="background:#183249"></span>Wall</div>',
         '<div class="legend-item"><span class="legend-swatch" style="background:#eef4f8"></span>Empty</div>',
     ])
+    stage_class = "grid-stage comparison-grid" if comparison else "grid-stage"
+    size_style = (
+        "--cell-size:clamp(12px,1.25vw,24px);"
+        "--compact-cell-size:clamp(12px,1.25vw,24px)"
+        if comparison else
+        f"--cell-size:clamp(16px,calc({column_share:.6f}cqw - {wide_offset:.3f}px),34px);"
+        f"--compact-cell-size:clamp(16px,calc({column_share:.6f}cqw - {compact_offset:.3f}px),34px)"
+    )
     return (
-        f'<div class="grid-stage" style="--cell-size:clamp(16px,calc({column_share:.6f}cqw - {wide_offset:.3f}px),34px);'
-        f'--compact-cell-size:clamp(16px,calc({column_share:.6f}cqw - {compact_offset:.3f}px),34px)"><div class="board-wrap">'
+        f'<div class="{stage_class}" style="{size_style}"><div class="board-wrap">'
         f'<div class="x-axis" style="grid-template-columns:repeat({width},{cell_size})">{x_axis}</div>'
         f'<div class="y-axis" style="grid-template-rows:repeat({height},{cell_size})">{y_axis}</div>'
         f'<div class="grid" style="grid-template-columns:repeat({width},{cell_size})">{"".join(cells)}</div>'
@@ -253,7 +294,10 @@ def render_grid(state: dict) -> str:
     )
 
 
-def create_options(env, policy_kind: str, checkpoint: Optional[str]) -> dict:
+def create_options(
+    env, policy_kind: str, checkpoint: Optional[str],
+    *, tie_margin: float = 0.0, seed: int = 0,
+) -> dict:
     if policy_kind == "Scripted BFS diagnostic":
         return {colour: NavigateToOption(colour) for colour in env.goal_colors}
     if not checkpoint:
@@ -263,6 +307,7 @@ def create_options(env, policy_kind: str, checkpoint: Optional[str]) -> dict:
         raise ValueError(
             "Primitive checkpoint dimensions do not match the selected grid/goal colours."
         )
+    agent.set_tie_breaking(tie_margin, seed=seed)
     return {colour: RLNavigateToOption(colour, agent) for colour in env.goal_colors}
 
 
@@ -270,6 +315,7 @@ def make_strategy(settings: dict):
     config = ExperimentConfig(
         grid_size=settings["grid_size"],
         num_keys=settings["num_keys"],
+        key_placement=settings["key_placement"],
         max_steps=settings["max_steps"],
         termination_strategy=settings["strategy"],
         mismatch_type=settings["detector"],
@@ -322,6 +368,7 @@ def multi_change_config(settings: dict) -> Optional[dict]:
         "progress_threshold": settings["progress_threshold"],
         "severity": settings["severity"],
         "decoy_duration": settings["decoy_duration"],
+        "selection_reference": settings["selection_reference"],
     }
 
 
@@ -375,13 +422,27 @@ def event_fields(info: dict) -> tuple[Optional[str], Optional[str]]:
 def run_single_episode(settings: dict) -> tuple[dict, pd.DataFrame, list[dict]]:
     env = DynamicGoalEnv(
         grid_size=settings["grid_size"], num_keys=settings["num_keys"],
-        layout=settings["layout"], max_steps=settings["max_steps"],
+        layout=settings["layout"], key_placement=settings["key_placement"],
+        max_steps=settings["max_steps"],
         goal_change_config=single_change_config(settings), seed=settings["seed"],
     )
     rows, frames = [], []
     try:
         _, info = env.reset(seed=settings["seed"])
-        options = create_options(env, settings["primitive_policy"], settings.get("primitive_checkpoint"))
+        initial_state = env.get_grid_state()
+        initial_goal = env.current_goal
+        initial_goal_rooms = dict(initial_state.get("goal_rooms", {}))
+        schedule = {
+            key: info.get(key)
+            for key in (
+                "trigger_mode", "scheduled_change_step", "planned_new_goal",
+                "planned_detour", "planned_skip_reason", "selection_reference",
+            )
+        }
+        options = create_options(
+            env, settings["primitive_policy"], settings.get("primitive_checkpoint"),
+            tie_margin=settings.get("tie_margin", 0.05), seed=settings["seed"],
+        )
         strategy = make_strategy(settings)
         strategy.reset()
         active = options[env.current_goal]
@@ -394,6 +455,7 @@ def run_single_episode(settings: dict) -> tuple[dict, pd.DataFrame, list[dict]]:
             before = env.get_grid_state()
             goal_before = env.current_goal
             option_before = active.name
+            option_target_before = active.target_goal
             scores = detector_scores(before, active, goal_before)
             mismatch = scores[settings["detector"]]
             natural = active.termination(before) >= 1.0
@@ -409,8 +471,104 @@ def run_single_episode(settings: dict) -> tuple[dict, pd.DataFrame, list[dict]]:
                 strategy_switches += int(not natural)
                 active = options[goal_before]
                 active.reset()
+            executing_target = active.target_goal
             action = active.policy(before)
             _, reward, terminated, truncated, info = env.step(action)
+            done = bool(terminated or truncated)
+            total_reward += float(reward)
+            last_reward = float(reward)
+            after = env.get_grid_state()
+            invalidated_true, invalidated_announced = option_invalidation_flags(
+                executing_target, after, env
+            )
+            severity, skipped = event_fields(info)
+            row = {
+                "step": int(env.step_count),
+                "decision_timing": "before action",
+                "objective_before": goal_before,
+                "objective_after": env.current_goal,
+                "option_before": option_before,
+                "option_target_before": option_target_before,
+                "option_executed": active.name,
+                "mismatch": round(mismatch, 4),
+                "termination_signal": bool(term),
+                "switch_reason": reason,
+                "action": ACTION_NAMES.get(action, str(action)),
+                "reward": float(reward),
+                "change_severity": severity,
+                "change_skipped": skipped,
+                "goal_changed": bool(info.get("goal_changed", False)),
+                "option_invalidated_true": bool(invalidated_true),
+                "option_invalidated_announced": bool(invalidated_announced),
+                "done": done,
+            }
+            rows.append(row)
+            frames.append({**row, "state": after, "scores": scores})
+        summary = {
+            "success": bool(terminated and last_reward > 0), "steps": int(env.step_count),
+            "return": round(total_reward, 3), "final_objective": env.current_goal,
+            "strategy_switches": strategy_switches, "natural_switches": natural_switches,
+            "strategy_name": strategy.name,
+            "agent_type": "hrl", "initial_goal": initial_goal,
+            "initial_agent_pos": tuple(initial_state["agent_pos"]),
+            "initial_key_positions": dict(initial_state.get("key_positions", {})),
+            "initial_goal_rooms": initial_goal_rooms,
+            "observed_change_step": next(
+                (row["step"] for row in rows if row.get("goal_changed")), None
+            ),
+            "schedule": schedule,
+        }
+        return summary, pd.DataFrame(rows), frames
+    finally:
+        env.close()
+
+
+def run_flat_episode(settings: dict) -> tuple[dict, pd.DataFrame, list[dict]]:
+    """Replay the repository's flat goal-conditioned DQN semantics in-memory."""
+    if settings["task"] != "Single goal":
+        raise ValueError("The repository's flat DQN baseline supports Single goal only.")
+    checkpoint = settings.get("flat_checkpoint")
+    if not checkpoint:
+        raise ValueError("A trained flat DQN checkpoint is required.")
+    env = DynamicGoalEnv(
+        grid_size=settings["grid_size"], num_keys=settings["num_keys"],
+        layout=settings["layout"], key_placement=settings["key_placement"],
+        max_steps=settings["max_steps"],
+        goal_change_config=single_change_config(settings), seed=settings["seed"],
+    )
+    rows: list[dict] = []
+    frames: list[dict] = []
+    try:
+        _, info = env.reset(seed=settings["seed"])
+        initial_state = env.get_grid_state()
+        initial_goal = env.current_goal
+        initial_goal_rooms = dict(initial_state.get("goal_rooms", {}))
+        schedule = {
+            key: info.get(key)
+            for key in (
+                "trigger_mode", "scheduled_change_step", "planned_new_goal",
+                "planned_detour", "planned_skip_reason", "selection_reference",
+            )
+        }
+        agent = load_primitive_checkpoint(absolute_checkpoint(checkpoint))
+        if agent.grid_size != env.grid.width or list(agent.goal_names) != list(env.goal_colors):
+            raise ValueError(
+                "Flat DQN checkpoint dimensions do not match the selected grid/goal colours."
+            )
+        agent.set_tie_breaking(
+            settings.get("tie_margin", 0.05), seed=settings["seed"]
+        )
+        done = False
+        total_reward = 0.0
+        last_reward = 0.0
+        prev_action: Optional[int] = None
+        while not done:
+            before = env.get_grid_state()
+            before["prev_action"] = prev_action
+            goal_before = env.current_goal
+            action = agent.act(before, goal_before)
+            _, reward, terminated, truncated, info = env.step(action)
+            prev_action = action
             done = bool(terminated or truncated)
             total_reward += float(reward)
             last_reward = float(reward)
@@ -421,24 +579,139 @@ def run_single_episode(settings: dict) -> tuple[dict, pd.DataFrame, list[dict]]:
                 "decision_timing": "before action",
                 "objective_before": goal_before,
                 "objective_after": env.current_goal,
-                "option_before": option_before,
-                "option_executed": active.name,
-                "mismatch": round(mismatch, 4),
-                "termination_signal": bool(term),
-                "switch_reason": reason,
+                "option_before": "Not applicable",
+                "option_after": "Not applicable",
+                "mismatch": None,
+                "termination_signal": None,
+                "switch_reason": "not_applicable",
                 "action": ACTION_NAMES.get(action, str(action)),
                 "reward": float(reward),
                 "change_severity": severity,
                 "change_skipped": skipped,
+                "goal_changed": bool(info.get("goal_changed", False)),
                 "done": done,
             }
             rows.append(row)
-            frames.append({**row, "state": after, "scores": scores})
+            frames.append({**row, "state": after, "scores": {}})
         summary = {
-            "success": bool(terminated and last_reward > 0), "steps": int(env.step_count),
-            "return": round(total_reward, 3), "final_objective": env.current_goal,
-            "strategy_switches": strategy_switches, "natural_switches": natural_switches,
-            "strategy_name": strategy.name,
+            "success": bool(terminated and last_reward > 0),
+            "steps": int(env.step_count), "return": round(total_reward, 3),
+            "final_objective": env.current_goal,
+            "agent_type": "flat_goal_conditioned_dqn",
+            "initial_goal": initial_goal,
+            "initial_agent_pos": tuple(initial_state["agent_pos"]),
+            "initial_key_positions": dict(initial_state.get("key_positions", {})),
+            "initial_goal_rooms": initial_goal_rooms,
+            "observed_change_step": next(
+                (row["step"] for row in rows if row.get("goal_changed")), None
+            ),
+            "schedule": schedule,
+        }
+        return summary, pd.DataFrame(rows), frames
+    finally:
+        env.close()
+
+
+def run_flat_multi_episode(
+    settings: dict,
+) -> tuple[dict, pd.DataFrame, list[dict]]:
+    """Run the benchmark's reactive multi-item navigation baseline."""
+    checkpoint = settings.get("flat_checkpoint")
+    if not checkpoint:
+        raise ValueError("A trained flat DQN checkpoint is required.")
+    env = MultiItemEnv(
+        grid_size=settings["grid_size"], num_keys=settings["num_keys"],
+        order_length=settings["order_length"], layout=settings["layout"],
+        key_placement=settings["key_placement"], max_steps=settings["max_steps"],
+        goal_change_config=multi_change_config(settings), seed=settings["seed"],
+    )
+    rows: list[dict] = []
+    frames: list[dict] = []
+    try:
+        _, info = env.reset(seed=settings["seed"])
+        initial_state = env.get_grid_state()
+        initial_order = tuple(initial_state.get("target_order", []))
+        manifest = env.intervention_manifest()
+        intervention = manifest["intervention"]
+        schedule = {
+            "scheduled_change_step": info.get("scheduled_change_step"),
+            "planned_new_goal": intervention.get("replacement"),
+            "planned_replaced_item": intervention.get("replaced_item"),
+            "planned_skip_reason": intervention.get("planning_skip_reason"),
+            "selection_reference": info.get("selection_reference"),
+        }
+        agent = load_primitive_checkpoint(absolute_checkpoint(checkpoint))
+        if agent.grid_size != env.grid.width or list(agent.goal_names) != list(env.goal_colors):
+            raise ValueError(
+                "Flat DQN checkpoint dimensions do not match the selected grid/goal colours."
+            )
+        agent.set_tie_breaking(
+            settings.get("tie_margin", 0.05), seed=settings["seed"]
+        )
+        state = initial_state
+        done = False
+        total_reward = 0.0
+        prev_action: Optional[int] = None
+        while not done:
+            before = state
+            before_order = list(before.get("unfulfilled_order", []))
+            if not before_order:
+                break
+            current_target = before_order[0]
+            nearest, _ = nearest_item_actions(
+                before["agent_pos"], before["agent_dir"], before_order,
+                before.get("key_cells", before.get("key_positions", {})),
+                before["walkable"], key_obstacles(before),
+            )
+            if nearest is not None:
+                current_target = nearest
+            before["prev_action"] = prev_action
+            action = agent.act(before, current_target)
+            _, reward, terminated, truncated, info = env.step(action)
+            prev_action = action
+            done = bool(terminated or truncated)
+            total_reward += float(reward)
+            state = env.get_grid_state()
+            severity, skipped = event_fields(info)
+            changed = bool(info.get("order_changed", False))
+            row = {
+                "step": int(env.step_count),
+                "decision_timing": "before action",
+                "objective_before": ", ".join(before_order),
+                "objective_after": ", ".join(state.get("unfulfilled_order", [])),
+                "conditioned_goal": current_target,
+                "option_before": "Not applicable",
+                "option_after": "Not applicable",
+                "mismatch": None,
+                "termination_signal": None,
+                "switch_reason": "not_applicable",
+                "action": ACTION_NAMES.get(action, str(action)),
+                "reward": float(reward),
+                "change_severity": severity,
+                "change_skipped": skipped,
+                "goal_changed": changed,
+                "wrong_pickup": info.get("wrong_pickup"),
+                "done": done,
+            }
+            rows.append(row)
+            frames.append({**row, "state": state, "scores": {}})
+        summary = {
+            "success": not state.get(
+                "true_unfulfilled_order", state.get("unfulfilled_order", [])
+            ),
+            "steps": int(env.step_count),
+            "return": round(total_reward, 3),
+            "final_objective": list(state.get("unfulfilled_order", [])),
+            "collected_items": list(state.get("collected_items", [])),
+            "agent_type": "reactive_goal_conditioned_dqn",
+            "initial_goal": initial_order,
+            "initial_agent_pos": tuple(initial_state["agent_pos"]),
+            "initial_key_positions": dict(initial_state.get("key_positions", {})),
+            "initial_goal_rooms": dict(initial_state.get("goal_rooms", {})),
+            "observed_change_step": next(
+                (row["step"] for row in rows if row.get("goal_changed")), None
+            ),
+            "schedule": schedule,
         }
         return summary, pd.DataFrame(rows), frames
     finally:
@@ -449,13 +722,28 @@ def run_multi_episode(settings: dict) -> tuple[dict, pd.DataFrame, list[dict]]:
     env = MultiItemEnv(
         grid_size=settings["grid_size"], num_keys=settings["num_keys"],
         order_length=settings["order_length"], layout=settings["layout"],
+        key_placement=settings["key_placement"],
         max_steps=settings["max_steps"], goal_change_config=multi_change_config(settings),
         seed=settings["seed"],
     )
     rows, frames = [], []
     try:
-        env.reset(seed=settings["seed"])
-        options = create_options(env, settings["primitive_policy"], settings.get("primitive_checkpoint"))
+        _, info = env.reset(seed=settings["seed"])
+        initial_state = env.get_grid_state()
+        initial_order = tuple(initial_state.get("target_order", []))
+        manifest = env.intervention_manifest()
+        intervention = manifest["intervention"]
+        schedule = {
+            "scheduled_change_step": info.get("scheduled_change_step"),
+            "planned_new_goal": intervention.get("replacement"),
+            "planned_replaced_item": intervention.get("replaced_item"),
+            "planned_skip_reason": intervention.get("planning_skip_reason"),
+            "selection_reference": info.get("selection_reference"),
+        }
+        options = create_options(
+            env, settings["primitive_policy"], settings.get("primitive_checkpoint"),
+            tie_margin=settings.get("tie_margin", 0.05), seed=settings["seed"],
+        )
         strategy = make_strategy(settings)
         strategy.reset()
         meta_policy = None
@@ -473,6 +761,7 @@ def run_multi_episode(settings: dict) -> tuple[dict, pd.DataFrame, list[dict]]:
             before = state
             before_order = list(before.get("unfulfilled_order", []))
             option_before = active.name
+            executing_target = active.target_goal
             action = active.policy(before)
             _, reward, terminated, truncated, info = env.step(action)
             done = bool(terminated or truncated)
@@ -495,6 +784,7 @@ def run_multi_episode(settings: dict) -> tuple[dict, pd.DataFrame, list[dict]]:
                 if not done:
                     active = select_multi_option(state, options, settings, meta_policy)
             severity, skipped = event_fields(info)
+            changed = bool(info.get("order_changed", False))
             row = {
                 "step": int(env.step_count),
                 "decision_timing": "after action",
@@ -511,6 +801,17 @@ def run_multi_episode(settings: dict) -> tuple[dict, pd.DataFrame, list[dict]]:
                 "reward": float(reward),
                 "change_severity": severity,
                 "change_skipped": skipped,
+                "goal_changed": changed,
+                "option_invalidated_true": bool(
+                    changed
+                    and executing_target not in state.get("true_unfulfilled_order", [])
+                    and executing_target in before.get("true_unfulfilled_order", [])
+                ),
+                "option_invalidated_announced": bool(
+                    changed
+                    and executing_target not in state.get("unfulfilled_order", [])
+                    and executing_target in before_order
+                ),
                 "wrong_pickup": info.get("wrong_pickup"),
                 "done": done,
             }
@@ -523,6 +824,15 @@ def run_multi_episode(settings: dict) -> tuple[dict, pd.DataFrame, list[dict]]:
             "collected_items": list(state.get("collected_items", [])),
             "strategy_switches": strategy_switches, "natural_switches": natural_switches,
             "strategy_name": strategy.name,
+            "agent_type": "hrl_multi_item",
+            "initial_goal": initial_order,
+            "initial_agent_pos": tuple(initial_state["agent_pos"]),
+            "initial_key_positions": dict(initial_state.get("key_positions", {})),
+            "initial_goal_rooms": dict(initial_state.get("goal_rooms", {})),
+            "observed_change_step": next(
+                (row["step"] for row in rows if row.get("goal_changed")), None
+            ),
+            "schedule": schedule,
         }
         return summary, pd.DataFrame(rows), frames
     finally:
@@ -625,6 +935,636 @@ def render_trace_table(rows: Optional[pd.DataFrame], filter_name: str, selected_
         body.append('<tr class="{}">{}</tr>'.format(" ".join(classes), "".join(f"<td>{value}</td>" for value in cells)))
     headers = ("Step", "Objective", "Option", "Action", "Mismatch", "Termination", "Switch reason", "Reward")
     return '<div class="trace-scroll"><table class="trace-table"><thead><tr>' + "".join(f"<th>{h}</th>" for h in headers) + '</tr></thead><tbody>' + "".join(body) + "</tbody></table></div>"
+
+
+def first_frame_step(frames: list[dict], predicate) -> Optional[int]:
+    return next((int(frame["step"]) for frame in frames if predicate(frame)), None)
+
+
+def paired_status(
+    settings: dict, hrl_summary: Optional[dict], flat_summary: Optional[dict]
+) -> tuple[str, str, str]:
+    if settings["change_mode"] == "none":
+        return "NO INTERVENTION", "none", "No objective change is configured."
+    if settings["change_mode"] == "progress_conditioned":
+        return (
+            "UNMATCHED TIMING", "unmatched",
+            "Progress-conditioned timing depends on each agent's trajectory.",
+        )
+    if not hrl_summary or not flat_summary:
+        return "MATCHED PLAN", "", "Same seed and trajectory-independent intervention plan."
+    same_start = (
+        hrl_summary.get("initial_goal") == flat_summary.get("initial_goal")
+        and hrl_summary.get("initial_agent_pos") == flat_summary.get("initial_agent_pos")
+        and hrl_summary.get("initial_key_positions") == flat_summary.get("initial_key_positions")
+        and hrl_summary.get("initial_goal_rooms") == flat_summary.get("initial_goal_rooms")
+    )
+    hrl_schedule, flat_schedule = hrl_summary.get("schedule", {}), flat_summary.get("schedule", {})
+    same_plan = all(
+        hrl_schedule.get(key) == flat_schedule.get(key)
+        for key in (
+            "scheduled_change_step", "planned_replaced_item",
+            "planned_new_goal", "planned_skip_reason",
+        )
+    )
+    if same_start and same_plan:
+        planned_skip = hrl_schedule.get("planned_skip_reason")
+        if planned_skip:
+            return (
+                "MATCHED PLAN · SKIPPED", "none",
+                f"The environment found no valid intervention: {planned_skip}.",
+            )
+        hrl_observed = hrl_summary.get("observed_change_step")
+        flat_observed = flat_summary.get("observed_change_step")
+        if hrl_observed is None and flat_observed is None:
+            return (
+                "MATCHED PLAN · NOT OBSERVED", "none",
+                "Both episodes finished before the planned intervention fired.",
+            )
+        if hrl_observed != flat_observed:
+            return (
+                "MATCHED PLAN · DIFFERENT EXPOSURE", "unmatched",
+                "The plan matched, but only one trajectory experienced the intervention.",
+            )
+        return "MATCHED INTERVENTION", "", "Same initial state, seed, and intervention plan."
+    return "PAIRING CHECK FAILED", "unmatched", "The two reset manifests were not identical."
+
+
+def validate_four_target_protocol(summary: dict, agent_label: str) -> None:
+    expected_rooms = {"top_left", "top_right", "bottom_left", "bottom_right"}
+    goal_rooms = summary.get("initial_goal_rooms", {})
+    if set(goal_rooms) != set(GOAL_COLOURS) or set(goal_rooms.values()) != expected_rooms:
+        raise RuntimeError(
+            f"{agent_label} reset violated the four-target checkpoint protocol: "
+            f"expected exactly one target in each room, got {goal_rooms}."
+        )
+
+
+def option_response(frames: list[dict]) -> tuple[str, str, Optional[int], Optional[int]]:
+    change_step = first_frame_step(
+        frames,
+        lambda frame: frame.get("goal_changed")
+        and frame.get("option_invalidated_true"),
+    )
+    if change_step is None:
+        return "Not applicable", "No observed change invalidated the active option.", None, None
+    switch_step = first_frame_step(
+        frames,
+        lambda frame: int(frame["step"]) >= change_step
+        and frame.get("switch_reason") == "termination_strategy",
+    )
+    if switch_step is None:
+        return "No interruption", "The stale option persisted for the rest of the episode.", change_step, None
+    delay = max(0, switch_step - change_step)
+    return f"{delay} primitive step{'s' if delay != 1 else ''}", f"Change at {change_step}, interruption at {switch_step}.", change_step, switch_step
+
+
+def render_agent_details(frame: Optional[dict], agent_kind: str, held: bool = False) -> str:
+    if frame is None:
+        return '<div class="empty-state" style="min-height:210px"><div><strong>No replay yet</strong>Run a paired episode to compare behavior.</div></div>'
+    goal = objective_markup(frame["objective_before"], frame["objective_after"])
+    if agent_kind == "hrl":
+        reason = str(frame.get("switch_reason", "continue"))
+        termination = (
+            "Triggered" if reason == "termination_strategy" else
+            "Natural completion" if reason == "natural" else "Not triggered"
+        )
+        new_option = frame.get("option_after", frame.get("option_executed", "—"))
+        rows = [
+            ("Current objective", goal, ""),
+            ("Active option", html.escape(str(frame.get("option_before", "—"))), ""),
+            ("Action", html.escape(str(frame.get("action", "—"))), ""),
+            ("Mismatch", f'{float(frame.get("mismatch", 0.0)):.3f}', "warn" if float(frame.get("mismatch", 0.0)) > 0 else ""),
+            ("Termination", termination, "alert" if reason == "termination_strategy" else "good" if reason == "natural" else ""),
+            ("Switch reason", html.escape(reason.replace("_", " ")), ""),
+            ("New option", html.escape(str(new_option)), ""),
+            ("Decision timing", html.escape(str(frame.get("decision_timing", "—"))), ""),
+        ]
+    else:
+        na = "Not applicable — flat policy replans every step"
+        rows = [
+            ("Current objective", goal, ""),
+            ("Policy", "Direct goal-conditioned control", ""),
+            ("Action", html.escape(str(frame.get("action", "—"))), ""),
+            ("Option", na, "na"),
+            ("Mismatch", na, "na"),
+            ("Termination", na, "na"),
+            ("Switch reason", na, "na"),
+            ("Decision timing", html.escape(str(frame.get("decision_timing", "—"))), ""),
+        ]
+        if frame.get("conditioned_goal"):
+            rows.insert(
+                2,
+                (
+                    "Conditioned target",
+                    colour_dot(str(frame["conditioned_goal"])),
+                    "",
+                ),
+            )
+    rows_html = "".join(
+        f'<div class="detail-row"><div class="detail-label">{label}</div><div class="detail-value {css}">{value}</div></div>'
+        for label, value, css in rows
+    )
+    banners = []
+    if frame.get("goal_changed"):
+        banners.append('<div class="event-banner">Objective changed on this transition.</div>')
+    if agent_kind == "hrl" and frame.get("switch_reason") == "termination_strategy":
+        banners.append('<div class="event-banner terminate">The termination strategy interrupted the active option.</div>')
+    if frame.get("change_skipped"):
+        banners.append(f'<div class="event-banner">Intervention skipped: {html.escape(str(frame["change_skipped"]))}</div>')
+    if frame.get("done"):
+        banners.append('<div class="event-banner success">Episode finished on this frame.</div>')
+    if held:
+        banners.append('<div class="event-banner success">Episode finished earlier; final frame held for synchronization.</div>')
+    return f'<div class="compact-details">{rows_html}</div>{"".join(banners)}'
+
+
+def render_timeline(
+    maximum: int, selected: int, change_step: Optional[int],
+    termination_step: Optional[int], flat_decision_step: Optional[int],
+) -> str:
+    def position(step: int) -> float:
+        return 100.0 * max(1, min(step, maximum)) / max(1, maximum)
+
+    markers = []
+    if change_step is not None:
+        markers.append(f'<div class="timeline-marker" style="left:{position(change_step):.2f}%"><span>Objective changed · {change_step}</span></div>')
+    if termination_step is not None:
+        markers.append(f'<div class="timeline-marker termination" style="left:{position(termination_step):.2f}%"><span>HRL termination · {termination_step}</span></div>')
+    if flat_decision_step is not None and flat_decision_step <= maximum:
+        markers.append(f'<div class="timeline-marker flat" style="left:{position(flat_decision_step):.2f}%"><span>Flat next decision · {flat_decision_step}</span></div>')
+    markers.append(f'<div class="timeline-position" style="left:{position(selected):.2f}%"></div>')
+    return f'<div class="timeline">{"".join(markers)}</div>'
+
+
+def render_comparison_trace(
+    hrl_rows: Optional[pd.DataFrame], flat_rows: Optional[pd.DataFrame],
+    filter_name: str, selected_step: int,
+) -> str:
+    if hrl_rows is None or flat_rows is None:
+        return '<div class="empty-state" style="min-height:150px"><div><strong>No trace yet</strong>Paired episode events will appear here.</div></div>'
+    hrl_by_step = {int(row["step"]): row for row in hrl_rows.to_dict("records")}
+    flat_by_step = {int(row["step"]): row for row in flat_rows.to_dict("records")}
+    steps = sorted(set(hrl_by_step) | set(flat_by_step))
+    body = []
+    for step in steps:
+        hrl_row, flat_row = hrl_by_step.get(step), flat_by_step.get(step)
+        reason = str(hrl_row.get("switch_reason", "continue")) if hrl_row else "continue"
+        changed = bool((hrl_row or {}).get("goal_changed") or (flat_row or {}).get("goal_changed"))
+        finished = bool((hrl_row or {}).get("done") or (flat_row or {}).get("done"))
+        switched = reason in {"termination_strategy", "natural"}
+        if filter_name == "Events only" and not (changed or finished or switched or (hrl_row or {}).get("change_skipped") or (flat_row or {}).get("change_skipped")):
+            continue
+        if filter_name == "HRL switches only" and not switched:
+            continue
+        reference = hrl_row or flat_row or {}
+        objective = objective_markup(reference.get("objective_before", "—"), reference.get("objective_after", "—"))
+        mismatch = "—" if not hrl_row else f'{float(hrl_row.get("mismatch", 0.0)):.2f}'
+        termination = "triggered" if reason == "termination_strategy" else "natural" if reason == "natural" else "—"
+        events = []
+        if changed:
+            events.append("objective changed")
+        if reason == "termination_strategy":
+            events.append("HRL interrupted option")
+        elif reason == "natural":
+            events.append("natural completion")
+        if finished:
+            events.append("episode finished")
+        classes = ["selected"] if step == selected_step else []
+        if reason == "termination_strategy":
+            classes.append("terminated")
+        elif reason == "natural":
+            classes.append("natural")
+        if changed:
+            classes.append("change")
+        cells = [
+            str(step), objective,
+            html.escape(str((hrl_row or {}).get("option_before", "finished"))),
+            html.escape(str((hrl_row or {}).get("action", "—"))), mismatch,
+            termination,
+            html.escape(str((flat_row or {}).get("action", "finished"))),
+            html.escape(", ".join(events) or "—"),
+        ]
+        body.append('<tr class="{}">{}</tr>'.format(" ".join(classes), "".join(f"<td>{cell}</td>" for cell in cells)))
+    if not body:
+        return '<div class="empty-state" style="min-height:150px"><div><strong>No matching events</strong>Choose another trace filter.</div></div>'
+    headers = ("Step", "Objective", "HRL option", "HRL action", "Mismatch", "HRL termination", "Flat action", "Event")
+    return '<div class="trace-scroll"><table class="trace-table"><thead><tr>' + "".join(f"<th>{header}</th>" for header in headers) + '</tr></thead><tbody>' + "".join(body) + "</tbody></table></div>"
+
+
+with st.sidebar:
+    st.markdown('<div class="brand"><div class="brand-mark">◎</div><div>HRL LAB<small>PAIRED BEHAVIOR EXPLORER</small></div></div>', unsafe_allow_html=True)
+    with st.expander("▣  Environment", expanded=True):
+        st.markdown(
+            '<div class="sidebar-note"><strong>Checkpoint-compatible setup</strong><br>'
+            'Single or multi-item goal · four_rooms · 13×13 · four colours · '
+            'one target per room.<br><br>'
+            'These geometry values stay fixed because changing them would test the '
+            'four-target checkpoint outside its training protocol. Episode controls '
+            'remain adjustable below.</div>',
+            unsafe_allow_html=True,
+        )
+        task = st.selectbox(
+            "Task", ("Single goal", "Multi-item set"), key="pair_task"
+        )
+        layout = "four_rooms"
+        key_placement = "rooms"
+        grid_size = 13
+        num_keys = 4
+        if task == "Single goal":
+            max_steps = int(st.slider(
+                "Maximum episode steps", 20, 300, 150, 10,
+                key="protocol_single_max_steps",
+                help="scripts/compare_agents.py uses 150 by default.",
+            ))
+        else:
+            max_steps = int(st.slider(
+                "Maximum episode steps", 20, 400, 250, 10,
+                key="protocol_multi_max_steps",
+                help="scripts/compare_multi_item_agents.py uses 250 by default.",
+            ))
+        seed = int(st.number_input("Seed", min_value=0, value=42, step=1, key="pair_seed"))
+        order_length = min(3, num_keys - 1)
+        if task == "Multi-item set":
+            order_length = int(st.slider(
+                "Items in goal set", 2, num_keys - 1, order_length,
+                key="pair_order_length",
+                help=(
+                    "At least one of the four targets remains outside the set so "
+                    "an objective-change replacement is possible."
+                ),
+            ))
+    with st.expander("⌁  Agents", expanded=True):
+        primitive_policy = st.selectbox("HRL intra-option policy", ("Trained DQN", "Scripted BFS diagnostic"), key="pair_primitive")
+        primitive_checkpoints = checkpoint_choices("primitive_dqns")
+        primitive_checkpoint = None
+        if primitive_policy == "Trained DQN" and primitive_checkpoints:
+            primitive_checkpoint = st.selectbox("HRL primitive checkpoint", primitive_checkpoints, key="pair_primitive_checkpoint")
+        flat_choices = flat_checkpoint_choices()
+        temporary_flat_available = Path(
+            absolute_checkpoint(TEMPORARY_FLAT_CHECKPOINT)
+        ).is_file()
+        default_flat_checkpoint = (
+            flat_choices[0] if flat_choices else
+            TEMPORARY_FLAT_CHECKPOINT if temporary_flat_available else ""
+        )
+        if not st.session_state.get("pair_flat_checkpoint"):
+            st.session_state["pair_flat_checkpoint"] = default_flat_checkpoint
+        flat_checkpoint = st.text_input(
+            "Flat DQN checkpoint",
+            placeholder="checkpoints/flat_dqn/flat_policy.pt",
+            key="pair_flat_checkpoint",
+            help=(
+                "The current default is a four-target navigation checkpoint used "
+                "temporarily in direct flat-control mode. Replace it with a trained "
+                "flat dynamic-goal checkpoint for scientific comparisons."
+            ),
+        ).strip() or None
+        using_temporary_flat = flat_checkpoint == TEMPORARY_FLAT_CHECKPOINT
+        if using_temporary_flat:
+            st.markdown('<div class="validation">Temporary diagnostic: this is the four-target HRL navigation checkpoint executed as a direct flat controller, not the trained flat research baseline.</div>', unsafe_allow_html=True)
+        meta_policy_name, meta_checkpoint = "Direct goal mapping", None
+        if task == "Multi-item set":
+            meta_policy_name = st.selectbox(
+                "HRL high-level policy",
+                ("Nearest outstanding diagnostic", "Learned SMDP checkpoint"),
+                key="pair_meta_policy",
+            )
+            if meta_policy_name == "Learned SMDP checkpoint":
+                meta_checkpoints = checkpoint_choices("meta_policy")
+                if meta_checkpoints:
+                    meta_checkpoint = st.selectbox(
+                        "Meta-policy checkpoint", meta_checkpoints,
+                        key="pair_meta_checkpoint",
+                    )
+        flat_description = (
+            "For a multi-item set, the flat controller reselects the nearest "
+            "outstanding target by primitive-action distance on every step."
+            if task == "Multi-item set" else
+            "The flat controller acts directly on the current external goal every step."
+        )
+        st.markdown(
+            f'<div class="sidebar-note">{flat_description} It has no options or '
+            'termination rule.</div>', unsafe_allow_html=True,
+        )
+    with st.expander("◉  HRL termination", expanded=False):
+        strategy = st.selectbox("Termination strategy", STRATEGY_NAMES, index=2, key="pair_strategy")
+        detector = "goal_identity"
+        mismatch_threshold, fixed_duration = .5, 15
+        deliberation_cost, step_penalty, switch_penalty = 2.0, .1, 1.0
+        learned_checkpoint = None
+        if strategy == "mismatch_threshold":
+            detector = st.selectbox("Mismatch detector", DETECTOR_NAMES, key="pair_detector")
+            mismatch_threshold = st.slider("Mismatch threshold τ", 0.0, 1.0, .5, .05, key="pair_threshold")
+        elif strategy == "fixed_duration":
+            fixed_duration = st.slider("Fixed option duration", 1, 100, 15, key="pair_duration")
+        elif strategy in {"value_based", "deliberation_cost", "learned"}:
+            if strategy != "learned":
+                detector = st.selectbox("Mismatch detector", DETECTOR_NAMES, key="pair_detector_value")
+            deliberation_cost = st.slider("Deliberation cost ζ", 0.0, 10.0, 2.0, .5, key="pair_cost")
+            if strategy == "deliberation_cost":
+                step_penalty = st.slider("Adaptive step penalty α", 0.0, 1.0, .1, .05, key="pair_step_penalty")
+                switch_penalty = st.slider("Adaptive switch penalty η", 0.0, 5.0, 1.0, .25, key="pair_switch_penalty")
+            if strategy == "learned":
+                learned_checkpoints = checkpoint_choices("learned_termination")
+                if learned_checkpoints:
+                    learned_checkpoint = st.selectbox("Learned termination checkpoint", learned_checkpoints, key="pair_learned_checkpoint")
+    with st.expander("⚑  Objective change", expanded=True):
+        change_mode = st.selectbox("Trigger", ("fixed", "random", "progress_conditioned", "none"), key="pair_change_mode")
+        severity, change_step = "conflicting", min(8, max_steps - 1)
+        change_window, progress_threshold, decoy_duration = [min(5, max_steps - 2), min(20, max_steps - 1)], .5, 10
+        if change_mode != "none":
+            if task == "Multi-item set":
+                severity = st.selectbox(
+                    "Severity", ("conflicting", "compatible", "decoy"),
+                    index=1, key="pair_multi_severity",
+                    help=(
+                        "With four targets and a three-item set, some seeds have no "
+                        "replacement satisfying a requested severity. Such changes "
+                        "are skipped and reported by the environment."
+                    ),
+                )
+            else:
+                severity = st.selectbox(
+                    "Severity", ("conflicting", "compatible", "decoy"),
+                    key="pair_single_severity",
+                )
+            if change_mode == "fixed":
+                change_step = st.slider(
+                    "Fixed change step", 1, max(1, max_steps - 1),
+                    min(8, max_steps - 1), key="protocol_change_step_v2",
+                    help=(
+                        "Step 8 is the UI default so the intervention occurs before "
+                        "the seed-42 episode normally reaches its initial goal."
+                    ),
+                )
+            elif change_mode == "random":
+                change_window = list(st.slider("Random change window", 1, max(2, max_steps - 1), (min(5, max_steps - 2), min(20, max_steps - 1)), key="pair_change_window"))
+            else:
+                progress_threshold = st.slider("Progress threshold", 0.0, 1.0, .5, .05, key="pair_progress")
+            if severity == "decoy":
+                decoy_duration = st.slider("Decoy duration", 1, 50, 10, key="pair_decoy")
+        st.markdown('<div class="sidebar-note">Paired fixed/random interventions use the shared initial-agent reference. Progress-conditioned timing remains trajectory-dependent and is labeled unmatched.</div>', unsafe_allow_html=True)
+    with st.expander("⚙  Advanced", expanded=False):
+        playback_speed = st.select_slider("Replay speed", ("Slow", "Normal", "Fast"), value="Normal", key="pair_speed")
+        tie_margin = st.slider(
+            "DQN near-tie margin", 0.0, 0.20, 0.05, 0.01,
+            key="pair_tie_margin",
+            help=(
+                "Matches the scientific runners: legal actions within this Q-value "
+                "margin of the best action are resolved by a seeded random choice."
+            ),
+        )
+        st.markdown('<div class="sidebar-note">The default 0.05 margin prevents deterministic near-tie cycles while remaining reproducible for a fixed seed.</div>', unsafe_allow_html=True)
+        raw_settings_slot = st.empty()
+
+
+settings = {
+    "task": task, "layout": layout, "grid_size": grid_size, "num_keys": num_keys,
+    "key_placement": key_placement,
+    "order_length": order_length, "max_steps": max_steps, "seed": seed,
+    "primitive_policy": primitive_policy, "primitive_checkpoint": primitive_checkpoint,
+    "flat_checkpoint": flat_checkpoint, "meta_policy": meta_policy_name,
+    "meta_checkpoint": meta_checkpoint, "detector": detector, "strategy": strategy,
+    "mismatch_threshold": mismatch_threshold, "fixed_duration": fixed_duration,
+    "deliberation_cost": deliberation_cost, "step_penalty": step_penalty,
+    "switch_penalty": switch_penalty, "learned_checkpoint": learned_checkpoint,
+    "change_mode": change_mode, "severity": severity, "change_step": change_step,
+    "change_window": list(change_window), "progress_threshold": progress_threshold,
+    "decoy_duration": decoy_duration, "selection_reference": "initial_agent",
+    "tie_margin": tie_margin,
+}
+raw_settings_slot.json(settings, expanded=False)
+signature = json.dumps(settings, sort_keys=True)
+if st.session_state.get("pair_signature") not in (None, signature):
+    for state_key in (
+        "pair_hrl_summary", "pair_hrl_rows", "pair_hrl_frames",
+        "pair_flat_summary", "pair_flat_rows", "pair_flat_frames", "pair_signature",
+    ):
+        st.session_state.pop(state_key, None)
+    st.session_state["pair_replay_step"] = 1
+    st.session_state["pair_is_playing"] = False
+
+problems = []
+if primitive_policy == "Trained DQN" and not primitive_checkpoint:
+    problems.append("No HRL primitive DQN checkpoint was found.")
+if not flat_checkpoint:
+    problems.append("No flat DQN checkpoint was found. Train one or enter its path above.")
+elif not Path(absolute_checkpoint(flat_checkpoint)).is_file():
+    problems.append("The selected flat DQN checkpoint does not exist.")
+elif using_temporary_flat and (grid_size != 13 or num_keys != 4):
+    problems.append("The temporary flat-control checkpoint requires grid size 13 and four colours.")
+if strategy == "learned" and not learned_checkpoint:
+    problems.append("Learned termination requires a checkpoint.")
+if (
+    task == "Multi-item set"
+    and meta_policy_name == "Learned SMDP checkpoint"
+    and not meta_checkpoint
+):
+    problems.append("The learned HRL high-level policy requires a meta-policy checkpoint.")
+with st.sidebar:
+    for problem in problems:
+        st.markdown(f'<div class="validation">{html.escape(problem)}</div>', unsafe_allow_html=True)
+    if severity == "decoy" and change_mode != "none":
+        st.markdown('<div class="validation">Decoy replay is diagnostic under the current environment semantics.</div>', unsafe_allow_html=True)
+
+has_episode = st.session_state.get("pair_signature") == signature
+hrl_summary = st.session_state.get("pair_hrl_summary") if has_episode else None
+flat_summary = st.session_state.get("pair_flat_summary") if has_episode else None
+hrl_frames = st.session_state.get("pair_hrl_frames", []) if has_episode else []
+flat_frames = st.session_state.get("pair_flat_frames", []) if has_episode else []
+hrl_rows = st.session_state.get("pair_hrl_rows") if has_episode else None
+flat_rows = st.session_state.get("pair_flat_rows") if has_episode else None
+status_text, status_class, status_help = paired_status(settings, hrl_summary, flat_summary)
+
+header_left, header_status, header_right = st.columns([4.8, 1.25, 1.45], vertical_alignment="center")
+with header_left:
+    task_title = "Multi-Goal Set" if task == "Multi-item set" else "Single Goal"
+    st.markdown(
+        f'<div class="page-title">{task_title}: HRL vs Flat Control</div>'
+        '<div class="research-question">How quickly should HRL interrupt an '
+        'ongoing option without switching unnecessarily?</div>',
+        unsafe_allow_html=True,
+    )
+with header_status:
+    st.markdown(f'<div class="match-pill {status_class}" title="{html.escape(status_help)}">{html.escape(status_text)}</div>', unsafe_allow_html=True)
+with header_right:
+    run_clicked = st.button("Run paired episode", type="primary", icon="▶", disabled=bool(problems), use_container_width=True, key="pair_run")
+
+if run_clicked:
+    try:
+        with st.spinner("Running matched HRL and flat episodes…"):
+            if task == "Single goal":
+                new_hrl_summary, new_hrl_rows, new_hrl_frames = run_single_episode(settings)
+                new_flat_summary, new_flat_rows, new_flat_frames = run_flat_episode(settings)
+            else:
+                new_hrl_summary, new_hrl_rows, new_hrl_frames = run_multi_episode(settings)
+                new_flat_summary, new_flat_rows, new_flat_frames = (
+                    run_flat_multi_episode(settings)
+                )
+            validate_four_target_protocol(new_hrl_summary, "HRL")
+            validate_four_target_protocol(new_flat_summary, "Flat")
+        st.session_state.update(
+            pair_hrl_summary=new_hrl_summary, pair_hrl_rows=new_hrl_rows,
+            pair_hrl_frames=new_hrl_frames, pair_flat_summary=new_flat_summary,
+            pair_flat_rows=new_flat_rows, pair_flat_frames=new_flat_frames,
+            pair_signature=signature, pair_replay_step=1, pair_is_playing=False,
+        )
+        st.rerun()
+    except Exception as exc:
+        st.exception(exc)
+
+scheduled = (hrl_summary or {}).get("schedule", {}).get("scheduled_change_step")
+planned_new = (hrl_summary or {}).get("schedule", {}).get("planned_new_goal")
+planned_replaced = (hrl_summary or {}).get("schedule", {}).get("planned_replaced_item")
+initial_goal = (hrl_summary or {}).get("initial_goal", "—")
+if isinstance(initial_goal, (list, tuple)):
+    initial_objective_text = ", ".join(str(value) for value in initial_goal)
+    objective_text = (
+        f"{initial_objective_text} · {planned_replaced} → {planned_new}"
+        if planned_replaced and planned_new else initial_objective_text
+    )
+else:
+    objective_text = f"{initial_goal} → {planned_new}" if planned_new else str(initial_goal)
+context_values = [
+    ("", "Shared episode context", "context-title"),
+    (
+        "Environment",
+        f"{task} · {layout} · {grid_size}×{grid_size} · one key/room",
+        "",
+    ),
+    ("Seed", str(seed), ""), ("Objective", objective_text, ""),
+    ("Change step", str(scheduled if scheduled is not None else "trajectory-dependent" if change_mode == "progress_conditioned" else "none"), ""),
+    ("Severity", severity if change_mode != "none" else "none", ""),
+    ("Pairing", status_text.title(), ""),
+]
+st.markdown('<div class="context-strip">' + "".join(f'<div class="context-cell"><div class="context-label">{html.escape(label)}</div><div class="context-value {css}">{html.escape(value)}</div></div>' for label, value, css in context_values) + '</div>', unsafe_allow_html=True)
+
+if "pair_replay_step" not in st.session_state:
+    st.session_state["pair_replay_step"] = 1
+if "pair_is_playing" not in st.session_state:
+    st.session_state["pair_is_playing"] = False
+interval = {"Slow": 1.0, "Normal": .65, "Fast": .35}[playback_speed]
+
+
+@st.fragment(run_every=interval if st.session_state.get("pair_is_playing") and (hrl_frames or flat_frames) else None)
+def render_paired_workspace() -> None:
+    maximum = max(len(hrl_frames), len(flat_frames), 1)
+    st.session_state["pair_replay_step"] = max(1, min(int(st.session_state["pair_replay_step"]), maximum))
+    if st.session_state.get("pair_is_playing"):
+        now = time.monotonic()
+        if now - st.session_state.get("pair_playback_tick", 0.0) >= interval:
+            if st.session_state["pair_replay_step"] < maximum:
+                st.session_state["pair_replay_step"] += 1
+            else:
+                st.session_state["pair_is_playing"] = False
+            st.session_state["pair_playback_tick"] = now
+    selected = int(st.session_state["pair_replay_step"])
+    hrl_frame = hrl_frames[min(selected, len(hrl_frames)) - 1] if hrl_frames else None
+    flat_frame = flat_frames[min(selected, len(flat_frames)) - 1] if flat_frames else None
+    hrl_held = bool(hrl_frames and selected > len(hrl_frames))
+    flat_held = bool(flat_frames and selected > len(flat_frames))
+
+    hrl_col, flat_col = st.columns(2, gap="small")
+    for column, kind, frame, frames, held, key in (
+        (hrl_col, "hrl", hrl_frame, hrl_frames, hrl_held, "hrl_agent_card"),
+        (flat_col, "flat", flat_frame, flat_frames, flat_held, "flat_agent_card"),
+    ):
+        with column:
+            with st.container(key=key):
+                name = "HRL AGENT" if kind == "hrl" else "FLAT AGENT"
+                subtitle = (
+                    "hierarchical control with options" if kind == "hrl" else
+                    "temporary navigation-DQN diagnostic · no options"
+                    if using_temporary_flat else "trained goal-conditioned DQN · no options"
+                )
+                step_class = "finished" if held else ""
+                step_label = "Episode finished" if held else f"Step {selected} / {len(frames)}"
+                st.markdown(f'<div class="agent-head"><div class="agent-name">{name}<small>{subtitle}</small></div><div class="agent-step {step_class}">{step_label}</div></div>', unsafe_allow_html=True)
+                if frame:
+                    replay_part, details_part = st.columns([1.2, 1], gap="small")
+                    with replay_part:
+                        st.markdown(render_grid(frame["state"], comparison=True), unsafe_allow_html=True)
+                    with details_part:
+                        st.markdown(render_agent_details(frame, kind, held), unsafe_allow_html=True)
+                else:
+                    st.markdown(render_agent_details(None, kind), unsafe_allow_html=True)
+
+    if hrl_frames or flat_frames:
+        with st.container(key="paired_replay_controls"):
+            st.markdown('<div class="panel-title"><span>▷</span>Synchronized replay control</div>', unsafe_allow_html=True)
+            previous, toggle, next_col = st.columns([1, .18, 1], vertical_alignment="center")
+            with previous:
+                if st.button("◀  Previous", disabled=selected <= 1, use_container_width=True, key="pair_previous"):
+                    st.session_state["pair_replay_step"] -= 1
+                    st.session_state["pair_is_playing"] = False
+                    st.rerun()
+            with toggle:
+                if st.button("❚❚" if st.session_state.get("pair_is_playing") else "▶", key="pair_toggle"):
+                    if selected >= maximum and not st.session_state.get("pair_is_playing"):
+                        st.session_state["pair_replay_step"] = 1
+                    st.session_state["pair_is_playing"] = not st.session_state.get("pair_is_playing")
+                    st.session_state["pair_playback_tick"] = time.monotonic()
+                    st.rerun()
+            with next_col:
+                if st.button("Next  ▶", disabled=selected >= maximum, use_container_width=True, key="pair_next"):
+                    st.session_state["pair_replay_step"] += 1
+                    st.session_state["pair_is_playing"] = False
+                    st.rerun()
+            st.slider("Synchronized replay position", 1, maximum, key="pair_replay_step", label_visibility="collapsed")
+            observed_change = first_frame_step(hrl_frames, lambda frame: frame.get("goal_changed"))
+            response_value, response_note, invalidating_step, termination_step = option_response(hrl_frames)
+            change_marker = invalidating_step or observed_change or scheduled
+            flat_decision = change_marker + 1 if change_marker is not None else None
+            st.markdown(render_timeline(maximum, selected, change_marker, termination_step, flat_decision), unsafe_allow_html=True)
+
+        strategy_switches = int((hrl_summary or {}).get("strategy_switches", 0))
+        natural_switches = int((hrl_summary or {}).get("natural_switches", 0))
+        planning_skip = (hrl_summary or {}).get("schedule", {}).get(
+            "planned_skip_reason"
+        )
+        observed = (
+            f"Objective changed at step {observed_change}."
+            if observed_change else
+            f"Objective change skipped: {planning_skip.replace('_', ' ')}."
+            if planning_skip else
+            "No objective change was observed."
+        )
+        hrl_outcome = (
+            f'HRL: {"success" if hrl_summary.get("success") else "not successful"}, '
+            f'{hrl_summary.get("steps")} steps, return {float(hrl_summary.get("return", 0.0)):.2f}'
+            if hrl_summary else "HRL: awaiting run"
+        )
+        flat_outcome = (
+            f'Flat: {"success" if flat_summary.get("success") else "not successful"}, '
+            f'{flat_summary.get("steps")} steps, return {float(flat_summary.get("return", 0.0)):.2f}'
+            if flat_summary else "Flat: awaiting run"
+        )
+        diagnostic_note = (
+            " Temporary flat controller uses the four-target HRL navigation checkpoint."
+            if using_temporary_flat else ""
+        )
+        st.markdown(
+            '<div class="behavior-strip">'
+            f'<div class="behavior-card"><h4>Current episode</h4><div class="behavior-value">{html.escape(observed)}</div><div class="behavior-note">{html.escape(hrl_outcome)} · {html.escape(flat_outcome)}. Paired behavior, not an aggregate result.{html.escape(diagnostic_note)}</div></div>'
+            f'<div class="behavior-card"><h4>Responsiveness</h4><div class="behavior-value response">HRL response delay: {html.escape(response_value)}</div><div class="behavior-note">{html.escape(response_note)} Flat control conditions its next primitive decision directly on the new goal.</div></div>'
+            f'<div class="behavior-card"><h4>Stability</h4><div class="behavior-value stable">Strategy switches: {strategy_switches} · Natural completions: {natural_switches}</div><div class="behavior-note">Natural completion is not counted as instability; flat control has no option-switch metric.</div></div>'
+            '</div><div class="disclaimer">Behavioral replay — not aggregate evidence</div>',
+            unsafe_allow_html=True,
+        )
+
+    with st.container(key="trace_card"):
+        trace_left, trace_right = st.columns([2, 1.25], vertical_alignment="center")
+        with trace_left:
+            st.markdown('<div class="panel-title"><span>▤</span>Episode trace · aligned by primitive step</div>', unsafe_allow_html=True)
+        with trace_right:
+            trace_filter = st.segmented_control("Trace filter", ("All steps", "Events only", "HRL switches only"), default="Events only", label_visibility="collapsed", key="pair_trace_filter")
+        st.markdown(render_comparison_trace(hrl_rows, flat_rows, trace_filter or "Events only", selected), unsafe_allow_html=True)
+
+
+render_paired_workspace()
+st.caption("This interface explains one paired replay. Scientific experiments, aggregate responsiveness–stability metrics, and conclusions remain the responsibility of the command-line runners.")
+st.stop()
 
 
 with st.sidebar:

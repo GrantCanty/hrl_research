@@ -45,10 +45,11 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
@@ -65,11 +66,13 @@ from hrl_termination.envs.goal_change_generator import (
 )
 from hrl_termination.logging.plotting import (
     plot_detection_delay_distribution,
+    plot_detection_delay_vs_far,
     plot_pr_curves,
     plot_roc_curves,
 )
 from hrl_termination.logging.roc import (
     AUPRC_DEFINITION,
+    aggregate_event_scores,
     compute_detector_curves,
     curves_to_dict,
     option_invalidation_flags,
@@ -374,6 +377,31 @@ def compute_detection_and_delay_metrics(
     return summary, delays_by_detector
 
 
+def compute_delay_vs_far_frontier(
+    all_records: List[dict],
+    detectors: List[str],
+    taus: Sequence[float] = (0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95),
+) -> Dict[str, Dict[str, List[float]]]:
+    """
+    Compute Detection Delay vs False Alarm Rate across a threshold spectrum tau.
+    """
+    frontier: Dict[str, Dict[str, List[float]]] = {
+        d: {"far": [], "delay": [], "tau": []} for d in detectors
+    }
+    for tau in taus:
+        summary, _ = compute_detection_and_delay_metrics(
+            all_records, detectors=detectors, threshold=tau
+        )
+        for d in detectors:
+            far = summary[d]["false_positive_rate"]
+            delay = summary[d]["detection_delay_mean"]
+            if delay is not None and not np.isnan(delay):
+                frontier[d]["far"].append(float(far))
+                frontier[d]["delay"].append(float(delay))
+                frontier[d]["tau"].append(float(tau))
+    return frontier
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="ROC / PR curves for the four mismatch detectors."
@@ -494,6 +522,8 @@ def main() -> None:
     plot_pr_curves(curves, str(out_dir / "pr_curves.png"),
                    title=f"Event-Onset Mismatch Detector Precision-Recall ({track})")
     plot_detection_delay_distribution(delays_by_detector, str(out_dir / "detection_delay_dist.png"))
+    delay_far_data = compute_delay_vs_far_frontier(all_records, detectors=detector_names)
+    plot_detection_delay_vs_far(delay_far_data, str(out_dir / "detection_delay_vs_far.png"))
 
     payload = {
         "track": track,
@@ -512,6 +542,7 @@ def main() -> None:
         "curves": curves_to_dict(curves),
         "by_statistical_unit": both,
         "student_1_detection_metrics": detection_summary,
+        "delay_vs_far_frontier": delay_far_data,
     }
     with open(out_dir / "roc_data.json", "w") as fp:
         json.dump(payload, fp, indent=2)

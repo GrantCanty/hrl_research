@@ -52,6 +52,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
+import torch
 
 import matplotlib
 matplotlib.use("Agg")
@@ -60,6 +61,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
 from plot_scientific_benchmark import plot_responsiveness_stability
+from compare_multi_item_agents import DETECTOR_CLASSES
 
 from hrl_termination.envs.dynamic_goal_env import KEY_PLACEMENTS
 from hrl_termination.logging.plotting import plot_pr_curves, plot_roc_curves
@@ -915,8 +917,8 @@ def main():
     )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--include_bfs", action="store_true", default=False, help="Include BFS Action Oracle ceiling")
-    parser.add_argument("--mismatch_type", nargs="+", default=["goal_identity", "geometric", "value_based", "predictive"],
-                        choices=["goal_identity", "geometric", "value_based", "predictive"],
+    parser.add_argument("--mismatch_type", nargs="+", default=sorted(DETECTOR_CLASSES),
+                        choices=sorted(DETECTOR_CLASSES),
                         help="Detectors feeding the threshold strategies; one "
                              "mismatch_threshold_<detector>_<tau> strategy per pair.")
     parser.add_argument("--mismatch_thresholds", type=float, nargs="+", default=[0.3, 0.5, 0.7],
@@ -935,19 +937,56 @@ def main():
     if args.parallel < 1:
         parser.error("--parallel must be >= 1")
 
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        print("WARNING: CUDA was requested but torch.cuda.is_available() is False. Falling back to CPU.", file=sys.stderr)
+        args.device = "cpu"
+    elif args.device == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+        print("WARNING: MPS was requested but is not available. Falling back to CPU.", file=sys.stderr)
+        args.device = "cpu"
+
     repo_root = str(Path(__file__).resolve().parent.parent)
-    out_root = Path(args.output_dir)
+    out_root = Path(args.output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
+
+    def _resolve_checkpoint(p: str, name: str) -> str:
+        path = Path(p)
+        if path.is_file():
+            return str(path.resolve())
+        alt = Path(repo_root) / p
+        if alt.is_file():
+            return str(alt.resolve())
+        parts = path.parts
+        if len(parts) > 1:
+            alt2 = Path(repo_root).joinpath(*parts[1:])
+            if alt2.is_file():
+                return str(alt2.resolve())
+        raise FileNotFoundError(
+            f"{name} not found at '{p}'. Checked:\n"
+            f"  - {path.resolve()}\n"
+            f"  - {alt.resolve()}"
+        )
+
+    dqn_checkpoint = _resolve_checkpoint(args.dqn_checkpoint, "--dqn_checkpoint")
 
     variants = load_variants(args.variants)
     labelled = bool(variants)
     if not variants:
         variants = [Variant(
             label="default",
-            meta_checkpoint=args.meta_checkpoint,
-            learned_checkpoint=args.learned_checkpoint,
+            meta_checkpoint=_resolve_checkpoint(args.meta_checkpoint, "--meta_checkpoint"),
+            learned_checkpoint=_resolve_checkpoint(args.learned_checkpoint, "--learned_checkpoint"),
             labelled=False,
         )]
+    else:
+        resolved_variants = []
+        for v in variants:
+            resolved_variants.append(Variant(
+                label=v.label,
+                meta_checkpoint=_resolve_checkpoint(v.meta_checkpoint, f"variant {v.label} meta_checkpoint"),
+                learned_checkpoint=_resolve_checkpoint(v.learned_checkpoint, f"variant {v.label} learned_checkpoint"),
+                labelled=v.labelled,
+            ))
+        variants = resolved_variants
 
     specs: List[ConditionSpec] = []
     for variant in variants:
@@ -965,7 +1004,7 @@ def main():
                     step_range=tuple(timing.get("step_range", (10, 60))),
                     anchor_fraction=timing.get("anchor_fraction", 0.5),
                     anchor_window=tuple(timing.get("anchor_window", (0.25, 0.75))),
-                    dqn_checkpoint=args.dqn_checkpoint,
+                    dqn_checkpoint=dqn_checkpoint,
                     num_episodes=args.num_episodes,
                     seed=args.seed,
                     device=args.device,

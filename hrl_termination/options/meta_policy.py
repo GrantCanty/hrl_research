@@ -126,6 +126,21 @@ class SMDPMetaQNetwork(nn.Module):
         return self.net(x)
 
 
+def _safe_device(device: str | torch.device | None) -> torch.device:
+    """Return device, falling back to 'cpu' if CUDA/MPS is unavailable."""
+    if device is None:
+        return torch.device("cpu")
+    try:
+        d = torch.device(device)
+        if d.type == "cuda" and not torch.cuda.is_available():
+            return torch.device("cpu")
+        if d.type == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+            return torch.device("cpu")
+        return d
+    except Exception:
+        return torch.device("cpu")
+
+
 class SMDPMetaPolicyDQN(MetaPolicy):
     """
     Learned SMDP Q-learning policy over options for multi-item order fulfillment.
@@ -149,7 +164,7 @@ class SMDPMetaPolicyDQN(MetaPolicy):
         self.gamma = gamma
         self.tau = tau
         self.epsilon = epsilon
-        self.device = torch.device(device)
+        self.device = _safe_device(device)
         # Keep exploration and replay sampling local to this policy.  Besides
         # making runs reproducible, this prevents evaluation or another agent
         # in the same process from perturbing training exploration.
@@ -289,7 +304,10 @@ class SMDPMetaPolicyDQN(MetaPolicy):
 
     def load(self, path: str) -> None:
         """Load model checkpoint."""
-        data = torch.load(path, map_location=self.device)
+        try:
+            data = torch.load(path, map_location=self.device)
+        except Exception:
+            data = torch.load(path, map_location="cpu")
         saved_colors = data.get("goal_colors")
         if saved_colors is not None and list(saved_colors) != self.goal_colors:
             raise ValueError(

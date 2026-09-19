@@ -49,6 +49,8 @@ AGENT_COLORS = {
     "delib_cost_0": "#1abc9c",          # Teal
     "delib_cost_2": "#16a085",          # Dark Teal
     "delib_cost_5": "#27ae60",          # Emerald
+    "option_critic": "#8e44ad",         # Deep Purple (Bacon et al. 2017)
+    "trio": "#d35400",                  # Burnt Orange (Harutyunyan et al. 2019)
     "learned": "#2ecc71",               # Green (Hero)
     "learned_watchdog": "#27ae60",      # Dark Green
 }
@@ -63,6 +65,8 @@ AGENT_LABELS = {
     "delib_cost_0": "HRL [Delib Cost (c=0)]",
     "delib_cost_2": "HRL [Delib Cost (c=2)]",
     "delib_cost_5": "HRL [Delib Cost (c=5)]",
+    "option_critic": "HRL [Option-Critic β(s, o)]",
+    "trio": "HRL [TRIO (Time-Regularized)]",
     "learned": "HRL [Learned (Ours)]",
     "learned_watchdog": "HRL [Learned + Watchdog]",
 }
@@ -158,11 +162,58 @@ def plot_percentile_latency_bars(metrics: dict, output_path: Path):
     print(f"Saved percentile latency bar plot to: {output_path}")
 
 
+def plot_macro_duration_distributions(metrics: dict, output_path: Path):
+    """Plot macro-action duration (k) comparison across termination strategies.
+    
+    Validates preservation of temporal abstraction (k >> 1) vs option degeneracy (k -> 1).
+    """
+    agents = [k for k in metrics if k in AGENT_LABELS and k not in ("oracle_bfs", "flat_rl")]
+    if not agents:
+        agents = [k for k in metrics if isinstance(metrics[k], dict) and k not in ("oracle_bfs", "flat_rl")]
+
+    means = [float(metrics[k].get("macro_duration_mean", 0.0)) for k in agents]
+    stds = [float(metrics[k].get("macro_duration_std", 0.0)) for k in agents]
+    p50s = [float(metrics[k].get("macro_duration_p50", 0.0)) for k in agents]
+    labels = [AGENT_LABELS.get(k, k).replace("HRL [", "").replace("]", "") for k in agents]
+    colors = [AGENT_COLORS.get(k, "#34495e") for k in agents]
+
+    if not means or all(m == 0.0 for m in means):
+        return
+
+    x = np.arange(len(agents))
+    fig, ax = plt.subplots(figsize=(10, 5.5))
+    bars = ax.bar(x, means, yerr=stds, capsize=4, color=colors, alpha=0.85, edgecolor="black", linewidth=0.8)
+    ax.scatter(x, p50s, color="black", zorder=5, marker="D", s=40, label="Median (P50)")
+
+    ax.axhline(1.0, color="red", linestyle="--", linewidth=1.8, label="Degeneracy Threshold (k=1)")
+    ax.set_ylabel("Macro-Action Duration k (primitive steps)")
+    ax.set_title("Temporal Abstraction Preservation: Option Duration Distribution (k)")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=25, ha="right")
+    ax.grid(True, axis="y", linestyle="--")
+    ax.legend(loc="upper right")
+
+    for bar in bars:
+        h = bar.get_height()
+        if h > 0:
+            ax.annotate(f"{h:.1f}",
+                        xy=(bar.get_x() + bar.get_width() / 2, h),
+                        xytext=(0, 3), textcoords="offset points",
+                        ha="center", va="bottom", fontsize=9)
+
+    plt.tight_layout()
+    fig.savefig(output_path, dpi=300)
+    plt.close(fig)
+    print(f"Saved macro duration distribution plot to: {output_path}")
+
+
 DETECTOR_COLORS = {
     "goal_identity": "#c0392b",
     "geometric": "#2980b9",
     "value_based": "#8e44ad",
     "predictive": "#d35400",
+    "cusum": "#16a085",
+    "successor_cosine": "#d4ac0d",
 }
 
 
@@ -384,6 +435,7 @@ def main():
         plot_percentile_latency_bars(metrics, out_dir / "percentile_latency_bars.png")
         plot_strategy_success_and_return(metrics, out_dir / "strategy_success_and_return.png")
         plot_responsiveness_stability(metrics, out_dir / "responsiveness_stability.png")
+        plot_macro_duration_distributions(metrics, out_dir / "macro_duration_distribution.png")
 
     if args.timing_benchmarks:
         timing_data: Dict[str, dict] = {}
