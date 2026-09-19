@@ -142,6 +142,12 @@ def evaluate_learned_termination(
             goal_change_config=goal_change_config,
             seed=seed,
         )
+        first_color = meta_policy.goal_colors[0]
+        if hasattr(options_dict[first_color].agent, "set_tie_breaking"):
+            options_dict[first_color].agent.set_tie_breaking(
+                getattr(termination_model, "train_tie_margin", 0.05) or 0.05,
+                seed=seed,
+            )
         obs, info = env.reset(seed=seed)
         state = env.get_grid_state()
         ep_steps = 0
@@ -236,6 +242,14 @@ def main() -> None:
         "--no_balanced_loss", dest="balanced_loss", action="store_false",
         help="Use unweighted mean across all steps in an episode.",
     )
+    parser.add_argument(
+        "--conflicting_ratio", type=float, default=0.6,
+        help="Fraction of training episodes with conflicting changes (default: 0.6).",
+    )
+    parser.add_argument(
+        "--threshold", type=float, default=0.5,
+        help="Termination probability decision threshold (default: 0.5).",
+    )
     parser.add_argument("--checkpoint_out", default="checkpoints/learned_termination.pt")
     args = parser.parse_args()
 
@@ -292,6 +306,7 @@ def main() -> None:
         advantage_type=args.advantage,
         seed=args.seed,
         tie_margin=args.tie_margin,
+        threshold=args.threshold,
     )
     termination_model.source_checkpoints = {
         "primitive": checkpoint_identity(args.dqn_checkpoint),
@@ -323,7 +338,11 @@ def main() -> None:
         )
         goal_change_config = {
             "fixed_change_step": rng.randint(6, 22),
-            "severity": rng.choice(["conflicting", "compatible", "decoy"]),
+            "severity": (
+                "conflicting"
+                if rng.random() < args.conflicting_ratio
+                else rng.choice(["compatible", "decoy"])
+            ),
             "decoy_duration": 10,
         }
         env = MultiItemEnv(

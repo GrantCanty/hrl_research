@@ -86,12 +86,14 @@ class LearnedTermination(TerminationStrategy):
         seed: Optional[int] = None,
         tie_margin: Optional[float] = None,
         advantage_type: Optional[str] = None,
+        threshold: float = 0.5,
     ):
         self.goal_colors = list(goal_colors)
         self.grid_size = grid_size
         self.hidden_dim = hidden_dim
         self.deliberation_cost = deliberation_cost
         self.advantage_type = advantage_type
+        self.threshold = float(threshold)
         # Training provenance, written into the checkpoint by save().
         self.train_seed = seed
         self.train_tie_margin = tie_margin
@@ -182,7 +184,7 @@ class LearnedTermination(TerminationStrategy):
             return False
 
         prob = self.termination_probability(state, active_option, current_goal, mismatch_signal)
-        return prob > 0.5
+        return prob > self.threshold
 
     def train_step(
         self,
@@ -240,6 +242,7 @@ class LearnedTermination(TerminationStrategy):
             "grid_size": self.grid_size,
             "deliberation_cost": self.deliberation_cost,
             "advantage_type": self.advantage_type,
+            "threshold": self.threshold,
             "seed": self.train_seed,
             "tie_margin": self.train_tie_margin,
             "training_estimator": self.training_estimator,
@@ -297,6 +300,8 @@ class LearnedTermination(TerminationStrategy):
             self.deliberation_cost = float(saved_cost)
         if data.get("advantage_type") is not None:
             self.advantage_type = data["advantage_type"]
+        if data.get("threshold") is not None:
+            self.threshold = float(data["threshold"])
         if data.get("seed") is not None:
             self.train_seed = data["seed"]
         if data.get("tie_margin") is not None:
