@@ -937,18 +937,48 @@ def main():
         parser.error("--parallel must be >= 1")
 
     repo_root = str(Path(__file__).resolve().parent.parent)
-    out_root = Path(args.output_dir)
+    out_root = Path(args.output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
+
+    def _resolve_checkpoint(p: str, name: str) -> str:
+        path = Path(p)
+        if path.is_file():
+            return str(path.resolve())
+        alt = Path(repo_root) / p
+        if alt.is_file():
+            return str(alt.resolve())
+        parts = path.parts
+        if len(parts) > 1:
+            alt2 = Path(repo_root).joinpath(*parts[1:])
+            if alt2.is_file():
+                return str(alt2.resolve())
+        raise FileNotFoundError(
+            f"{name} not found at '{p}'. Checked:\n"
+            f"  - {path.resolve()}\n"
+            f"  - {alt.resolve()}"
+        )
+
+    dqn_checkpoint = _resolve_checkpoint(args.dqn_checkpoint, "--dqn_checkpoint")
 
     variants = load_variants(args.variants)
     labelled = bool(variants)
     if not variants:
         variants = [Variant(
             label="default",
-            meta_checkpoint=args.meta_checkpoint,
-            learned_checkpoint=args.learned_checkpoint,
+            meta_checkpoint=_resolve_checkpoint(args.meta_checkpoint, "--meta_checkpoint"),
+            learned_checkpoint=_resolve_checkpoint(args.learned_checkpoint, "--learned_checkpoint"),
             labelled=False,
         )]
+    else:
+        resolved_variants = []
+        for v in variants:
+            resolved_variants.append(Variant(
+                label=v.label,
+                meta_checkpoint=_resolve_checkpoint(v.meta_checkpoint, f"variant {v.label} meta_checkpoint"),
+                learned_checkpoint=_resolve_checkpoint(v.learned_checkpoint, f"variant {v.label} learned_checkpoint"),
+                labelled=v.labelled,
+            ))
+        variants = resolved_variants
 
     specs: List[ConditionSpec] = []
     for variant in variants:
@@ -966,7 +996,7 @@ def main():
                     step_range=tuple(timing.get("step_range", (10, 60))),
                     anchor_fraction=timing.get("anchor_fraction", 0.5),
                     anchor_window=tuple(timing.get("anchor_window", (0.25, 0.75))),
-                    dqn_checkpoint=args.dqn_checkpoint,
+                    dqn_checkpoint=dqn_checkpoint,
                     num_episodes=args.num_episodes,
                     seed=args.seed,
                     device=args.device,
