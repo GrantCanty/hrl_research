@@ -74,6 +74,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Sequence, Tuple, Optional
 import numpy as np
+import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -1504,8 +1505,14 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.single_thread or os.environ.get("HRL_SINGLE_THREAD") == "1":
-        import torch
         torch.set_num_threads(1)
+
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        print("WARNING: CUDA was requested but torch.cuda.is_available() is False. Falling back to CPU.", file=sys.stderr)
+        args.device = "cpu"
+    elif args.device == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+        print("WARNING: MPS was requested but is not available. Falling back to CPU.", file=sys.stderr)
+        args.device = "cpu"
 
     # Load primitive DQN
     primitive_agent = GoalConditionedDQN.load(args.dqn_checkpoint, device=args.device)

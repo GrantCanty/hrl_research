@@ -141,6 +141,13 @@ def main() -> None:
     if args.min_epsilon > args.max_epsilon:
         parser.error("--min_epsilon must be less than --max_epsilon")
 
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        print("WARNING: CUDA was requested but torch.cuda.is_available() is False. Falling back to CPU.", file=sys.stderr)
+        args.device = "cpu"
+    elif args.device == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+        print("WARNING: MPS was requested but is not available. Falling back to CPU.", file=sys.stderr)
+        args.device = "cpu"
+
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)

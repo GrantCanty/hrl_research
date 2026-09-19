@@ -255,6 +255,13 @@ def main() -> None:
     parser.add_argument("--checkpoint_out", default="checkpoints/learned_termination.pt")
     args = parser.parse_args()
 
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        print("WARNING: CUDA was requested but torch.cuda.is_available() is False. Falling back to CPU.", file=sys.stderr)
+        args.device = "cpu"
+    elif args.device == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+        print("WARNING: MPS was requested but is not available. Falling back to CPU.", file=sys.stderr)
+        args.device = "cpu"
+
     # Every source of randomness in this script derives from --seed: the
     # per-episode change schedule and severity, the Bernoulli termination
     # samples, and the

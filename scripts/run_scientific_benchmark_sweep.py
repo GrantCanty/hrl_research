@@ -52,6 +52,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
+import torch
 
 import matplotlib
 matplotlib.use("Agg")
@@ -935,6 +936,13 @@ def main():
 
     if args.parallel < 1:
         parser.error("--parallel must be >= 1")
+
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        print("WARNING: CUDA was requested but torch.cuda.is_available() is False. Falling back to CPU.", file=sys.stderr)
+        args.device = "cpu"
+    elif args.device == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+        print("WARNING: MPS was requested but is not available. Falling back to CPU.", file=sys.stderr)
+        args.device = "cpu"
 
     repo_root = str(Path(__file__).resolve().parent.parent)
     out_root = Path(args.output_dir).resolve()

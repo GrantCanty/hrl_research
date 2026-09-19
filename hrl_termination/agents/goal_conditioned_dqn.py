@@ -131,6 +131,21 @@ def valid_action_mask(state: Dict) -> np.ndarray:
     return mask
 
 
+def _safe_device(device: str | torch.device | None) -> torch.device:
+    """Return device, falling back to 'cpu' if CUDA/MPS is unavailable."""
+    if device is None:
+        return torch.device("cpu")
+    try:
+        d = torch.device(device)
+        if d.type == "cuda" and not torch.cuda.is_available():
+            return torch.device("cpu")
+        if d.type == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+            return torch.device("cpu")
+        return d
+    except Exception:
+        return torch.device("cpu")
+
+
 class GoalConditionedDQN:
     """A small replay-buffer Double DQN with a portable checkpoint format."""
 
@@ -199,7 +214,7 @@ class GoalConditionedDQN:
         # These tiny MLP batches run substantially faster and reproducibly on
         # one CPU thread than under a large BLAS thread pool.
         torch.set_num_threads(1)
-        self.device = torch.device(device or "cpu")
+        self.device = _safe_device(device)
         # Agent position (2), direction (4), wall/layout map (grid_size²),
         # layout identifier (2), every key position + presence (3K), carrying
         # (K+1), requested target (K), doorway/aux features, and optional action history (5).
@@ -475,7 +490,12 @@ class GoalConditionedDQN:
 
     @classmethod
     def load(cls, path: str | Path, *, device: str | None = None) -> "GoalConditionedDQN":
-        checkpoint = torch.load(Path(path), map_location=device or "cpu", weights_only=True)
+        target_device = _safe_device(device)
+        try:
+            checkpoint = torch.load(Path(path), map_location=target_device, weights_only=True)
+        except Exception:
+            target_device = torch.device("cpu")
+            checkpoint = torch.load(Path(path), map_location="cpu", weights_only=True)
         encoding_version = checkpoint.get("state_encoding_version")
         if encoding_version not in {
             STATE_ENCODING_VERSION,
@@ -518,7 +538,7 @@ class GoalConditionedDQN:
         )
         agent = cls(
             checkpoint["goal_names"], checkpoint["grid_size"], hidden_dim=hidden_dim,
-            gamma=checkpoint.get("gamma", 0.99), device=device,
+            gamma=checkpoint.get("gamma", 0.99), device=str(target_device),
             feature_strategy=feature_strategy,
             auxiliary_oracle_loss_weight=checkpoint.get(
                 "auxiliary_oracle_loss_weight", 0.0

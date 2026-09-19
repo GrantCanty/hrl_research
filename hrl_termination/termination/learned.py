@@ -46,6 +46,21 @@ class TerminationNetwork(nn.Module):
         return torch.sigmoid(self.forward(x))
 
 
+def _safe_device(device: str | torch.device | None) -> torch.device:
+    """Return device, falling back to 'cpu' if CUDA/MPS is unavailable."""
+    if device is None:
+        return torch.device("cpu")
+    try:
+        d = torch.device(device)
+        if d.type == "cuda" and not torch.cuda.is_available():
+            return torch.device("cpu")
+        if d.type == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+            return torch.device("cpu")
+        return d
+    except Exception:
+        return torch.device("cpu")
+
+
 class LearnedTermination(TerminationStrategy):
     """
     Learned termination function β_θ(s, o, g).
@@ -100,7 +115,7 @@ class LearnedTermination(TerminationStrategy):
         self.training_estimator = self.SCIENTIFIC_TRAINING_ESTIMATOR
         self.source_checkpoints = None
         self.training_config = None
-        self.device = torch.device(device)
+        self.device = _safe_device(device)
 
         dummy_s = extract_smdp_features({"agent_pos": (1, 1)}, self.goal_colors, self.grid_size)
         # s_feat (len) + option_onehot (4) + in_order (1) + option_age (1) + mismatch (1)
@@ -251,7 +266,7 @@ class LearnedTermination(TerminationStrategy):
         }, path)
 
     def load(self, path: str) -> None:
-        """Load model weights and restore the metadata that defines the model.
+        """Load model weights and restored trained configuration.
 
         ``deliberation_cost`` and ``advantage_type`` are properties of the
         trained network, not of the caller, so they are restored from the
@@ -260,7 +275,10 @@ class LearnedTermination(TerminationStrategy):
         wrong label.  Fields absent from older checkpoints keep the constructor
         values.
         """
-        data = torch.load(path, map_location=self.device)
+        try:
+            data = torch.load(path, map_location=self.device)
+        except Exception:
+            data = torch.load(path, map_location="cpu")
         saved_grid_size = data.get("grid_size")
         if saved_grid_size is not None and int(saved_grid_size) != self.grid_size:
             raise ValueError(
