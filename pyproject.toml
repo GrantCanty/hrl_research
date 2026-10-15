@@ -16,6 +16,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ui = [
+    "streamlit>=1.30",
+]
 dev = [
     "pytest>=7.0",
     "pytest-cov",

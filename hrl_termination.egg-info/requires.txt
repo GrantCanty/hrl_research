@@ -11,3 +11,6 @@ tqdm
 [dev]
 pytest>=7.0
 pytest-cov
+
+[ui]
+streamlit>=1.30
